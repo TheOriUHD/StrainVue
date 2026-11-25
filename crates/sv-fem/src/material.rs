@@ -232,6 +232,15 @@ impl Elastic {
     }
 }
 
+/// Thermal expansion load: temperature change per node and expansion coefficient per zone.
+#[derive(Clone, Debug)]
+pub struct ThermalStrain {
+    /// T − T_reference per mesh node (K).
+    pub delta_t: Vec<f64>,
+    /// Linear expansion coefficient α per material zone (1/K).
+    pub alpha: Vec<f64>,
+}
+
 /// Material zones and the zone of each element.
 #[derive(Clone, Debug)]
 pub struct MaterialField {
@@ -240,6 +249,8 @@ pub struct MaterialField {
     pub of_element: Vec<u16>,
     pub d: Vec<DMatrix>,
     pub compliance: Vec<DMatrix>,
+    /// Optional free thermal strain α·ΔT (stress = D(ε − ε_th)).
+    pub thermal: Option<std::sync::Arc<ThermalStrain>>,
 }
 
 impl MaterialField {
@@ -248,7 +259,64 @@ impl MaterialField {
         assert!(of_element.iter().all(|&z| (z as usize) < zones.len()));
         let d = zones.iter().map(Elastic::d_matrix).collect();
         let compliance = zones.iter().map(Elastic::compliance).collect();
-        Self { zones, of_element, d, compliance }
+        Self { zones, of_element, d, compliance, thermal: None }
+    }
+
+    pub fn with_thermal(mut self, t: ThermalStrain) -> Self {
+        assert_eq!(t.alpha.len(), self.zones.len(), "one expansion coefficient per zone");
+        self.thermal = Some(std::sync::Arc::new(t));
+        self
+    }
+
+    /// Isotropic free thermal strain α·ΔT at natural point `p` of element `e`.
+    pub fn thermal_strain(&self, tet: &[u32; 10], e: usize, p: [f64; 3]) -> f64 {
+        match &self.thermal {
+            None => 0.0,
+            Some(t) => {
+                let n = crate::tet10::shape(p);
+                let dt: f64 = tet.iter().enumerate().map(|(a, &node)| n[a] * t.delta_t[node as usize]).sum();
+                t.alpha[self.of_element[e] as usize] * dt
+            }
+        }
+    }
+
+    /// Stress σ = D(B uₑ − ε_th) at natural point `p` of element `e`.
+    pub fn stress_at(&self, tet: &[u32; 10], e: usize, x: &[[f64; 3]; 10], ue: &[f64; 30], p: [f64; 3]) -> [f64; 6] {
+        let d = self.d_of(e);
+        let mut s = crate::tet10::stress_at(x, d, ue, p);
+        let eth = self.thermal_strain(tet, e, p);
+        if eth != 0.0 {
+            for r in 0..6 {
+                s[r] -= (d[r][0] + d[r][1] + d[r][2]) * eth;
+            }
+        }
+        s
+    }
+
+    /// Equivalent nodal load of the thermal strain, ∫ Bᵀ D ε_th dV, added to `f`.
+    pub fn add_thermal_load(&self, mesh: &sv_mesh::Mesh, f: &mut [f64]) {
+        if self.thermal.is_none() {
+            return;
+        }
+        for (e, t) in mesh.tets.iter().enumerate() {
+            let x = mesh.element_coords(e);
+            let d = self.d_of(e);
+            for (p, w) in crate::tet10::GAUSS4 {
+                let eth = self.thermal_strain(t, e, p);
+                if eth == 0.0 {
+                    continue;
+                }
+                let (g, det) = crate::tet10::gradients(&x, p);
+                let b = crate::tet10::b_matrix(&g);
+                let s: [f64; 6] = std::array::from_fn(|r| (d[r][0] + d[r][1] + d[r][2]) * eth);
+                for (a, &node) in t.iter().enumerate() {
+                    for c in 0..3 {
+                        let col = 3 * a + c;
+                        f[3 * node as usize + c] += w * det * (0..6).map(|k| b[k][col] * s[k]).sum::<f64>();
+                    }
+                }
+            }
+        }
     }
 
     pub fn uniform(m: Elastic, elements: usize) -> Self {

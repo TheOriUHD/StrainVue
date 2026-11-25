@@ -1,6 +1,7 @@
 //! StrainVue study model: turns a study file into a mesh, boundary conditions
 //! and loads, runs the solver, and produces a machine-readable summary.
 
+pub mod analyses;
 pub mod materials;
 pub mod orient;
 pub mod process;
@@ -29,6 +30,10 @@ pub struct ResolvedMaterial {
     pub youngs_z: Option<f64>,
     pub strength_z: Option<f64>,
     pub fiber_filled: bool,
+    /// W/(m·K).
+    pub conductivity: Option<f64>,
+    /// 1/K.
+    pub expansion: Option<f64>,
     pub source: Option<String>,
 }
 
@@ -52,6 +57,8 @@ pub fn resolve_material(spec: &MaterialSpec) -> Result<ResolvedMaterial> {
         youngs_z: spec.youngs_z.or(base.and_then(|m| m.youngs_z)),
         strength_z: spec.strength_z.or(base.and_then(|m| m.strength_z)),
         fiber_filled: base.is_some_and(|m| m.fiber_filled),
+        conductivity: spec.conductivity.or(base.map(|m| m.conductivity)),
+        expansion: spec.expansion.or(base.map(|m| m.expansion)),
         source: base.map(|m| m.source.to_string()),
     })
 }
@@ -405,6 +412,11 @@ pub fn run_static_with_mesh(study: &Study, mesh: Mesh) -> Result<RunOutput> {
     if study.study.analysis != study::Analysis::Static {
         bail!("analysis '{:?}' is not available in `run_static`", study.study.analysis);
     }
+    run_static_inner(study, mesh, None)
+}
+
+/// Linear static solve, optionally with a free thermal strain (temperature change per node).
+pub fn run_static_inner(study: &Study, mesh: Mesh, delta_t: Option<Vec<f64>>) -> Result<RunOutput> {
     if study.mesh.order != 2 {
         bail!("only quadratic (order = 2) elements are supported for solving");
     }
@@ -419,7 +431,12 @@ pub fn run_static_with_mesh(study: &Study, mesh: Mesh) -> Result<RunOutput> {
     let coords = prepared.mesh.nodes.clone();
     let mut device_error: Option<anyhow::Error> = None;
     let _ = mat;
-    let process = process::build(&prepared.mesh, &prepared.material, study.process.as_ref())?;
+    let mut process = process::build(&prepared.mesh, &prepared.material, study.process.as_ref())?;
+    if let Some(dt) = delta_t {
+        let alpha = prepared.material.expansion.context("thermal stress needs a material expansion coefficient")?;
+        let zones = process.zones.len();
+        process.field = process.field.clone().with_thermal(sv_fem::material::ThermalStrain { delta_t: dt, alpha: vec![alpha; zones] });
+    }
     let field = process.field.clone();
     let sol = sv_fem::solve_linear_static_with(&prepared.mesh, &field, &prepared.dirichlet, &prepared.load, &mut |k, rhs, u| {
         let start: Vec<f64> = u.to_vec();

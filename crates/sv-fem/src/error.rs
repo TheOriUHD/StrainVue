@@ -34,7 +34,7 @@ pub fn zone_nodal_stress(mesh: &Mesh, materials: &MaterialField, u: &[f64]) -> V
             ue[3 * a..3 * a + 3].copy_from_slice(&u[3 * node as usize..3 * node as usize + 3]);
         }
         for (a, &node) in t.iter().enumerate() {
-            let s = tet10::stress_at(&x, materials.d_of(e), &ue, tet10::NODE_NATURAL[a]);
+            let s = materials.stress_at(t, e, &x, &ue, tet10::NODE_NATURAL[a]);
             for c in 0..6 {
                 sum[z][node as usize][c] += s[c];
             }
@@ -54,7 +54,7 @@ pub fn zz_estimate(mesh: &Mesh, materials: &MaterialField, u: &[f64], nodal_stre
         .with_min_len(64)
         .map(|e| {
             let t = &mesh.tets[e];
-            let (d, compliance) = (materials.d_of(e), materials.compliance_of(e));
+            let compliance = materials.compliance_of(e);
             let x = mesh.element_coords(e);
             let mut ue = [0.0; 30];
             for (a, &n) in t.iter().enumerate() {
@@ -63,7 +63,7 @@ pub fn zz_estimate(mesh: &Mesh, materials: &MaterialField, u: &[f64], nodal_stre
             let (mut eta2, mut energy) = (0.0, 0.0);
             for (p, w) in tet10::GAUSS4 {
                 let det = tet10::gradients(&x, p).1;
-                let sh = tet10::stress_at(&x, d, &ue, p);
+                let sh = materials.stress_at(t, e, &x, &ue, p);
                 let n = tet10::shape(p);
                 let mut ss = [0.0; 6];
                 let recovered = zoned.as_ref().map_or(nodal_stress, |z| &z[materials.of_element[e] as usize][..]);

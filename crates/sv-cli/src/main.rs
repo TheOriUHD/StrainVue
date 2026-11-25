@@ -134,8 +134,11 @@ fn solve(path: &Path, json: bool, out: Option<PathBuf>, min_sf: Option<f64>, png
         study.solver.device = d;
     }
     let base = path.parent().unwrap_or(Path::new("."));
-    if study.study.analysis == sv_core::study::Analysis::Modal {
-        return solve_modal(&study, base, json, out, png, png_size);
+    match study.study.analysis {
+        sv_core::study::Analysis::Modal => return solve_modal(&study, base, json, out, png, png_size),
+        sv_core::study::Analysis::Thermal => return solve_thermal(&study, base, json, out),
+        sv_core::study::Analysis::Buckling => return solve_buckling(&study, base, json, out),
+        sv_core::study::Analysis::Static => {}
     }
     let run = sv_core::run_static(&study, base)?;
     let out_dir = out.unwrap_or_else(|| base.join(&study.output.directory));
@@ -367,6 +370,80 @@ fn orient(path: &Path, json: bool) -> Result<bool> {
         best.build_direction, best.label, best.build_direction[0], best.build_direction[1], best.build_direction[2]
     );
     Ok(true)
+}
+
+fn solve_thermal(study: &Study, base: &Path, json: bool, out: Option<PathBuf>) -> Result<bool> {
+    let mesh = sv_core::build_mesh(study, base)?;
+    let run = sv_core::analyses::run_thermal_with_mesh(study, mesh)?;
+    let out_dir = out.unwrap_or_else(|| base.join(&study.output.directory));
+    let mut written = sv_core::analyses::write_thermal_outputs(&out_dir, &run)?;
+    let sp = out_dir.join("summary.json");
+    std::fs::write(&sp, serde_json::to_string_pretty(&run.summary)?)?;
+    written.push(sp);
+    let s = &run.summary;
+    if json {
+        println!("{}", serde_json::to_string_pretty(s)?);
+        return Ok(s.pass);
+    }
+    let loc = |p: [f64; 3]| format!("({:.2}, {:.2}, {:.2})", p[0], p[1], p[2]);
+    println!("StrainVue {}: {} ({})", s.strainvue_version, s.study, s.analysis);
+    println!("  material: {} (k = {} W/m·K)", s.material.name, s.material.conductivity.unwrap_or(0.0));
+    println!("  mesh: {} nodes | {} iterations, {:.2} s", s.mesh.nodes, s.iterations, s.solve_s);
+    println!();
+    println!("  max temperature   {:>10.3} °C at {}", s.max_temperature.value, loc(s.max_temperature.location));
+    println!("  min temperature   {:>10.3} °C at {}", s.min_temperature.value, loc(s.min_temperature.location));
+    for h in &s.heat_flows {
+        println!("  heat flow  {:<20} {:>10.4} W", h.name, h.watts);
+    }
+    println!("  heat balance error {:.1e}", s.heat_balance_error);
+    if let Some(r) = &s.stress {
+        println!("  thermal stress: max von Mises {:.3} MPa, max displacement {:.5} mm", r.max_von_mises.value, r.max_displacement.value);
+        if let Some(sf) = &r.min_safety_factor {
+            println!("  min safety factor {:.3}", sf.value);
+        }
+    }
+    for w in &s.warnings {
+        println!("  warning: {w}");
+    }
+    for p in &written {
+        println!("  wrote {}", p.display());
+    }
+    Ok(s.pass)
+}
+
+fn solve_buckling(study: &Study, base: &Path, json: bool, out: Option<PathBuf>) -> Result<bool> {
+    let mesh = sv_core::build_mesh(study, base)?;
+    let run = sv_core::analyses::run_buckling_with_mesh(study, mesh)?;
+    let out_dir = out.unwrap_or_else(|| base.join(&study.output.directory));
+    let mut written = sv_core::analyses::write_buckling_outputs(&out_dir, &run)?;
+    let sp = out_dir.join("summary.json");
+    std::fs::write(&sp, serde_json::to_string_pretty(&run.summary)?)?;
+    written.push(sp);
+    let s = &run.summary;
+    if json {
+        println!("{}", serde_json::to_string_pretty(s)?);
+        return Ok(s.pass);
+    }
+    println!("StrainVue {}: {} ({})", s.strainvue_version, s.study, s.analysis);
+    println!("  static: max von Mises {:.3} MPa, max displacement {:.5} mm", s.static_results.max_von_mises.value, s.static_results.max_displacement.value);
+    if let Some(c) = s.static_results.load_capacity_factor {
+        println!("  strength: first failure at {c:.3} × loads");
+    }
+    println!("  LOBPCG: {} iterations, {:.2} s", s.iterations, s.solve_s);
+    println!();
+    if s.load_factors.is_empty() {
+        println!("  no buckling under these loads (nothing is in compression enough)");
+    }
+    for (i, f) in s.load_factors.iter().enumerate() {
+        println!("  buckling mode {:>2}: load factor {:>10.4}", i + 1, f);
+    }
+    for w in &s.warnings {
+        println!("  warning: {w}");
+    }
+    for p in &written {
+        println!("  wrote {}", p.display());
+    }
+    Ok(s.pass)
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32)> {

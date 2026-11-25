@@ -183,7 +183,7 @@ impl App {
                     ui.label(RichText::new(m.category.to_uppercase()).size(10.0).color(TEXT_FAINT));
                 }
                 if ui.selectable_label(current == m.id, m.name).clicked() {
-                    self.study.material = MaterialSpec { name: Some(m.id.into()), youngs: None, poisson: None, yield_strength: None, ultimate: None, density: None, youngs_z: None, strength_z: None };
+                    self.study.material = MaterialSpec { name: Some(m.id.into()), youngs: None, poisson: None, yield_strength: None, ultimate: None, density: None, youngs_z: None, strength_z: None, conductivity: None, expansion: None };
                     let kind = match m.process {
                         "fdm" => ProcessKind::Fdm,
                         "sla" => ProcessKind::Sla,
@@ -207,6 +207,8 @@ impl App {
                     density: r.as_ref().and_then(|m| m.density),
                     youngs_z: r.as_ref().and_then(|m| m.youngs_z),
                     strength_z: r.as_ref().and_then(|m| m.strength_z),
+                    conductivity: r.as_ref().and_then(|m| m.conductivity),
+                    expansion: r.as_ref().and_then(|m| m.expansion),
                 };
                 self.dirty = true;
             }

@@ -1,0 +1,47 @@
+# The aluminium L-bracket as a heat path: a 15 W device bolted to the base
+# (bolt hole), the wall flange held at 40 °C, everything else cooled by still air.
+# Also computes the thermal stress from the wall constraint.
+
+[study]
+name = "l-bracket thermal"
+analysis = "thermal"
+
+[geometry]
+type = "file"
+path = "bracket.step"
+
+[mesh]
+size = 3.0
+
+[material]
+name = "al-6061-t6"
+
+[[constraint]]
+name = "wall"
+type = "fixed"
+where = { plane = { axis = "x", value = 0.0 } }
+
+[[thermal_bc]]
+name = "device"
+type = "heat"
+where = { cylinder = { point = [55.0, 15.0, 0.0], direction = [0.0, 0.0, 1.0], radius = 5.0 } }
+power = 15.0
+
+[[thermal_bc]]
+name = "wall"
+type = "temperature"
+where = { plane = { axis = "x", value = 0.0 } }
+value = 40.0
+
+[[thermal_bc]]
+name = "air"
+type = "convection"
+where = "all"
+h = 10.0
+ambient = 25.0
+
+[thermal]
+reference_temperature = 25.0
+
+[output]
+directory = "results/bracket-thermal"

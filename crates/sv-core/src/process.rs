@@ -215,6 +215,7 @@ pub fn interlayer_index(s: &[f64; 6], zone: &Zone) -> Option<f64> {
 /// recovered within that zone (never averaged across a stiffness jump).
 pub fn nodal_safety(mesh: &Mesh, model: &ProcessModel, u: &[f64], averaged: &[[f64; 6]]) -> (Vec<f64>, Option<Vec<f64>>) {
     let zoned = (model.zones.len() > 1).then(|| sv_fem::error::zone_nodal_stress(mesh, &model.field, u));
+    // Note: `model.field` must carry the same thermal strain as the solve.
     let n = mesh.nodes.len();
     let mut sf = vec![f64::INFINITY; n];
     let fdm = model.zones.iter().any(|z| z.axis.is_some());

@@ -189,3 +189,75 @@ vector = [1000.0, 0.0, 0.0]
     assert!(infill.process.zones[1].elements > 0, "no infill elements");
     assert!(infill.summary.results.max_displacement.value > 1.2 * solid.summary.results.max_displacement.value);
 }
+
+/// Steel bar held between two walls (frictionless ends, so it can expand sideways)
+/// and heated uniformly by 80 K: σxx = −E α ΔT, other stresses zero.
+#[test]
+fn restrained_bar_thermal_stress() {
+    let text = r#"
+[study]
+analysis = "thermal"
+[geometry]
+type = "box"
+size = [100.0, 10.0, 10.0]
+cells = [10, 2, 2]
+[material]
+name = "steel-1018"
+[[constraint]]
+type = "frictionless"
+where = { plane = { axis = "x", value = 0.0 } }
+[[constraint]]
+type = "frictionless"
+where = { plane = { axis = "x", value = 100.0 } }
+[[constraint]]
+type = "frictionless"
+where = { plane = { axis = "y", value = 0.0 } }
+[[constraint]]
+type = "frictionless"
+where = { plane = { axis = "z", value = 0.0 } }
+[[thermal_bc]]
+type = "temperature"
+where = "all"
+value = 100.0
+[thermal]
+reference_temperature = 20.0
+"#;
+    let study = Study::from_toml(text).unwrap();
+    let mesh = sv_core::build_mesh(&study, Path::new(".")).unwrap();
+    let out = sv_core::analyses::run_thermal_with_mesh(&study, mesh).unwrap();
+    assert!((out.summary.max_temperature.value - 100.0).abs() < 1e-9);
+    let run = out.stress.unwrap();
+    let expect = -205_000.0 * 11.7e-6 * 80.0;
+    for s in &run.solution.stress {
+        assert!((s[0] - expect).abs() < 1e-6 * expect.abs(), "sxx {} vs {}", s[0], expect);
+        assert!(s[1].abs() < 1e-6 * expect.abs() && s[2].abs() < 1e-6 * expect.abs());
+    }
+}
+
+#[test]
+fn buckling_study_finds_euler_load() {
+    let text = r#"
+[study]
+analysis = "buckling"
+[geometry]
+type = "box"
+size = [200.0, 10.0, 10.0]
+cells = [40, 2, 2]
+[material]
+youngs = 210000.0
+poisson = 0.3
+[[constraint]]
+type = "fixed"
+where = { plane = { axis = "x", value = 0.0 } }
+[[load]]
+type = "force"
+where = { plane = { axis = "x", value = 200.0 } }
+vector = [-1000.0, 0.0, 0.0]
+"#;
+    let study = Study::from_toml(text).unwrap();
+    let mesh = sv_core::build_mesh(&study, Path::new(".")).unwrap();
+    let out = sv_core::analyses::run_buckling_with_mesh(&study, mesh).unwrap();
+    let pcr = std::f64::consts::PI.powi(2) * 210_000.0 * (10f64.powi(4) / 12.0) / (4.0 * 200.0 * 200.0);
+    let f = out.summary.load_factors[0] * 1000.0;
+    assert!((f - pcr).abs() < 0.03 * pcr, "{f} vs {pcr}");
+}

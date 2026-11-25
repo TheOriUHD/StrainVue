@@ -7,12 +7,14 @@
 pub mod amg;
 pub mod assembly;
 pub mod bc;
+pub mod buckling;
 pub mod error;
 pub mod material;
 pub mod modal;
 pub mod solver;
 pub mod sparse;
 pub mod tet10;
+pub mod thermal;
 
 use assembly::{Coloring, NodeGraph, SharedMut};
 use bc::Dirichlet;
@@ -146,6 +148,7 @@ pub fn solve_linear_static_with(
 
     let t = Instant::now();
     let mut rhs = load.to_vec();
+    materials.add_thermal_load(mesh, &mut rhs);
     bc::apply_dirichlet(&mut k, &mut rhs, bc);
     let mut u: Vec<f64> = bc.value.iter().map(|v| v.unwrap_or(0.0)).collect();
     timings.boundary_conditions_s = t.elapsed().as_secs_f64();
@@ -199,7 +202,7 @@ pub fn nodal_stress(mesh: &Mesh, materials: &MaterialField, u: &[f64], coloring:
         let x = mesh.element_coords(e);
         let ue = element_displacement(mesh, u, e);
         for (a, &n) in mesh.tets[e].iter().enumerate() {
-            let s = tet10::stress_at(&x, materials.d_of(e), &ue, tet10::NODE_NATURAL[a]);
+            let s = materials.stress_at(&mesh.tets[e], e, &x, &ue, tet10::NODE_NATURAL[a]);
             // SAFETY: elements of one colour share no nodes.
             unsafe {
                 let acc = s_ptr.get(n as usize);
@@ -218,7 +221,17 @@ pub fn internal_force(mesh: &Mesh, materials: &MaterialField, u: &[f64], colorin
     let mut f = vec![0.0; u.len()];
     let fp = SharedMut::new(&mut f);
     coloring.for_each(|e| {
-        let fe = tet10::internal_force(&mesh.element_coords(e), materials.d_of(e), &element_displacement(mesh, u, e));
+        let x = mesh.element_coords(e);
+        let ue = element_displacement(mesh, u, e);
+        let mut fe = [0.0; 30];
+        for (p, w) in tet10::GAUSS4 {
+            let (g, det) = tet10::gradients(&x, p);
+            let b = tet10::b_matrix(&g);
+            let s = materials.stress_at(&mesh.tets[e], e, &x, &ue, p);
+            for c in 0..30 {
+                fe[c] += w * det * (0..6).map(|k| b[k][c] * s[k]).sum::<f64>();
+            }
+        }
         for (a, &n) in mesh.tets[e].iter().enumerate() {
             for c in 0..3 {
                 // SAFETY: elements of one colour share no nodes.

@@ -27,6 +27,12 @@ pub struct Study {
     #[serde(default)]
     pub modal: ModalSettings,
     #[serde(default)]
+    pub buckling: BucklingSettings,
+    #[serde(default)]
+    pub thermal: ThermalSettings,
+    #[serde(default, rename = "thermal_bc", skip_serializing_if = "Vec::is_empty")]
+    pub thermal_bcs: Vec<ThermalBcSpec>,
+    #[serde(default)]
     pub output: OutputSettings,
 }
 
@@ -103,6 +109,11 @@ pub struct MaterialSpec {
     pub yield_strength: Option<f64>,
     pub ultimate: Option<f64>,
     pub density: Option<f64>,
+    /// Thermal conductivity W/(m·K) and expansion 1/K (override the library).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conductivity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expansion: Option<f64>,
     /// Printed materials: modulus and strength along the build direction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub youngs_z: Option<f64>,
@@ -273,6 +284,60 @@ pub enum Load {
     Pressure { name: Option<String>, #[serde(rename = "where")] on: Selector, value: f64 },
     /// Acceleration field (mm/s²) acting on the material density, e.g. [0, 0, -9810].
     Gravity { name: Option<String>, vector: [f64; 3] },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BucklingSettings {
+    /// Number of buckling modes.
+    #[serde(default = "three")]
+    pub modes: usize,
+}
+
+impl Default for BucklingSettings {
+    fn default() -> Self {
+        Self { modes: three() }
+    }
+}
+
+fn three() -> usize {
+    3
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThermalSettings {
+    /// Stress-free temperature (°C).
+    #[serde(default = "twenty")]
+    pub reference_temperature: f64,
+    /// Also compute thermal stresses (needs constraints).
+    #[serde(default = "yes_bool")]
+    pub stress: bool,
+}
+
+impl Default for ThermalSettings {
+    fn default() -> Self {
+        Self { reference_temperature: twenty(), stress: true }
+    }
+}
+
+fn twenty() -> f64 {
+    20.0
+}
+fn yes_bool() -> bool {
+    true
+}
+
+/// Thermal boundary condition. Units: °C, W, W/(m²·K).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum ThermalBcSpec {
+    /// Fixed surface temperature (°C).
+    Temperature { name: Option<String>, #[serde(rename = "where")] on: Selector, value: f64 },
+    /// Heat input in W over the faces (negative removes heat).
+    Heat { name: Option<String>, #[serde(rename = "where")] on: Selector, power: f64 },
+    /// Convection: coefficient h in W/(m²·K) to an ambient temperature in °C.
+    Convection { name: Option<String>, #[serde(rename = "where")] on: Selector, h: f64, ambient: f64 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
