@@ -1,0 +1,27 @@
+# Natural frequencies of the aluminium L-bracket bolted to a wall.
+# Run: sv solve examples/bracket-modal.svs.toml --png examples/results/mode1.png
+
+[study]
+name = "l-bracket modes"
+analysis = "modal"
+
+[geometry]
+type = "file"
+path = "bracket.step"
+
+[mesh]
+size = 3.0
+
+[material]
+name = "al-6061-t6"
+
+[[constraint]]
+name = "wall"
+type = "fixed"
+where = { plane = { axis = "x", value = 0.0 } }
+
+[modal]
+modes = 6
+
+[output]
+directory = "results/bracket-modal"

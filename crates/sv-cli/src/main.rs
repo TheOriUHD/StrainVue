@@ -127,6 +127,9 @@ fn solve(path: &Path, json: bool, out: Option<PathBuf>, min_sf: Option<f64>, png
         study.solver.device = d;
     }
     let base = path.parent().unwrap_or(Path::new("."));
+    if study.study.analysis == sv_core::study::Analysis::Modal {
+        return solve_modal(&study, base, json, out, png, png_size);
+    }
     let run = sv_core::run_static(&study, base)?;
     let out_dir = out.unwrap_or_else(|| base.join(&study.output.directory));
     let mut written = Vec::new();
@@ -263,6 +266,63 @@ fn bench(cells: usize, devices: &str) -> Result<bool> {
         ok &= run.summary.pass;
     }
     Ok(ok)
+}
+
+fn solve_modal(study: &Study, base: &Path, json: bool, out: Option<PathBuf>, png: Option<&Path>, png_size: &str) -> Result<bool> {
+    let mesh = sv_core::build_mesh(study, base)?;
+    let run = sv_core::run_modal_with_mesh(study, mesh)?;
+    let out_dir = out.unwrap_or_else(|| base.join(&study.output.directory));
+    let mut written = if study.output.vtu { sv_core::write_modal_outputs(&out_dir, &run)? } else { Vec::new() };
+    std::fs::create_dir_all(&out_dir)?;
+    let summary_path = out_dir.join("summary.json");
+    std::fs::write(&summary_path, serde_json::to_string_pretty(&run.summary)?)?;
+    written.push(summary_path);
+    if let Some(png) = png {
+        let (w, h) = parse_size(png_size)?;
+        let (device, queue, _) = sv_render::headless_device()?;
+        let mut r = sv_render::Renderer::new(device, queue);
+        let mode = &run.solution.modes[0];
+        let mag: Vec<f64> = mode.chunks(3).map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt()).collect();
+        let (w, h, rgba) = r.snapshot(&sv_render::Snapshot {
+            mesh: &run.mesh,
+            displacement: Some(mode),
+            scalar: Some(&mag),
+            deform_fraction: 0.12,
+            bands: 12,
+            size: (w, h),
+            clip: None,
+        })?;
+        sv_render::write_png(png, w, h, &rgba)?;
+        written.push(png.to_path_buf());
+    }
+    let s = &run.summary;
+    if json {
+        println!("{}", serde_json::to_string_pretty(s)?);
+        return Ok(s.pass);
+    }
+    println!("StrainVue {}: {} (modal)", s.strainvue_version, s.study);
+    println!("  material: {} | process: {} | mass {:.4} kg", s.material.name, s.process.kind.label(), s.total_mass_kg);
+    println!("  mesh: {} nodes, {} TET10 elements, {} DOF", s.mesh.nodes, s.mesh.elements, s.mesh.dofs);
+    println!(
+        "  solver: LOBPCG + SA-AMG, {} iterations, {}/{} converged, {:.2} s",
+        s.solver.iterations,
+        s.solver.converged,
+        s.frequencies_hz.len(),
+        s.solver.assembly_s + s.solver.preconditioner_s + s.solver.solve_s
+    );
+    println!();
+    println!("  {:>4} {:>14} {:>12}", "mode", "frequency (Hz)", "residual");
+    for (i, (f, r)) in s.frequencies_hz.iter().zip(&s.solver.residuals).enumerate() {
+        println!("  {:>4} {:>14.3} {:>12.1e}", i + 1, f, r);
+    }
+    for w in &s.warnings {
+        println!("  warning: {w}");
+    }
+    println!();
+    for p in &written {
+        println!("  wrote {}", p.display());
+    }
+    Ok(s.pass)
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32)> {

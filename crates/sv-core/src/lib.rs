@@ -631,3 +631,98 @@ pub fn write_outputs(out_dir: &Path, run: &RunOutput) -> Result<Vec<PathBuf>> {
     write_vtu(&vtu, &run.prepared.mesh, &fields).with_context(|| format!("writing {}", vtu.display()))?;
     Ok(vec![vtu])
 }
+
+// ---------- modal analysis ----------
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ModalSummary {
+    pub strainvue_version: &'static str,
+    pub study: String,
+    pub analysis: &'static str,
+    pub units: Units,
+    pub material: ResolvedMaterial,
+    pub process: ProcessSummary,
+    pub mesh: MeshSummary,
+    /// Natural frequencies in Hz, ascending.
+    pub frequencies_hz: Vec<f64>,
+    pub total_mass_kg: f64,
+    pub solver: sv_fem::modal::ModalStats,
+    pub threads: usize,
+    pub warnings: Vec<String>,
+    pub pass: bool,
+}
+
+pub struct ModalOutput {
+    pub summary: ModalSummary,
+    pub mesh: Mesh,
+    pub solution: sv_fem::modal::ModalSolution,
+}
+
+/// Natural frequencies and mode shapes. Loads are ignored; constraints apply.
+pub fn run_modal_with_mesh(study: &Study, mesh: Mesh) -> Result<ModalOutput> {
+    if study.mesh.order != 2 {
+        bail!("only quadratic (order = 2) elements are supported for solving");
+    }
+    let prepared = prepare(study, mesh)?;
+    let rho = prepared.material.density.context("modal analysis needs a material density")?;
+    let process = process::build(&prepared.mesh, &prepared.material, study.process.as_ref())?;
+    // Infill zones carry proportionally less mass.
+    let infill = study.process.as_ref().filter(|p| p.kind == study::ProcessKind::Fdm).map_or(1.0, |p| p.infill_density);
+    let density: Vec<f64> = process
+        .field
+        .of_element
+        .iter()
+        .map(|&z| if process.zones.len() > 1 && z == 1 { rho * infill } else { rho })
+        .collect();
+    let total_mass: f64 = prepared
+        .mesh
+        .tets
+        .iter()
+        .enumerate()
+        .map(|(e, _)| {
+            let x = prepared.mesh.element_coords(e);
+            density[e] * sv_fem::tet10::GAUSS4.iter().map(|&(p, w)| w * sv_fem::tet10::gradients(&x, p).1).sum::<f64>()
+        })
+        .sum();
+    let n = study.modal.modes.clamp(1, 50);
+    let sol = sv_fem::modal::solve_modal(&prepared.mesh, &process.field, &density, &prepared.dirichlet, n, &Default::default())?;
+    let mut warnings = Vec::new();
+    if sol.stats.converged < sol.frequencies.len() {
+        warnings.push(format!("only {} of {} modes converged to 1e-6", sol.stats.converged, sol.frequencies.len()));
+    }
+    if !study.loads.is_empty() {
+        warnings.push("loads are ignored in a modal analysis (free vibration)".into());
+    }
+    let summary = ModalSummary {
+        strainvue_version: env!("CARGO_PKG_VERSION"),
+        study: study.study.name.clone(),
+        analysis: "modal",
+        units: UNITS,
+        material: prepared.material.clone(),
+        process: ProcessSummary { kind: process.process, zones: process.zones.clone(), notes: process.notes.clone() },
+        mesh: MeshSummary { element_type: "TET10", nodes: prepared.mesh.nodes.len(), elements: prepared.mesh.tets.len(), dofs: sol.ndof, nonzeros: 0 },
+        frequencies_hz: sol.frequencies.clone(),
+        total_mass_kg: total_mass * 1000.0,
+        threads: rayon::current_num_threads(),
+        pass: sol.stats.converged == sol.frequencies.len(),
+        solver: sol.stats.clone(),
+        warnings,
+    };
+    Ok(ModalOutput { summary, mesh: prepared.mesh, solution: sol })
+}
+
+pub fn write_modal_outputs(out_dir: &Path, run: &ModalOutput) -> Result<Vec<PathBuf>> {
+    use sv_io::vtu::{PointField, write_vtu};
+    std::fs::create_dir_all(out_dir)?;
+    let names: Vec<String> = (1..=run.solution.modes.len()).map(|i| format!("mode_{i}")).collect();
+    let fields: Vec<PointField> = run
+        .solution
+        .modes
+        .iter()
+        .zip(&names)
+        .map(|(m, n)| PointField { name: n, components: 3, component_names: &["ux", "uy", "uz"], data: m })
+        .collect();
+    let vtu = out_dir.join("modes.vtu");
+    write_vtu(&vtu, &run.mesh, &fields)?;
+    Ok(vec![vtu])
+}

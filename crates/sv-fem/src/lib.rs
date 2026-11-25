@@ -9,6 +9,7 @@ pub mod assembly;
 pub mod bc;
 pub mod error;
 pub mod material;
+pub mod modal;
 pub mod solver;
 pub mod sparse;
 pub mod tet10;

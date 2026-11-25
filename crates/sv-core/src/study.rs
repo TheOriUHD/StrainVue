@@ -25,6 +25,8 @@ pub struct Study {
     #[serde(default)]
     pub solver: SolverSettings,
     #[serde(default)]
+    pub modal: ModalSettings,
+    #[serde(default)]
     pub output: OutputSettings,
 }
 
@@ -271,6 +273,24 @@ pub enum Load {
     Pressure { name: Option<String>, #[serde(rename = "where")] on: Selector, value: f64 },
     /// Acceleration field (mm/s²) acting on the material density, e.g. [0, 0, -9810].
     Gravity { name: Option<String>, vector: [f64; 3] },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModalSettings {
+    /// Number of natural frequencies to compute.
+    #[serde(default = "six")]
+    pub modes: usize,
+}
+
+impl Default for ModalSettings {
+    fn default() -> Self {
+        Self { modes: six() }
+    }
+}
+
+fn six() -> usize {
+    6
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

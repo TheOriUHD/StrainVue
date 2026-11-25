@@ -6,8 +6,8 @@ use eframe::{egui_wgpu, wgpu};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use sv_core::study::{Constraint, Geometry, Load, MaterialSpec, ProcessKind, Selector, Study};
-use sv_core::{RunOutput, select_faces};
+use sv_core::study::{Analysis, Constraint, Geometry, Load, MaterialSpec, ProcessKind, Selector, Study};
+use sv_core::{ModalOutput, RunOutput, select_faces};
 use sv_mesh::Mesh;
 use sv_render::camera::Camera;
 use sv_render::surface::{Surface, slice};
@@ -23,6 +23,7 @@ struct Model {
 enum JobResult {
     Model(anyhow::Result<Mesh>, f64),
     Solved(anyhow::Result<Box<RunOutput>>, f64),
+    Modal(anyhow::Result<Box<ModalOutput>>, f64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,6 +52,8 @@ pub struct App {
 
     model: Option<Model>,
     results: Option<RunOutput>,
+    modal: Option<ModalOutput>,
+    mode_index: usize,
     job: Option<(Receiver<JobResult>, &'static str)>,
 
     selected: Option<Item>,
@@ -113,6 +116,8 @@ impl App {
             dirty: false,
             model: None,
             results: None,
+            modal: None,
+            mode_index: 0,
             job: None,
             selected: None,
             picking: false,
@@ -159,6 +164,7 @@ impl App {
         });
         self.job = Some((rx, "Meshing…"));
         self.results = None;
+        self.modal = None;
         self.field_values = None;
         self.show_results = false;
     }
@@ -169,6 +175,17 @@ impl App {
         let mesh = (*model.mesh).clone();
         let (tx, rx) = channel();
         let ctx = ctx.clone();
+        if study.study.analysis == Analysis::Modal {
+            std::thread::spawn(move || {
+                let t = std::time::Instant::now();
+                let r = sv_core::run_modal_with_mesh(&study, mesh).map(Box::new);
+                let _ = tx.send(JobResult::Modal(r, t.elapsed().as_secs_f64()));
+                ctx.request_repaint();
+            });
+            self.job = Some((rx, "Computing modes…"));
+            self.error = None;
+            return;
+        }
         std::thread::spawn(move || {
             let t = std::time::Instant::now();
             let r = sv_core::run_static_with_mesh(&study, mesh).map(Box::new);
@@ -205,11 +222,22 @@ impl App {
                     100.0 * run.summary.results.error_estimate
                 );
                 self.results = Some(*run);
+                self.modal = None;
                 self.show_results = true;
                 self.picking = false;
                 self.upload_results();
             }
-            JobResult::Solved(Err(e), _) => {
+            JobResult::Modal(Ok(run), dt) => {
+                self.status = format!("{} modes in {dt:.2} s (first {:.1} Hz)", run.summary.frequencies_hz.len(), run.summary.frequencies_hz.first().copied().unwrap_or(0.0));
+                self.modal = Some(*run);
+                self.results = None;
+                self.mode_index = 0;
+                self.show_results = true;
+                self.animate = true;
+                self.picking = false;
+                self.upload_mode();
+            }
+            JobResult::Modal(Err(e), _) | JobResult::Solved(Err(e), _) => {
                 self.error = Some(format!("{e:#}"));
                 self.status = "Solve failed".into();
             }
@@ -234,6 +262,17 @@ impl App {
         self.cap_key = None;
     }
 
+    fn upload_mode(&mut self) {
+        let (Some(model), Some(run)) = (&self.model, &self.modal) else { return };
+        let Some(mode) = run.solution.modes.get(self.mode_index) else { return };
+        let disp: Vec<[f32; 3]> = model.surface.node.iter().map(|&n| [0, 1, 2].map(|c| mode[3 * n as usize + c] as f32)).collect();
+        self.renderer.set_displacement(Some(&disp));
+        let mag: Vec<f64> = mode.chunks(3).map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt()).collect();
+        self.renderer.set_scalar(&model.surface.gather(&mag).iter().map(|&v| v as f32).collect::<Vec<_>>());
+        self.field_values = Some(mag);
+        self.cap_key = None;
+    }
+
     fn field_range(&self) -> (f64, f64) {
         let Some(v) = &self.field_values else { return (0.0, 1.0) };
         let (lo, hi) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
@@ -241,8 +280,9 @@ impl App {
     }
 
     fn auto_deform(&self) -> f32 {
-        match (&self.results, &self.model) {
-            (Some(r), Some(m)) => sv_render::auto_deform_scale(&r.solution.displacement, m.surface.radius(), 0.05),
+        match (&self.results, &self.modal, &self.model) {
+            (Some(r), _, Some(m)) => sv_render::auto_deform_scale(&r.solution.displacement, m.surface.radius(), 0.05),
+            (_, Some(r), Some(m)) => r.solution.modes.get(self.mode_index).map_or(0.0, |d| sv_render::auto_deform_scale(d, m.surface.radius(), 0.10)),
             _ => 0.0,
         }
     }
@@ -277,8 +317,9 @@ impl App {
             return;
         }
         let (Some(model), Some((n, d))) = (&self.model, self.clip_plane()) else { return };
-        let (disp, scalar) = match (&self.results, &self.field_values, self.show_results) {
-            (Some(r), Some(v), true) => (Some(r.solution.displacement.as_slice()), Some(v.as_slice())),
+        let (disp, scalar) = match (&self.results, &self.modal, &self.field_values, self.show_results) {
+            (Some(r), _, Some(v), true) => (Some(r.solution.displacement.as_slice()), Some(v.as_slice())),
+            (_, Some(r), Some(v), true) => (r.solution.modes.get(self.mode_index).map(|m| m.as_slice()), Some(v.as_slice())),
             _ => (None, None),
         };
         let s = slice(&model.mesh, n, d, disp, scalar);
@@ -400,6 +441,17 @@ impl App {
     }
 
     fn export_vtu(&mut self) {
+        if let Some(run) = &self.modal {
+            let Some(dir) = rfd::FileDialog::new().set_title("Export modes to folder").pick_folder() else { return };
+            match sv_core::write_modal_outputs(&dir, run) {
+                Ok(paths) => {
+                    let _ = std::fs::write(dir.join("summary.json"), serde_json::to_string_pretty(&run.summary).unwrap_or_default());
+                    self.status = format!("Exported {} and summary.json", paths[0].display());
+                }
+                Err(e) => self.error = Some(format!("Export failed: {e:#}")),
+            }
+            return;
+        }
         let Some(run) = &self.results else { return };
         let Some(dir) = rfd::FileDialog::new().set_title("Export results to folder").pick_folder() else { return };
         match sv_core::write_outputs(&dir, run) {
@@ -453,7 +505,7 @@ impl App {
                 self.solve(&ctx);
             }
             ui.separator();
-            if ui.add_enabled(self.results.is_some(), egui::Button::new("Export VTU…")).clicked() {
+            if ui.add_enabled(self.results.is_some() || self.modal.is_some(), egui::Button::new("Export VTU…")).clicked() {
                 self.export_vtu();
             }
             if ui.add_enabled(self.model.is_some(), egui::Button::new("Export PNG…")).clicked() {
@@ -474,6 +526,18 @@ impl App {
         ui.heading(format!("Study: {}{}", self.study.study.name, if self.dirty { " *" } else { "" }));
         ui.add_space(4.0);
 
+        ui.horizontal(|ui| {
+            ui.label("Analysis");
+            self.dirty |= ui.selectable_value(&mut self.study.study.analysis, Analysis::Static, "Static stress").changed();
+            self.dirty |= ui.selectable_value(&mut self.study.study.analysis, Analysis::Modal, "Modal (vibration)").changed();
+        });
+        if self.study.study.analysis == Analysis::Modal {
+            ui.horizontal(|ui| {
+                ui.label("Modes");
+                self.dirty |= ui.add(egui::DragValue::new(&mut self.study.modal.modes).range(1..=30)).changed();
+            });
+        }
+        ui.add_space(4.0);
         egui::CollapsingHeader::new("Geometry & mesh").default_open(true).show(ui, |ui| {
             let desc = match &self.study.geometry {
                 Geometry::Box { size, cells } => format!("Box {}×{}×{} mm, {:?} cells", size[0], size[1], size[2], cells),
@@ -793,8 +857,52 @@ impl App {
         }
     }
 
+    fn modal_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(run) = &self.modal else { return };
+        let s = &run.summary;
+        let mut pick = None;
+        ui.horizontal(|ui| {
+            if ui.selectable_label(self.show_results, "Show modes").clicked() {
+                self.show_results = true;
+                self.picking = false;
+                self.selected = None;
+            }
+            if ui.selectable_label(!self.show_results, "Show setup").clicked() {
+                self.show_results = false;
+            }
+        });
+        ui.label(format!("Mass {:.4} kg · {} DOF · {:.2} s", s.total_mass_kg, s.mesh.dofs, s.solver.assembly_s + s.solver.preconditioner_s + s.solver.solve_s));
+        egui::Grid::new("modes").num_columns(2).striped(true).show(ui, |ui| {
+            for (i, f) in s.frequencies_hz.iter().enumerate() {
+                if ui.selectable_label(self.mode_index == i, format!("Mode {}", i + 1)).clicked() {
+                    pick = Some(i);
+                }
+                ui.label(format!("{f:.2} Hz"));
+                ui.end_row();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Amplitude");
+            ui.add(egui::Slider::new(&mut self.deform_mult, 0.0..=5.0).text("× auto"));
+        });
+        ui.checkbox(&mut self.animate, "Animate vibration");
+        ui.checkbox(&mut self.show_edges, "Feature edges");
+        for w in &s.warnings {
+            ui.colored_label(Color32::from_rgb(240, 170, 40), format!("Warning: {w}"));
+        }
+        if let Some(i) = pick {
+            self.mode_index = i;
+            self.show_results = true;
+            self.upload_mode();
+        }
+    }
+
     fn results_panel(&mut self, ui: &mut egui::Ui) {
         ui.heading("Results");
+        if self.modal.is_some() {
+            self.modal_panel(ui);
+            return;
+        }
         let Some(run) = &self.results else {
             ui.label("Solve the study to see results.");
             return;
@@ -978,7 +1086,9 @@ impl App {
         let mut deform = if self.show_results { auto * self.deform_mult } else { 0.0 };
         if self.animate && self.show_results {
             self.anim_phase = (self.anim_phase + ui.input(|i| i.stable_dt) as f64 / 1.6).fract();
-            deform *= (0.5 - 0.5 * (std::f64::consts::TAU * self.anim_phase).cos()) as f32;
+            let phase = std::f64::consts::TAU * self.anim_phase;
+            // Static loads ramp 0 → 1 → 0; vibration modes swing ±.
+            deform *= if self.modal.is_some() { phase.sin() } else { 0.5 - 0.5 * phase.cos() } as f32;
             ui.ctx().request_repaint();
         }
 
@@ -1051,7 +1161,7 @@ impl App {
         p.text(
             bar.left_top() - Vec2::new(0.0, 10.0),
             egui::Align2::LEFT_BOTTOM,
-            format!("{} [{}]", self.field.label(), self.field.unit()),
+            if self.modal.is_some() { format!("Mode {} shape (relative)", self.mode_index + 1) } else { format!("{} [{}]", self.field.label(), self.field.unit()) },
             egui::FontId::proportional(13.0),
             Color32::from_gray(20),
         );
