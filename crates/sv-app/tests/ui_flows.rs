@@ -13,12 +13,17 @@ fn examples() -> PathBuf {
 }
 
 fn app_with(path: &Path) -> Harness<'static, App> {
-    let path = path.to_path_buf();
+    app_at(Some(path), 1.0)
+}
+
+fn app_at(path: Option<&Path>, ppp: f32) -> Harness<'static, App> {
+    let path = path.map(Path::to_path_buf);
     let mut h = Harness::builder()
         .with_size([1400.0, 900.0])
+        .with_pixels_per_point(ppp)
         .with_max_steps(10_000)
         .wgpu()
-        .build_eframe(move |cc| App::new(cc, Some(path)));
+        .build_eframe(move |cc| App::new(cc, path));
     settle(&mut h);
     h
 }
@@ -225,4 +230,44 @@ fn advanced_print_force_and_vibration() {
     assert_eq!(h.state().display(), Display::Results);
     assert!(!h.state().strength_scale_active(), "mode shapes use their own colour range");
     shot(&mut h, "13_modes");
+}
+
+/// Moving the mouse around (hover states) must not change the side panel's width,
+/// on a Retina scale, in each state of the setup panel.
+#[test]
+fn side_panel_width_is_stable_under_hover() {
+    fn width(h: &Harness<'static, App>) -> f32 {
+        // The "Open…" button sits at the panel's right edge.
+        h.get_by_label("Open…").rect().right()
+    }
+    fn sweep(h: &mut Harness<'static, App>, what: &str) {
+        let start = width(h);
+        for y in (60..880).step_by(23) {
+            for x in [20.0, 120.0, 220.0, 300.0, 330.0, 600.0, 1200.0] {
+                h.event(Event::PointerMoved(Pos2::new(x, y as f32)));
+                h.step();
+            }
+        }
+        let end = width(h);
+        assert!((end - start).abs() < 0.5, "{what}: panel width {start} → {end}");
+    }
+    let mut h = app_at(None, 2.0);
+    sweep(&mut h, "start screen");
+    // The start screen's file list stays inside its box, above the help line.
+    let rows: Vec<_> = h.get_all_by_label_contains(", study").map(|n| n.rect()).collect();
+    assert!(rows.len() >= 6, "examples listed: {}", rows.len());
+    let title = h.get_by_label("Start a load test").rect();
+    for r in &rows {
+        assert!(r.top() > title.bottom() && r.bottom() < 840.0, "example row outside the card: {r:?}");
+    }
+    shot(&mut h, "19_start_screen");
+    let mut h = app_at(Some(&examples().join("bracket-loadtest.svs.toml")), 2.0);
+    sweep(&mut h, "simple");
+    click_label(&mut h, "Advanced");
+    settle(&mut h);
+    sweep(&mut h, "advanced");
+    let face = h.state().regions().into_iter().find(|r| h.state().screen_point_of(r).is_some()).expect("a visible face");
+    click_region(&mut h, &face);
+    sweep(&mut h, "face selected");
+    shot(&mut h, "20_panel_after_hover");
 }

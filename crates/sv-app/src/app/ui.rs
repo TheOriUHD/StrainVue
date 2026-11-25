@@ -789,8 +789,14 @@ impl App {
     fn start_screen(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let ctx = ui.ctx().clone();
         let hovering_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        let card = Rect::from_center_size(rect.center(), Vec2::new(520.0, 380.0).min(rect.size() - Vec2::splat(40.0)));
-        // Drop zone outline.
+        // The card is as tall as its contents (measured last frame), never taller than the
+        // view; the file lists scroll inside it when they do not fit.
+        let size_id = egui::Id::unique("start_card_height");
+        let want = ctx.data(|d| d.get_temp::<f32>(size_id)).unwrap_or(380.0);
+        let card = Rect::from_center_size(
+            rect.center(),
+            Vec2::new(560.0f32.min(rect.width() - 40.0), want.min(rect.height() - 80.0)),
+        );
         let dash = if hovering_file { theme::ACCENT } else { theme::BORDER_STRONG };
         ui.painter().rect_stroke(
             card,
@@ -798,9 +804,10 @@ impl App {
             Stroke::new(if hovering_file { 2.0 } else { 1.0 }, dash),
             egui::StrokeKind::Inside,
         );
-        let mut child = ui.new_child(
-            egui::UiBuilder::new().max_rect(card.shrink(28.0)).layout(egui::Layout::top_down(egui::Align::Min)),
-        );
+        let inner = card.shrink(28.0);
+        let mut child =
+            ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+        child.set_clip_rect(inner.expand(4.0).intersect(ui.clip_rect()));
         let ui = &mut child;
         ui.label(RichText::new("Start a load test").size(18.0).strong().color(Color32::WHITE));
         ui.add_space(4.0);
@@ -821,25 +828,44 @@ impl App {
                 self.rebuild_model(&ctx);
             }
         });
+        let head = ui.min_rect().height();
         let examples = find_examples();
-        if !self.recent.is_empty() {
-            theme::section(ui, "Recent");
-            for p in self.recent.clone().iter().take(5) {
-                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let dir = p.parent().map(|d| d.display().to_string()).unwrap_or_default();
-                if theme::list_row(ui, false, &name, &dir, theme::ACCENT).clicked() {
-                    self.open_path(p, &ctx);
+        // Examples opened earlier are already listed below, whichever copy was opened.
+        let is_example = |p: &PathBuf| p.parent().and_then(|d| d.file_name()).is_some_and(|d| d == "examples");
+        let recent: Vec<PathBuf> = self.recent.iter().filter(|p| !is_example(p)).take(5).cloned().collect();
+        let mut open = None;
+        let lists = egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+            if !recent.is_empty() {
+                theme::section(ui, "Recent");
+                for p in &recent {
+                    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    let dir = p.parent().map(|d| d.display().to_string()).unwrap_or_default();
+                    if theme::list_row(ui, false, &name, &short_dir(&dir), theme::ACCENT).clicked() {
+                        open = Some(p.clone());
+                    }
                 }
             }
+            if !examples.is_empty() {
+                theme::section(ui, "Examples");
+                for p in &examples {
+                    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    let (title, kind) = match name.strip_suffix(".svs.toml") {
+                        Some(stem) => (stem.to_string(), "study"),
+                        None => (name.clone(), "part"),
+                    };
+                    if theme::list_row(ui, false, &title, kind, Color32::from_rgb(0x6B, 0x70, 0x78)).clicked() {
+                        open = Some(p.clone());
+                    }
+                }
+            }
+        });
+        let total = head + lists.content_size.y + 56.0 + ui.spacing().item_spacing.y;
+        if (total - want).abs() > 0.5 {
+            ctx.data_mut(|d| d.insert_temp(size_id, total));
+            ctx.request_repaint();
         }
-        if !examples.is_empty() {
-            theme::section(ui, "Examples");
-            for p in examples.iter().take(6) {
-                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                if theme::list_row(ui, false, &name, "example", Color32::from_rgb(0x6B, 0x70, 0x78)).clicked() {
-                    self.open_path(p, &ctx);
-                }
-            }
+        if let Some(p) = open {
+            self.open_path(&p, &ctx);
         }
     }
 
@@ -1097,6 +1123,14 @@ pub(super) fn turbo_pub(x: f32) -> Color32 {
 }
 
 /// Example studies and parts shipped next to the app or in the source tree.
+/// "~/…/examples" style path for list rows: home folder shortened, long paths cut from the left.
+fn short_dir(dir: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let d = if !home.is_empty() && dir.starts_with(&home) { format!("~{}", &dir[home.len()..]) } else { dir.to_string() };
+    let n = d.chars().count();
+    if n > 34 { format!("…{}", d.chars().skip(n - 33).collect::<String>()) } else { d }
+}
+
 fn find_examples() -> Vec<PathBuf> {
     let mut dirs = vec![PathBuf::from("examples")];
     if let Ok(exe) = std::env::current_exe()
@@ -1106,6 +1140,8 @@ fn find_examples() -> Vec<PathBuf> {
         dirs.push(d.join("../../examples"));
         dirs.push(d.join("examples"));
     }
+    // Running from the source tree (cargo run / cargo test).
+    dirs.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples")));
     for d in dirs {
         if let Ok(rd) = std::fs::read_dir(&d) {
             let mut v: Vec<PathBuf> = rd
@@ -1200,9 +1236,9 @@ impl eframe::App for App {
             .stroke(Stroke::new(1.0, BORDER));
         egui::Panel::left("setup").resizable(true).default_size(320.0).size_range(270.0..=460.0).frame(side).show(
             ui,
-            |ui| {
+            |ui| fixed_width(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.setup_panel(ui));
-            },
+            }),
         );
         egui::Panel::right("properties")
             .resizable(true)
@@ -1210,9 +1246,23 @@ impl eframe::App for App {
             .size_range(270.0..=460.0)
             .frame(side)
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.properties_panel(ui));
+                fixed_width(ui, |ui| {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.properties_panel(ui));
+                })
             });
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
         let _ = ACCENT_HOVER;
     }
+}
+
+/// Lay out a side panel's contents in exactly the space the panel has. egui grows a panel
+/// to fit whatever its contents report; wrapped text is rounded up to whole screen pixels,
+/// so a panel left to size itself creeps wider every frame. Here the panel only ever sees
+/// its own rect, and anything wider is clipped.
+fn fixed_width(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let rect = ui.available_rect_before_wrap();
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(*ui.layout()));
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    add(&mut child);
+    ui.allocate_rect(rect, egui::Sense::hover());
 }
