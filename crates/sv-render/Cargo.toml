@@ -1,0 +1,19 @@
+[package]
+name = "sv-render"
+description = "StrainVue GPU renderer (wgpu: Metal, Vulkan, DX12): contours, deformation, section cuts, PNG export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sv-mesh.workspace = true
+wgpu = "30"
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.34"
+png = "0.18"
+pollster = "1"
+anyhow.workspace = true
+
+[lints]
+workspace = true

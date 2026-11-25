@@ -37,16 +37,26 @@ pub fn find_gmsh() -> Option<PathBuf> {
         }
     }
     let exe = if cfg!(windows) { "gmsh.exe" } else { "gmsh" };
-    if let Ok(me) = std::env::current_exe() {
-        if let Some(dir) = me.parent() {
+    if let Ok(me) = std::env::current_exe()
+        && let Some(dir) = me.parent() {
             let p = dir.join(exe);
             if p.is_file() {
                 return Some(p);
             }
         }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if let Some(p) = std::env::split_paths(&path).map(|d| d.join(exe)).find(|p| p.is_file()) {
+        return Some(p);
     }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join(exe)).find(|p| p.is_file())
+    // Apps started from a desktop launcher often miss shell PATH entries.
+    let common: &[&str] = if cfg!(target_os = "macos") {
+        &["/opt/homebrew/bin/gmsh", "/usr/local/bin/gmsh", "/Applications/Gmsh.app/Contents/MacOS/gmsh"]
+    } else if cfg!(windows) {
+        &["C:\\Program Files\\gmsh\\gmsh.exe", "C:\\gmsh\\gmsh.exe"]
+    } else {
+        &["/usr/bin/gmsh", "/usr/local/bin/gmsh", "/snap/bin/gmsh"]
+    };
+    common.iter().map(PathBuf::from).find(|p| p.is_file())
 }
 
 /// Gmsh version string, if available.

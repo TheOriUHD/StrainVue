@@ -110,8 +110,11 @@ pub enum Selector {
     Box { min: [f64; 3], max: [f64; 3] },
     /// Boundary faces on a cylinder (axis through `point` along `direction`).
     Cylinder { point: [f64; 3], direction: [f64; 3], radius: f64 },
-    /// A named surface group from the mesh/CAD file.
+    /// A named surface group from the mesh/CAD file (`face:<id>` for CAD faces,
+    /// `region:<k>` for auto-detected regions of generated or STL meshes).
     Group(String),
+    /// Several named surface groups.
+    Groups(Vec<String>),
     /// The whole boundary.
     All,
 }

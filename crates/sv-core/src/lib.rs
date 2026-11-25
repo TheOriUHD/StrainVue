@@ -46,8 +46,18 @@ pub fn resolve_material(spec: &MaterialSpec) -> Result<ResolvedMaterial> {
     })
 }
 
+/// Feature angle used to split generated and STL meshes into selectable regions.
+pub const FEATURE_ANGLE_DEG: f64 = 30.0;
+
 /// Build the analysis mesh for a study. `base` is the study file's directory.
+/// Meshes without CAD face groups get `region:<k>` groups from feature-angle segmentation.
 pub fn build_mesh(study: &Study, base: &Path) -> Result<Mesh> {
+    let mut mesh = build_raw_mesh(study, base)?;
+    mesh.ensure_face_groups(FEATURE_ANGLE_DEG);
+    Ok(mesh)
+}
+
+fn build_raw_mesh(study: &Study, base: &Path) -> Result<Mesh> {
     match &study.geometry {
         Geometry::Box { size, cells } => {
             if size.iter().any(|&s| s <= 0.0) || cells.contains(&0) {
@@ -144,16 +154,23 @@ pub fn select_faces(mesh: &Mesh, boundary: &[BoundaryFace], sel: &Selector) -> R
             let rtol = tol.max(1e-4 * radius);
             boundary.iter().filter(|f| inside(f, &|p| (dist(p) - radius).abs() <= rtol)).copied().collect()
         }
-        Selector::Group(name) => {
-            let g = mesh
-                .groups
-                .iter()
-                .find(|g| &g.name == name)
-                .with_context(|| format!("no surface group '{name}' (available: {})", group_list(mesh)))?;
-            boundary.iter().filter(|f| g.faces.contains(&f.key())).copied().collect()
-        }
+        Selector::Group(name) => select_groups(mesh, boundary, std::slice::from_ref(name))?,
+        Selector::Groups(names) => select_groups(mesh, boundary, names)?,
     };
     Ok(faces)
+}
+
+fn select_groups(mesh: &Mesh, boundary: &[BoundaryFace], names: &[String]) -> Result<Vec<BoundaryFace>> {
+    let groups = names
+        .iter()
+        .map(|name| {
+            mesh.groups
+                .iter()
+                .find(|g| &g.name == name)
+                .with_context(|| format!("no surface group '{name}' (available: {})", group_list(mesh)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(boundary.iter().filter(|f| groups.iter().any(|g| g.faces.contains(&f.key()))).copied().collect())
 }
 
 fn group_list(mesh: &Mesh) -> String {
@@ -349,13 +366,17 @@ fn argmax(v: impl Iterator<Item = f64>) -> (usize, f64) {
 
 /// Run a linear static study end to end.
 pub fn run_static(study: &Study, base: &Path) -> Result<RunOutput> {
+    run_static_with_mesh(study, build_mesh(study, base)?)
+}
+
+/// Run a linear static study on an already-built mesh (used by the desktop app).
+pub fn run_static_with_mesh(study: &Study, mesh: Mesh) -> Result<RunOutput> {
     if study.study.analysis != study::Analysis::Static {
         bail!("analysis '{:?}' is not available in `run_static`", study.study.analysis);
     }
     if study.mesh.order != 2 {
         bail!("only quadratic (order = 2) elements are supported for solving");
     }
-    let mesh = build_mesh(study, base)?;
     let prepared = prepare(study, mesh)?;
     let mat = Isotropic::new(prepared.material.youngs, prepared.material.poisson);
     let opts = SolverOptions {

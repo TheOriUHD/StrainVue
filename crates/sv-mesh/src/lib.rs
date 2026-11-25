@@ -327,3 +327,104 @@ mod tests {
         assert!(s.iter().all(|v| v.abs() < 1e-12));
     }
 }
+
+/// Surface regions for picking and display: one region per CAD face group
+/// (`face:<id>`) when the mesh has them, otherwise flood-filled patches split
+/// at edges sharper than `feature_angle_deg`.
+pub struct Regions {
+    /// Region index per boundary face (same order as the input faces).
+    pub of_face: Vec<u32>,
+    pub names: Vec<String>,
+}
+
+fn face_normal(mesh: &Mesh, f: &BoundaryFace) -> Point {
+    let p = [0, 1, 2].map(|i| mesh.nodes[f.nodes[i] as usize]);
+    let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+    let l = dot(n, n).sqrt();
+    if l > 0.0 { n.map(|v| v / l) } else { n }
+}
+
+impl Mesh {
+    pub fn regions(&self, faces: &[BoundaryFace], feature_angle_deg: f64) -> Regions {
+        let cad: Vec<&FaceGroup> = self.groups.iter().filter(|g| g.name.starts_with("face:")).collect();
+        if !cad.is_empty() {
+            let mut of_face = vec![u32::MAX; faces.len()];
+            for (i, f) in faces.iter().enumerate() {
+                let k = f.key();
+                if let Some(r) = cad.iter().position(|g| g.faces.contains(&k)) {
+                    of_face[i] = r as u32;
+                }
+            }
+            let mut names: Vec<String> = cad.iter().map(|g| g.name.clone()).collect();
+            // Faces not covered by any CAD group get their own region.
+            if of_face.contains(&u32::MAX) {
+                names.push("face:unassigned".into());
+                let last = (names.len() - 1) as u32;
+                of_face.iter_mut().filter(|r| **r == u32::MAX).for_each(|r| *r = last);
+            }
+            return Regions { of_face, names };
+        }
+        // Flood fill over edge-adjacent faces with similar normals.
+        let cos_limit = feature_angle_deg.to_radians().cos();
+        let normals: Vec<Point> = faces.iter().map(|f| face_normal(self, f)).collect();
+        let mut by_edge: HashMap<(u32, u32), Vec<u32>> = HashMap::with_capacity(faces.len() * 2);
+        for (i, f) in faces.iter().enumerate() {
+            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                let (x, y) = (f.nodes[a], f.nodes[b]);
+                by_edge.entry(if x < y { (x, y) } else { (y, x) }).or_default().push(i as u32);
+            }
+        }
+        let mut of_face = vec![u32::MAX; faces.len()];
+        let mut names = Vec::new();
+        let mut stack = Vec::new();
+        for seed in 0..faces.len() {
+            if of_face[seed] != u32::MAX {
+                continue;
+            }
+            let r = names.len() as u32;
+            names.push(format!("region:{}", names.len() + 1));
+            of_face[seed] = r;
+            stack.push(seed as u32);
+            while let Some(i) = stack.pop() {
+                let f = &faces[i as usize];
+                for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                    let (x, y) = (f.nodes[a], f.nodes[b]);
+                    for &j in &by_edge[&if x < y { (x, y) } else { (y, x) }] {
+                        if of_face[j as usize] == u32::MAX && dot(normals[i as usize], normals[j as usize]) >= cos_limit {
+                            of_face[j as usize] = r;
+                            stack.push(j);
+                        }
+                    }
+                }
+            }
+        }
+        Regions { of_face, names }
+    }
+
+    /// Add `region:<k>` face groups from feature-angle segmentation when the mesh has none.
+    pub fn ensure_face_groups(&mut self, feature_angle_deg: f64) {
+        if !self.groups.is_empty() {
+            return;
+        }
+        let faces = self.boundary_faces();
+        let regions = self.regions(&faces, feature_angle_deg);
+        let mut groups: Vec<FaceGroup> = regions.names.iter().map(|n| FaceGroup { name: n.clone(), faces: Default::default() }).collect();
+        for (f, &r) in faces.iter().zip(&regions.of_face) {
+            groups[r as usize].faces.insert(f.key());
+        }
+        self.groups = groups;
+    }
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+
+    #[test]
+    fn box_has_six_regions() {
+        let mut m = to_tet10(&box_tet4([2.0, 1.0, 1.0], [4, 2, 2]));
+        m.ensure_face_groups(30.0);
+        assert_eq!(m.groups.len(), 6);
+        assert_eq!(m.groups.iter().map(|g| g.faces.len()).sum::<usize>(), m.boundary_faces().len());
+    }
+}

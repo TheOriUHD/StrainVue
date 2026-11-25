@@ -32,6 +32,12 @@ enum Command {
         /// Exit with status 1 if the minimum safety factor is below this.
         #[arg(long)]
         min_safety_factor: Option<f64>,
+        /// Render a von Mises contour image of the deformed part (GPU).
+        #[arg(long)]
+        png: Option<PathBuf>,
+        /// Image size for --png, WIDTHxHEIGHT.
+        #[arg(long, default_value = "1600x1000")]
+        png_size: String,
     },
     /// Mesh a CAD/STL/MSH file and report mesh statistics (optionally export VTU).
     Mesh {
@@ -92,7 +98,7 @@ fn run() -> Result<bool> {
         rayon::ThreadPoolBuilder::new().num_threads(n).build_global().context("configuring thread pool")?;
     }
     match cli.command {
-        Command::Solve { study, json, out, min_safety_factor } => solve(&study, json, out, min_safety_factor),
+        Command::Solve { study, json, out, min_safety_factor, png, png_size } => solve(&study, json, out, min_safety_factor, png.as_deref(), &png_size),
         Command::Mesh { input, size, vtu } => mesh(&input, size, vtu.as_deref()),
         Command::Init { path } => init(&path),
         Command::Materials { json } => materials(json),
@@ -101,7 +107,7 @@ fn run() -> Result<bool> {
     }
 }
 
-fn solve(path: &Path, json: bool, out: Option<PathBuf>, min_sf: Option<f64>) -> Result<bool> {
+fn solve(path: &Path, json: bool, out: Option<PathBuf>, min_sf: Option<f64>, png: Option<&Path>, png_size: &str) -> Result<bool> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let study = Study::from_toml(&text).with_context(|| format!("parsing {}", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("."));
@@ -115,6 +121,25 @@ fn solve(path: &Path, json: bool, out: Option<PathBuf>, min_sf: Option<f64>) -> 
     let summary_path = out_dir.join("summary.json");
     std::fs::write(&summary_path, serde_json::to_string_pretty(&run.summary)?)?;
     written.push(summary_path);
+    if let Some(png) = png {
+        let (w, h) = parse_size(png_size)?;
+        let (device, queue, adapter) = sv_render::headless_device()?;
+        let mut r = sv_render::Renderer::new(device, queue);
+        let (w, h, rgba) = r.snapshot(&sv_render::Snapshot {
+            mesh: &run.prepared.mesh,
+            displacement: Some(&run.solution.displacement),
+            scalar: Some(&run.solution.von_mises),
+            deform_fraction: 0.05,
+            bands: 12,
+            size: (w, h),
+            clip: None,
+        })?;
+        sv_render::write_png(png, w, h, &rgba)?;
+        if !json {
+            println!("  rendered on {adapter}");
+        }
+        written.push(png.to_path_buf());
+    }
 
     let s = &run.summary;
     let mut pass = s.pass;
@@ -165,6 +190,11 @@ fn solve(path: &Path, json: bool, out: Option<PathBuf>, min_sf: Option<f64>) -> 
         println!("  result: FAIL");
     }
     Ok(pass)
+}
+
+fn parse_size(s: &str) -> Result<(u32, u32)> {
+    let (w, h) = s.split_once('x').context("size must look like 1600x1000")?;
+    Ok((w.trim().parse()?, h.trim().parse()?))
 }
 
 fn mesh(input: &Path, size: f64, vtu: Option<&Path>) -> Result<bool> {

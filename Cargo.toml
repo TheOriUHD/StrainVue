@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/sv-mesh", "crates/sv-fem", "crates/sv-io", "crates/sv-geom", "crates/sv-core", "crates/sv-verify", "crates/sv-cli"]
+members = ["crates/sv-mesh", "crates/sv-fem", "crates/sv-io", "crates/sv-geom", "crates/sv-core", "crates/sv-render", "crates/sv-verify", "crates/sv-cli", "crates/sv-app"]
 
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
-rust-version = "1.85"
+rust-version = "1.95"
 
 [workspace.dependencies]
 sv-mesh = { path = "crates/sv-mesh" }
@@ -15,6 +15,7 @@ sv-io = { path = "crates/sv-io" }
 sv-verify = { path = "crates/sv-verify" }
 sv-core = { path = "crates/sv-core" }
 sv-geom = { path = "crates/sv-geom" }
+sv-render = { path = "crates/sv-render" }
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

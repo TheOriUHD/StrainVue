@@ -12,7 +12,7 @@ See [PLAN.md](PLAN.md) for the architecture and roadmap.
 
 ## Build
 
-Requires Rust 1.85+ (rustup). On macOS with Homebrew:
+Requires Rust 1.95+ (rustup). On macOS with Homebrew:
 
 ```bash
 export PATH=/opt/homebrew/opt/rustup/bin:$PATH

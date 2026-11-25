@@ -159,7 +159,7 @@ mod tests {
                 let mut v = Vec::new();
                 for j in 0..nc {
                     s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    if (s >> 33) % 3 == 0 {
+                    if (s >> 33).is_multiple_of(3) {
                         c.push(j as u32);
                         v.push(((s >> 40) % 17) as f64 - 8.0);
                     }
