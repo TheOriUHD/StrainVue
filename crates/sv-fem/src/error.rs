@@ -73,7 +73,9 @@ pub fn zz_estimate(mesh: &Mesh, materials: &MaterialField, u: &[f64], nodal_stre
                     }
                 }
                 let diff: [f64; 6] = std::array::from_fn(|c| ss[c] - sh[c]);
-                let q = |v: &[f64; 6]| (0..6).map(|i| v[i] * (0..6).map(|j| compliance[i][j] * v[j]).sum::<f64>()).sum::<f64>();
+                let q = |v: &[f64; 6]| {
+                    (0..6).map(|i| v[i] * (0..6).map(|j| compliance[i][j] * v[j]).sum::<f64>()).sum::<f64>()
+                };
                 eta2 += w * det * q(&diff);
                 energy += w * det * q(&sh);
             }

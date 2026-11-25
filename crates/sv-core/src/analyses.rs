@@ -57,7 +57,9 @@ pub fn run_thermal_with_mesh(study: &Study, mesh: Mesh) -> Result<ThermalOutput>
     let mut names = Vec::new();
     for (i, b) in study.thermal_bcs.iter().enumerate() {
         let (name, on) = match b {
-            ThermalBcSpec::Temperature { name, on, .. } | ThermalBcSpec::Heat { name, on, .. } | ThermalBcSpec::Convection { name, on, .. } => (name, on),
+            ThermalBcSpec::Temperature { name, on, .. }
+            | ThermalBcSpec::Heat { name, on, .. }
+            | ThermalBcSpec::Convection { name, on, .. } => (name, on),
         };
         let label = name.clone().unwrap_or_else(|| format!("thermal {}", i + 1));
         let faces = select_faces(&mesh, &boundary, on)?;
@@ -68,7 +70,9 @@ pub fn run_thermal_with_mesh(study: &Study, mesh: Mesh) -> Result<ThermalOutput>
             ThermalBcSpec::Temperature { value, .. } => ThermalBc::Temperature { faces, value: *value },
             ThermalBcSpec::Heat { power, .. } => ThermalBc::Heat { faces, power: *power },
             // W/(m²·K) → W/(mm²·K)
-            ThermalBcSpec::Convection { h, ambient, .. } => ThermalBc::Convection { faces, h: h * 1e-6, ambient: *ambient },
+            ThermalBcSpec::Convection { h, ambient, .. } => {
+                ThermalBc::Convection { faces, h: h * 1e-6, ambient: *ambient }
+            }
         });
         names.push(label);
     }
@@ -78,13 +82,21 @@ pub fn run_thermal_with_mesh(study: &Study, mesh: Mesh) -> Result<ThermalOutput>
     }
     // Process: FDM infill conducts in proportion to its density.
     let pm = process::build(&mesh, &mat, study.process.as_ref())?;
-    let infill = study.process.as_ref().filter(|p| p.kind == crate::study::ProcessKind::Fdm).map_or(1.0, |p| p.infill_density);
-    let k: Vec<f64> = pm.field.of_element.iter().map(|&z| k_si * 1e-3 * if pm.zones.len() > 1 && z == 1 { infill } else { 1.0 }).collect();
+    let infill =
+        study.process.as_ref().filter(|p| p.kind == crate::study::ProcessKind::Fdm).map_or(1.0, |p| p.infill_density);
+    let k: Vec<f64> = pm
+        .field
+        .of_element
+        .iter()
+        .map(|&z| k_si * 1e-3 * if pm.zones.len() > 1 && z == 1 { infill } else { 1.0 })
+        .collect();
     let opts = sv_fem::solver::PcgOptions { rel_tol: study.solver.tolerance, max_iter: study.solver.max_iterations };
     let sol = solve_thermal(&mesh, &k, &bcs, &opts, &Default::default());
 
     let ext = |(node, value): (usize, f64)| Extremum { value, node, location: mesh.nodes[node] };
-    let argmax = |v: &mut dyn Iterator<Item = f64>| v.enumerate().fold((0, f64::NEG_INFINITY), |a, (i, x)| if x > a.1 { (i, x) } else { a });
+    let argmax = |v: &mut dyn Iterator<Item = f64>| {
+        v.enumerate().fold((0, f64::NEG_INFINITY), |a, (i, x)| if x > a.1 { (i, x) } else { a })
+    };
     let max_t = ext(argmax(&mut sol.temperature.iter().copied()));
     let mut min_t = ext(argmax(&mut sol.temperature.iter().map(|t| -t)));
     min_t.value = -min_t.value;
@@ -112,7 +124,13 @@ pub fn run_thermal_with_mesh(study: &Study, mesh: Mesh) -> Result<ThermalOutput>
         study: study.study.name.clone(),
         analysis: "steady-state thermal",
         material: mat,
-        mesh: MeshSummary { element_type: "TET10", nodes: mesh.nodes.len(), elements: mesh.tets.len(), dofs: mesh.nodes.len(), nonzeros: 0 },
+        mesh: MeshSummary {
+            element_type: "TET10",
+            nodes: mesh.nodes.len(),
+            elements: mesh.tets.len(),
+            dofs: mesh.nodes.len(),
+            nonzeros: 0,
+        },
         min_temperature: min_t,
         max_temperature: max_t,
         heat_flows: names.into_iter().zip(&sol.heat_flows).map(|(name, &watts)| HeatFlow { name, watts }).collect(),
@@ -160,7 +178,14 @@ pub fn run_buckling_with_mesh(study: &Study, mesh: Mesh) -> Result<BucklingOutpu
     s.study.analysis = Analysis::Static;
     let static_run = crate::run_static_inner(&s, mesh, None)?;
     let p = prepare(study, static_run.prepared.mesh.clone())?;
-    let sol = sv_fem::buckling::solve_buckling(&p.mesh, &static_run.process.field, &p.dirichlet, &static_run.solution.displacement, study.buckling.modes.clamp(1, 20), &Default::default())?;
+    let sol = sv_fem::buckling::solve_buckling(
+        &p.mesh,
+        &static_run.process.field,
+        &p.dirichlet,
+        &static_run.solution.displacement,
+        study.buckling.modes.clamp(1, 20),
+        &Default::default(),
+    )?;
     let mut warnings = static_run.summary.warnings.clone();
     if sol.factors.is_empty() {
         warnings.push("no compressive instability found: these loads do not buckle the part".into());
@@ -209,7 +234,12 @@ pub fn write_buckling_outputs(out_dir: &std::path::Path, run: &BucklingOutput) -
     use sv_io::vtu::{PointField, write_vtu};
     let mut paths = crate::write_outputs(out_dir, &run.static_run)?;
     let names: Vec<String> = (1..=run.modes.len()).map(|i| format!("buckling_mode_{i}")).collect();
-    let fields: Vec<PointField> = run.modes.iter().zip(&names).map(|(m, n)| PointField { name: n, components: 3, component_names: &["ux", "uy", "uz"], data: m }).collect();
+    let fields: Vec<PointField> = run
+        .modes
+        .iter()
+        .zip(&names)
+        .map(|(m, n)| PointField { name: n, components: 3, component_names: &["ux", "uy", "uz"], data: m })
+        .collect();
     let p = out_dir.join("buckling_modes.vtu");
     write_vtu(&p, &run.static_run.prepared.mesh, &fields)?;
     paths.push(p);

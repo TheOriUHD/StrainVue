@@ -79,10 +79,18 @@ fn fix_where(mesh: &Mesh, bc: &mut Dirichlet, component: usize, pred: impl Fn(Po
 }
 
 fn solve(mesh: &Mesh, mat: &Isotropic, bc: &Dirichlet, load: &[f64]) -> StaticSolution {
-    sv_fem::solve_linear_static(mesh, mat, bc, load, &SolverOptions::default()).expect("generated meshes have no bad elements")
+    sv_fem::solve_linear_static(mesh, mat, bc, load, &SolverOptions::default())
+        .expect("generated meshes have no bad elements")
 }
 
-fn finish(case: &'static str, description: String, reference: &'static str, mesh: Mesh, sol: StaticSolution, checks: Vec<Check>) -> CaseOutput {
+fn finish(
+    case: &'static str,
+    description: String,
+    reference: &'static str,
+    mesh: Mesh,
+    sol: StaticSolution,
+    checks: Vec<Check>,
+) -> CaseOutput {
     let report = CaseReport {
         case,
         description,
@@ -132,7 +140,15 @@ pub struct Cantilever {
 impl Default for Cantilever {
     fn default() -> Self {
         // Steel bar 100 x 10 x 10 mm, 100 N tip load.
-        Self { length: 100.0, width: 10.0, height: 10.0, youngs: 210_000.0, poisson: 0.3, load: -100.0, cells: [40, 4, 4] }
+        Self {
+            length: 100.0,
+            width: 10.0,
+            height: 10.0,
+            youngs: 210_000.0,
+            poisson: 0.3,
+            load: -100.0,
+            cells: [40, 4, 4],
+        }
     }
 }
 
@@ -182,7 +198,10 @@ impl Cantilever {
         let [cx, cy, cz] = self.cells;
         finish(
             "cantilever",
-            format!("Clamped steel bar {} x {} x {} mm, {} N end shear, {cx}x{cy}x{cz} cells x 6 TET10", self.length, self.width, self.height, self.load),
+            format!(
+                "Clamped steel bar {} x {} x {} mm, {} N end shear, {cx}x{cy}x{cz} cells x 6 TET10",
+                self.length, self.width, self.height, self.load
+            ),
             "Timoshenko beam theory (Cowper shear coefficient); Euler-Bernoulli bending stress",
             mesh,
             sol,
@@ -258,7 +277,10 @@ impl Lame {
         let [cr, ct, cz] = self.cells;
         finish(
             "lame_cylinder",
-            format!("Thick cylinder a={ri} b={ro} mm, p={} MPa internal, plane strain quarter model, {cr}x{ct}x{cz} cells", self.pressure),
+            format!(
+                "Thick cylinder a={ri} b={ro} mm, p={} MPa internal, plane strain quarter model, {cr}x{ct}x{cz} cells",
+                self.pressure
+            ),
             "Lamé closed-form solution (plane strain)",
             mesh,
             sol,
@@ -285,7 +307,15 @@ pub struct Kirsch {
 
 impl Default for Kirsch {
     fn default() -> Self {
-        Self { radius: 5.0, half_width: 100.0, half_thickness: 0.5, stress: 10.0, youngs: 70_000.0, poisson: 0.33, cells: [24, 32, 1] }
+        Self {
+            radius: 5.0,
+            half_width: 100.0,
+            half_thickness: 0.5,
+            stress: 10.0,
+            youngs: 70_000.0,
+            poisson: 0.33,
+            cells: [24, 32, 1],
+        }
     }
 }
 
@@ -397,9 +427,27 @@ pub type CaseFn = Box<dyn Fn() -> CaseOutput + Sync>;
 pub fn all_cases(refine: usize) -> Vec<(&'static str, CaseFn)> {
     let k = refine.max(1);
     vec![
-        ("cantilever", Box::new(move || { let d = Cantilever::default(); Cantilever { cells: refined(d.cells, k, true), ..d }.run() })),
-        ("lame_cylinder", Box::new(move || { let d = Lame::default(); Lame { cells: refined(d.cells, k, false), ..d }.run() })),
-        ("kirsch_plate_hole", Box::new(move || { let d = Kirsch::default(); Kirsch { cells: refined(d.cells, k, false), ..d }.run() })),
+        (
+            "cantilever",
+            Box::new(move || {
+                let d = Cantilever::default();
+                Cantilever { cells: refined(d.cells, k, true), ..d }.run()
+            }),
+        ),
+        (
+            "lame_cylinder",
+            Box::new(move || {
+                let d = Lame::default();
+                Lame { cells: refined(d.cells, k, false), ..d }.run()
+            }),
+        ),
+        (
+            "kirsch_plate_hole",
+            Box::new(move || {
+                let d = Kirsch::default();
+                Kirsch { cells: refined(d.cells, k, false), ..d }.run()
+            }),
+        ),
         ("nafems_le1", Box::new(move || NafemsLe1 { cells: refined(NafemsLe1::default().cells, k, false) }.run())),
     ]
 }
@@ -410,7 +458,15 @@ mod tests {
 
     fn assert_pass(out: CaseOutput) {
         for c in &out.report.checks {
-            assert!(c.pass, "{}: {}: computed {} vs reference {} ({:.3}%)", out.report.case, c.name, c.computed, c.reference, 100.0 * c.rel_error);
+            assert!(
+                c.pass,
+                "{}: {}: computed {} vs reference {} ({:.3}%)",
+                out.report.case,
+                c.name,
+                c.computed,
+                c.reference,
+                100.0 * c.rel_error
+            );
         }
         assert!(out.report.solver.converged);
     }

@@ -167,13 +167,16 @@ fn strength(a: &Csr, nodes: &NodeMap, theta: f64) -> Vec<Vec<u32>> {
             out
         })
         .collect();
-    let diag: Vec<f64> = (0..nn).map(|n| blocks[n].iter().find(|e| e.0 as usize == n).map_or(0.0, |e| e.1.sqrt())).collect();
+    let diag: Vec<f64> =
+        (0..nn).map(|n| blocks[n].iter().find(|e| e.0 as usize == n).map_or(0.0, |e| e.1.sqrt())).collect();
     (0..nn)
         .into_par_iter()
         .map(|n| {
             blocks[n]
                 .iter()
-                .filter(|&&(j, s)| j as usize != n && s.sqrt() >= theta * (diag[n] * diag[j as usize]).sqrt() && s > 0.0)
+                .filter(|&&(j, s)| {
+                    j as usize != n && s.sqrt() >= theta * (diag[n] * diag[j as usize]).sqrt() && s > 0.0
+                })
                 .map(|&(j, _)| j)
                 .collect()
         })
@@ -230,7 +233,13 @@ type AggregateBasis = (Vec<usize>, Vec<Vec<f64>>, Vec<[f64; 6]>);
 
 /// Tentative prolongator from per-aggregate modified Gram-Schmidt of the nullspace.
 /// Returns (P_tent, coarse nullspace, coarse node map).
-fn tentative(nodes: &NodeMap, agg: &[u32], n_agg: usize, ns: &[[f64; 6]], nrows: usize) -> (Csr, Vec<[f64; 6]>, NodeMap) {
+fn tentative(
+    nodes: &NodeMap,
+    agg: &[u32],
+    n_agg: usize,
+    ns: &[[f64; 6]],
+    nrows: usize,
+) -> (Csr, Vec<[f64; 6]>, NodeMap) {
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); n_agg];
     for (node, &a) in agg.iter().enumerate() {
         if a != u32::MAX {
@@ -484,7 +493,13 @@ impl Amg {
     pub fn levels(&self) -> Vec<LevelView<'_>> {
         self.levels
             .iter()
-            .map(|l| LevelView { a: &l.a, inv_diag: &l.inv_diag, lambda_max: l.lambda_max, p: l.p.as_ref(), r: l.r.as_ref() })
+            .map(|l| LevelView {
+                a: &l.a,
+                inv_diag: &l.inv_diag,
+                lambda_max: l.lambda_max,
+                p: l.p.as_ref(),
+                r: l.r.as_ref(),
+            })
             .collect()
     }
 

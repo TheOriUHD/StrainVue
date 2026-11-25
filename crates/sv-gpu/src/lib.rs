@@ -201,13 +201,20 @@ impl GpuSolver {
         }
 
         let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-        let init_buf = |data: &[u8]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: data, usage: storage });
+        let init_buf = |data: &[u8]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: data, usage: storage })
+        };
         let f32buf = |v: &[f64]| {
             let f: Vec<f32> = v.par_iter().map(|&x| x as f32).collect();
             init_buf(bytemuck::cast_slice(if f.is_empty() { &[0f32][..] } else { &f }))
         };
         let zeros = |n: usize| {
-            device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (4 * n.max(1)) as u64, usage: storage, mapped_at_creation: false })
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (4 * n.max(1)) as u64,
+                usage: storage,
+                mapped_at_creation: false,
+            })
         };
         let upload_csr = |m: &Csr| GpuCsr {
             row_ptr: init_buf(bytemuck::cast_slice(&m.row_ptr.iter().map(|&v| v as u32).collect::<Vec<u32>>())),
@@ -299,12 +306,22 @@ impl GpuSolver {
         // one iteration
         b.spmv(&gl[0].a, 0, &solver.p, &solver.ap, &solver.p);
         b.dot(&solver.p, &solver.ap, S_PAP, n, &partial);
-        b.bind(P_CG_XR, Params { n: n as u32, mode: 0, a: 0.0, b: 0.0 }, &[&solver.scalars, &solver.p, &solver.ap, &solver.x, &solver.r], groups_for(n as u32));
+        b.bind(
+            P_CG_XR,
+            Params { n: n as u32, mode: 0, a: 0.0, b: 0.0 },
+            &[&solver.scalars, &solver.p, &solver.ap, &solver.x, &solver.r],
+            groups_for(n as u32),
+        );
         b.dot(&solver.r, &solver.r, S_RR, n, &partial);
         b.vcycle(&gl, 0, &solver.r, &solver.z, degree, &coarse_inv, nc);
         b.dot(&solver.r, &solver.z, S_RZN, n, &partial);
         b.bind(P_CG_BETA, Params { n: 1, mode: 0, a: 0.0, b: 0.0 }, &[&solver.scalars], (1, 1));
-        b.bind(P_CG_P, Params { n: n as u32, mode: 0, a: 0.0, b: 0.0 }, &[&solver.scalars, &solver.z, &solver.p], groups_for(n as u32));
+        b.bind(
+            P_CG_P,
+            Params { n: n as u32, mode: 0, a: 0.0, b: 0.0 },
+            &[&solver.scalars, &solver.z, &solver.p],
+            groups_for(n as u32),
+        );
         let iteration = std::mem::take(&mut b.cmds);
         b.vcycle(&gl, 0, &solver.r, &solver.z, degree, &coarse_inv, nc);
         let precond = std::mem::take(&mut b.cmds);
@@ -344,7 +361,8 @@ impl GpuSolver {
         });
         self.device.poll(wgpu::PollType::wait_indefinitely()).context("waiting for GPU")?;
         rx.recv()?.context("mapping GPU buffer")?;
-        let out = bytemuck::cast_slice::<u8, f32>(&slice.get_mapped_range().map_err(|e| anyhow::anyhow!("{e:?}"))?).to_vec();
+        let out =
+            bytemuck::cast_slice::<u8, f32>(&slice.get_mapped_range().map_err(|e| anyhow::anyhow!("{e:?}"))?).to_vec();
         dst.unmap();
         Ok(out)
     }
@@ -401,15 +419,22 @@ impl Builder<'_> {
         for (i, b) in buffers.iter().enumerate() {
             entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: b.as_entire_binding() });
         }
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries });
+        let bind_group =
+            device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries });
         self.cmds.push(Cmd { pipeline, bind_group, groups });
     }
 
     fn spmv(&mut self, m: &GpuCsr, mode: u32, x: &wgpu::Buffer, y: &wgpu::Buffer, w: &wgpu::Buffer) {
         // Rows of FEM operators carry tens of nonzeros: use the 8-lanes-per-row kernel.
         let vector = m.nnz_per_row >= 12.0 && std::env::var_os("STRAINVUE_SCALAR_SPMV").is_none();
-        let (pipeline, groups) = if vector { (P_SPMV_VEC, groups_for(m.nrows.div_ceil(32) * WG)) } else { (P_SPMV, groups_for(m.nrows)) };
-        self.bind(pipeline, Params { n: m.nrows, mode, a: 0.0, b: 0.0 }, &[&m.row_ptr, &m.cols, &m.vals, x, y, w], groups);
+        let (pipeline, groups) =
+            if vector { (P_SPMV_VEC, groups_for(m.nrows.div_ceil(32) * WG)) } else { (P_SPMV, groups_for(m.nrows)) };
+        self.bind(
+            pipeline,
+            Params { n: m.nrows, mode, a: 0.0, b: 0.0 },
+            &[&m.row_ptr, &m.cols, &m.vals, x, y, w],
+            groups,
+        );
     }
 
     fn axpy(&mut self, mode: u32, a: f32, x: &wgpu::Buffer, y: &wgpu::Buffer, n: usize) {
@@ -418,14 +443,24 @@ impl Builder<'_> {
 
     fn dot(&mut self, u: &wgpu::Buffer, v: &wgpu::Buffer, slot: u32, n: usize, partial: &wgpu::Buffer) {
         self.bind(P_DOT_PARTIAL, Params { n: n as u32, mode: 0, a: 0.0, b: 0.0 }, &[u, v, partial], (DOT_GROUPS, 1));
-        self.bind(P_DOT_FINAL, Params { n: DOT_GROUPS, mode: slot, a: 0.0, b: 0.0 }, &[partial, &self.s.scalars], (1, 1));
+        self.bind(
+            P_DOT_FINAL,
+            Params { n: DOT_GROUPS, mode: slot, a: 0.0, b: 0.0 },
+            &[partial, &self.s.scalars],
+            (1, 1),
+        );
     }
 
     fn chebyshev(&mut self, l: &GpuLevel, b: &wgpu::Buffer, x: &wgpu::Buffer, degree: usize) {
         let n = l.a.nrows as usize;
         let (inv_theta, steps) = chebyshev_coefficients(l.lambda_max, degree);
         self.spmv(&l.a, 2, x, &l.res, b); // res = b − A x
-        self.bind(P_AXPBY_DIAG, Params { n: n as u32, mode: 1, a: 0.0, b: inv_theta as f32 }, &[&l.res, &l.inv_diag, &l.d], groups_for(n as u32));
+        self.bind(
+            P_AXPBY_DIAG,
+            Params { n: n as u32, mode: 1, a: 0.0, b: inv_theta as f32 },
+            &[&l.res, &l.inv_diag, &l.d],
+            groups_for(n as u32),
+        );
         for i in 0..degree {
             self.axpy(0, 1.0, &l.d, x, n); // x += d
             if i + 1 == degree {
@@ -434,13 +469,27 @@ impl Builder<'_> {
             self.spmv(&l.a, 0, &l.d, &l.tmp, &l.d); // tmp = A d
             self.axpy(0, -1.0, &l.tmp, &l.res, n); // res −= tmp
             let (c1, c2) = steps[i];
-            self.bind(P_AXPBY_DIAG, Params { n: n as u32, mode: 0, a: c1 as f32, b: c2 as f32 }, &[&l.res, &l.inv_diag, &l.d], groups_for(n as u32));
+            self.bind(
+                P_AXPBY_DIAG,
+                Params { n: n as u32, mode: 0, a: c1 as f32, b: c2 as f32 },
+                &[&l.res, &l.inv_diag, &l.d],
+                groups_for(n as u32),
+            );
         }
     }
 
     /// x ← V-cycle(b) on level k. `b`/`x` override the level's own buffers on level 0.
     #[allow(clippy::too_many_arguments)]
-    fn vcycle(&mut self, levels: &[GpuLevel], k: usize, b: &wgpu::Buffer, x: &wgpu::Buffer, degree: usize, cinv: &wgpu::Buffer, nc: usize) {
+    fn vcycle(
+        &mut self,
+        levels: &[GpuLevel],
+        k: usize,
+        b: &wgpu::Buffer,
+        x: &wgpu::Buffer,
+        degree: usize,
+        cinv: &wgpu::Buffer,
+        nc: usize,
+    ) {
         let l = &levels[k];
         let n = l.a.nrows as usize;
         if k + 1 == levels.len() {
@@ -487,7 +536,14 @@ impl sv_fem::solver::Preconditioner for GpuPreconditioner<'_> {
 
 /// Mixed-precision solve of A x = b: FP32 AMG-PCG on the GPU inside FP64 iterative
 /// refinement on the CPU. `x` holds the initial guess (prescribed values).
-pub fn solve_mixed(gpu: &GpuSolver, a: &Csr, b: &[f64], x: &mut [f64], rel_tol: f64, max_outer: usize) -> Result<SolveStats> {
+pub fn solve_mixed(
+    gpu: &GpuSolver,
+    a: &Csr,
+    b: &[f64],
+    x: &mut [f64],
+    rel_tol: f64,
+    max_outer: usize,
+) -> Result<SolveStats> {
     let n = a.nrows;
     let b_norm = dot(b, b).sqrt();
     let mut r = vec![0.0; n];
@@ -559,5 +615,10 @@ pub fn gpu_linear_solve(
             s
         }
     };
-    Ok(sv_fem::LinearSolveReport { stats, amg_levels: amg.info.clone(), preconditioner_s, solve_s: t.elapsed().as_secs_f64() })
+    Ok(sv_fem::LinearSolveReport {
+        stats,
+        amg_levels: amg.info.clone(),
+        preconditioner_s,
+        solve_s: t.elapsed().as_secs_f64(),
+    })
 }

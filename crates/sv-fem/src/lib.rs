@@ -91,13 +91,24 @@ pub struct LinearSolveReport {
 }
 
 /// The default CPU linear solve: PCG with AMG or Jacobi in FP64.
-pub fn cpu_linear_solve(k: &assembly::Csr, rhs: &[f64], u: &mut [f64], coords: &[[f64; 3]], opts: &SolverOptions) -> LinearSolveReport {
+pub fn cpu_linear_solve(
+    k: &assembly::Csr,
+    rhs: &[f64],
+    u: &mut [f64],
+    coords: &[[f64; 3]],
+    opts: &SolverOptions,
+) -> LinearSolveReport {
     match opts.method {
         Method::Jacobi => {
             let t = Instant::now();
             let mut m = solver::Jacobi::new(k);
             let stats = solver::pcg(k, rhs, u, &mut m, &opts.pcg);
-            LinearSolveReport { stats, amg_levels: Vec::new(), preconditioner_s: 0.0, solve_s: t.elapsed().as_secs_f64() }
+            LinearSolveReport {
+                stats,
+                amg_levels: Vec::new(),
+                preconditioner_s: 0.0,
+                solve_s: t.elapsed().as_secs_f64(),
+            }
         }
         Method::Amg => {
             let t = Instant::now();
@@ -105,7 +116,12 @@ pub fn cpu_linear_solve(k: &assembly::Csr, rhs: &[f64], u: &mut [f64], coords: &
             let preconditioner_s = t.elapsed().as_secs_f64();
             let t = Instant::now();
             let stats = solver::pcg(k, rhs, u, &mut m, &opts.pcg);
-            LinearSolveReport { stats, amg_levels: m.info.clone(), preconditioner_s, solve_s: t.elapsed().as_secs_f64() }
+            LinearSolveReport {
+                stats,
+                amg_levels: m.info.clone(),
+                preconditioner_s,
+                solve_s: t.elapsed().as_secs_f64(),
+            }
         }
     }
 }

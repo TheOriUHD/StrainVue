@@ -96,7 +96,9 @@ pub fn search(study: &Study, mesh: &Mesh) -> Result<Vec<Candidate>> {
         });
     }
     out.par_iter_mut().for_each(|c| c.overhang_area = overhang_area(mesh, c.build_direction, 45.0));
-    out.sort_by(|a, b| b.governing_safety.total_cmp(&a.governing_safety).then(a.overhang_area.total_cmp(&b.overhang_area)));
+    out.sort_by(|a, b| {
+        b.governing_safety.total_cmp(&a.governing_safety).then(a.overhang_area.total_cmp(&b.overhang_area))
+    });
     Ok(out)
 }
 

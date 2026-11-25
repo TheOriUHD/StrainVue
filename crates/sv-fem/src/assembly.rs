@@ -150,7 +150,12 @@ impl Coloring {
 }
 
 /// Assemble the global stiffness matrix.
-pub fn assemble_stiffness(mesh: &Mesh, materials: &MaterialField, graph: &NodeGraph, coloring: &Coloring) -> Result<Csr, AssemblyError> {
+pub fn assemble_stiffness(
+    mesh: &Mesh,
+    materials: &MaterialField,
+    graph: &NodeGraph,
+    coloring: &Coloring,
+) -> Result<Csr, AssemblyError> {
     let mut k = graph.csr_pattern();
     let vals = SharedMut::new(&mut k.vals);
     let row_ptr = &k.row_ptr;
@@ -193,7 +198,9 @@ pub enum AssemblyError {
 impl std::fmt::Display for AssemblyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::BadElement { element, det_j } => write!(f, "element {element} is inverted or degenerate (det J = {det_j:e})"),
+            Self::BadElement { element, det_j } => {
+                write!(f, "element {element} is inverted or degenerate (det J = {det_j:e})")
+            }
         }
     }
 }

@@ -89,11 +89,8 @@ fn tri6_dshape(s: f64, t: f64) -> [[f64; 2]; 6] {
 }
 
 /// 3-point triangle rule, exact for degree 2 (weights sum to 1/2).
-const TRI3: [(f64, f64, f64); 3] = [
-    (1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0),
-    (2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0),
-    (1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0),
-];
+const TRI3: [(f64, f64, f64); 3] =
+    [(1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0), (2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0), (1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0)];
 
 /// Outward area vector dA·n at (s, t) on a TRI6 face.
 fn area_vector(x: &[Point; 6], s: f64, t: f64) -> Point {
@@ -174,6 +171,30 @@ pub fn add_body_force(mesh: &Mesh, b: Point, rhs: &mut [f64]) {
             for (a, &node) in mesh.tets[e].iter().enumerate() {
                 for c in 0..3 {
                     rhs[3 * node as usize + c] += n[a] * b[c] * w * det;
+                }
+            }
+        }
+    }
+}
+
+/// Add a position- and normal-dependent traction over `faces`. `traction(point, unit
+/// outward normal)` returns the traction vector (force per area) at a quadrature point.
+pub fn add_traction_fn(mesh: &Mesh, faces: &[BoundaryFace], traction: impl Fn(Point, Point) -> Point, rhs: &mut [f64]) {
+    for f in faces {
+        let x = face_coords(mesh, f);
+        for &(s, t, w) in &TRI3 {
+            let a = area_vector(&x, s, t);
+            let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+            if len == 0.0 {
+                continue;
+            }
+            let n = a.map(|v| v / len);
+            let nn = tri6_shape(s, t);
+            let p = [0, 1, 2].map(|c| (0..6).map(|i| nn[i] * x[i][c]).sum::<f64>());
+            let tr = traction(p, n);
+            for i in 0..6 {
+                for c in 0..3 {
+                    rhs[3 * f.nodes[i] as usize + c] += nn[i] * tr[c] * len * w;
                 }
             }
         }

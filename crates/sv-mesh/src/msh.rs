@@ -36,7 +36,9 @@ impl<'a> Lines<'a> {
     fn nums<T: std::str::FromStr>(&mut self) -> Result<Vec<T>, MshError> {
         let l = self.next()?;
         let line = self.line;
-        l.split_whitespace().map(|t| t.parse::<T>().map_err(|_| MshError(format!("line {line}: cannot parse '{t}'")))).collect()
+        l.split_whitespace()
+            .map(|t| t.parse::<T>().map_err(|_| MshError(format!("line {line}: cannot parse '{t}'"))))
+            .collect()
     }
 }
 
@@ -73,8 +75,14 @@ pub fn parse(text: &str) -> Result<Mesh, MshError> {
                 for _ in 0..n {
                     let s = l.next()?;
                     let mut parts = s.splitn(3, char::is_whitespace);
-                    let dim: i32 = parts.next().and_then(|t| t.parse().ok()).ok_or_else(|| MshError("bad physical name".into()))?;
-                    let tag: i32 = parts.next().and_then(|t| t.parse().ok()).ok_or_else(|| MshError("bad physical name".into()))?;
+                    let dim: i32 = parts
+                        .next()
+                        .and_then(|t| t.parse().ok())
+                        .ok_or_else(|| MshError("bad physical name".into()))?;
+                    let tag: i32 = parts
+                        .next()
+                        .and_then(|t| t.parse().ok())
+                        .ok_or_else(|| MshError("bad physical name".into()))?;
                     let name = parts.next().unwrap_or("").trim().trim_matches('"').to_string();
                     physical_names.insert((dim, tag), name);
                 }
@@ -125,7 +133,9 @@ pub fn parse(text: &str) -> Result<Mesh, MshError> {
             "$Elements" => {
                 let h: Vec<u64> = l.nums()?;
                 let blocks = h[0] as usize;
-                let idx = |t: u64, line: usize| node_index.get(&t).copied().ok_or_else(|| MshError(format!("line {line}: unknown node {t}")));
+                let idx = |t: u64, line: usize| {
+                    node_index.get(&t).copied().ok_or_else(|| MshError(format!("line {line}: unknown node {t}")))
+                };
                 for _ in 0..blocks {
                     let b: Vec<i64> = l.nums()?;
                     let (dim, entity, etype, count) = (b[0], b[1] as i32, b[2], b[3] as usize);
@@ -138,7 +148,9 @@ pub fn parse(text: &str) -> Result<Mesh, MshError> {
                             (3, 11) if n.len() == 10 => tet10.push(n),
                             (3, 4) if n.len() == 4 => tet4.push([n[0], n[1], n[2], n[3]]),
                             (2, 2) | (2, 9) if n.len() >= 3 => tris.push((entity, [n[0], n[1], n[2]])),
-                            (3, t) => return err(format!("volume element type {t} is not supported (need TET4 or TET10)")),
+                            (3, t) => {
+                                return err(format!("volume element type {t} is not supported (need TET4 or TET10)"));
+                            }
                             _ => {}
                         }
                     }

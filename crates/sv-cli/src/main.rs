@@ -42,6 +42,15 @@ enum Command {
         #[arg(long)]
         device: Option<String>,
     },
+    /// Run the study's [load_test]: how many kg it holds before it fails, refining the mesh.
+    Test {
+        study: PathBuf,
+        /// Number of meshes (each ~1.45× finer).
+        #[arg(long, default_value_t = 3)]
+        levels: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Find the strongest FDM print orientation for a study.
     Orient {
         study: PathBuf,
@@ -116,18 +125,31 @@ fn run() -> Result<bool> {
         rayon::ThreadPoolBuilder::new().num_threads(n).build_global().context("configuring thread pool")?;
     }
     match cli.command {
-        Command::Solve { study, json, out, min_safety_factor, png, png_size, device } => solve(&study, json, out, min_safety_factor, png.as_deref(), &png_size, device),
+        Command::Solve { study, json, out, min_safety_factor, png, png_size, device } => {
+            solve(&study, json, out, min_safety_factor, png.as_deref(), &png_size, device)
+        }
         Command::Bench { cells, devices } => bench(cells, &devices),
         Command::Orient { study, json } => orient(&study, json),
+        Command::Test { study, levels, json } => load_test(&study, levels, json),
         Command::Mesh { input, size, vtu } => mesh(&input, size, vtu.as_deref()),
         Command::Init { path } => init(&path),
         Command::Materials { json } => materials(json),
         Command::Devices => devices(),
-        Command::Verify { out, case, convergence, refine, json } => verify(&out, case.as_deref(), convergence, refine, json),
+        Command::Verify { out, case, convergence, refine, json } => {
+            verify(&out, case.as_deref(), convergence, refine, json)
+        }
     }
 }
 
-fn solve(path: &Path, json: bool, out: Option<PathBuf>, min_sf: Option<f64>, png: Option<&Path>, png_size: &str, device: Option<String>) -> Result<bool> {
+fn solve(
+    path: &Path,
+    json: bool,
+    out: Option<PathBuf>,
+    min_sf: Option<f64>,
+    png: Option<&Path>,
+    png_size: &str,
+    device: Option<String>,
+) -> Result<bool> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut study = Study::from_toml(&text).with_context(|| format!("parsing {}", path.display()))?;
     if let Some(d) = device {
@@ -135,7 +157,9 @@ fn solve(path: &Path, json: bool, out: Option<PathBuf>, min_sf: Option<f64>, png
     }
     let base = path.parent().unwrap_or(Path::new("."));
     match study.study.analysis {
-        sv_core::study::Analysis::Modal => return solve_modal(&study, base, json, out, png, png_size),
+        sv_core::study::Analysis::Modal => {
+            return solve_modal(&study, base, json, out, png, png_size);
+        }
         sv_core::study::Analysis::Thermal => return solve_thermal(&study, base, json, out),
         sv_core::study::Analysis::Buckling => return solve_buckling(&study, base, json, out),
         sv_core::study::Analysis::Static => {}
@@ -187,7 +211,11 @@ fn solve(path: &Path, json: bool, out: Option<PathBuf>, min_sf: Option<f64>, png
     println!("  process: {}", s.process.kind.label());
     for z in &s.process.zones {
         let strength = if z.strength_plane.is_finite() {
-            if z.axis.is_some() { format!("strength XY {:.1} / Z {:.1} MPa", z.strength_plane, z.strength_axis) } else { format!("strength {:.1} MPa", z.strength_plane) }
+            if z.axis.is_some() {
+                format!("strength XY {:.1} / Z {:.1} MPa", z.strength_plane, z.strength_axis)
+            } else {
+                format!("strength {:.1} MPa", z.strength_plane)
+            }
         } else {
             "no strength data".into()
         };
@@ -196,7 +224,10 @@ fn solve(path: &Path, json: bool, out: Option<PathBuf>, min_sf: Option<f64>, png
     for n in &s.process.notes {
         println!("    note: {n}");
     }
-    println!("  mesh: {} nodes, {} {} elements, {} DOF", s.mesh.nodes, s.mesh.elements, s.mesh.element_type, s.mesh.dofs);
+    println!(
+        "  mesh: {} nodes, {} {} elements, {} DOF",
+        s.mesh.nodes, s.mesh.elements, s.mesh.element_type, s.mesh.dofs
+    );
     println!(
         "  solver: {}, {} iterations, residual {:.1e}, {:.2} s on {} threads",
         s.solver.method,
@@ -247,7 +278,10 @@ fn bench(cells: usize, devices: &str) -> Result<bool> {
          [[load]]\ntype = \"force\"\nwhere = {{ plane = {{ axis = \"x\", value = 100.0 }} }}\nvector = [0.0, 0.0, -100.0]\n"
     );
     println!("cantilever {cells}x{s}x{s} cells (TET10), {} threads", rayon::current_num_threads());
-    println!("{:<10} {:>10} {:>10} {:>10} {:>10} {:>12} {:>14}  method", "device", "dofs", "assembly", "precond", "solve", "total (s)", "max |u| (mm)");
+    println!(
+        "{:<10} {:>10} {:>10} {:>10} {:>10} {:>12} {:>14}  method",
+        "device", "dofs", "assembly", "precond", "solve", "total (s)", "max |u| (mm)"
+    );
     let mut reference: Option<f64> = None;
     let mut ok = true;
     for d in devices.split(',').map(str::trim).filter(|d| !d.is_empty()) {
@@ -281,7 +315,14 @@ fn bench(cells: usize, devices: &str) -> Result<bool> {
     Ok(ok)
 }
 
-fn solve_modal(study: &Study, base: &Path, json: bool, out: Option<PathBuf>, png: Option<&Path>, png_size: &str) -> Result<bool> {
+fn solve_modal(
+    study: &Study,
+    base: &Path,
+    json: bool,
+    out: Option<PathBuf>,
+    png: Option<&Path>,
+    png_size: &str,
+) -> Result<bool> {
     let mesh = sv_core::build_mesh(study, base)?;
     let run = sv_core::run_modal_with_mesh(study, mesh)?;
     let out_dir = out.unwrap_or_else(|| base.join(&study.output.directory));
@@ -338,6 +379,88 @@ fn solve_modal(study: &Study, base: &Path, json: bool, out: Option<PathBuf>, png
     Ok(s.pass)
 }
 
+fn load_test(path: &Path, levels: usize, json: bool) -> Result<bool> {
+    use sv_core::loadtest::{TestLoad, TestSpec};
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let study = Study::from_toml(&text)?;
+    let base = path.parent().unwrap_or(Path::new("."));
+    let lt = study.load_test.clone().context("the study has no [load_test] section")?;
+    let spec = TestSpec {
+        load: if lt.through_bolt {
+            TestLoad::Bolt { hole: lt.on.clone(), washer_diameter: None }
+        } else {
+            TestLoad::Faces { faces: lt.on.clone() }
+        },
+        direction: lt.direction,
+        self_weight: lt.self_weight,
+    };
+    let mut results = Vec::new();
+    let mesh0 = sv_core::build_mesh(&study, base)?;
+    let (lo, hi) = mesh0.bbox();
+    let diag = ((0..3).map(|a| (hi[a] - lo[a]).powi(2)).sum::<f64>()).sqrt();
+    let s0 = if study.mesh.size > 0.0 { study.mesh.size } else { diag / 20.0 };
+    if !json {
+        println!("load test: {} (must hold {} kg, direction {:?})", study.study.name, lt.target_kg, lt.direction);
+        println!(
+            "{:>5} {:>10} {:>12} {:>12} {:>12} {:>12}  {:<14} {:>7}",
+            "mesh", "dofs", "first (kg)", "break (kg)", "buckle (kg)", "capacity", "governing", "time"
+        );
+    }
+    for k in 0..levels.max(1) {
+        let f = 1.45f64.powi(k as i32);
+        let mesh = if k == 0 {
+            mesh0.clone()
+        } else {
+            let mut s = study.clone();
+            match &mut s.geometry {
+                sv_core::study::Geometry::File { .. } => s.mesh.size = s0 / f,
+                sv_core::study::Geometry::Box { cells, .. } | sv_core::study::Geometry::Tube { cells, .. } => {
+                    for c in cells.iter_mut() {
+                        *c = ((*c as f64) * f).round() as usize;
+                    }
+                }
+            }
+            sv_core::build_mesh(&s, base)?
+        };
+        let (r, _) = sv_core::loadtest::run(&study, mesh, &spec, s0 / f)?;
+        if !json {
+            let kg = |v: Option<f64>| v.map_or("-".to_string(), |x| format!("{x:.2}"));
+            println!(
+                "{:>5} {:>10} {:>12} {:>12} {:>12} {:>12}  {:<14} {:>6.1}s",
+                k + 1,
+                r.mesh_dofs,
+                kg(r.first_failure_kg),
+                kg(r.break_kg),
+                kg(r.buckling_kg),
+                kg(r.capacity_kg),
+                r.governing.map_or("-".to_string(), |g| format!("{g:?}").to_lowercase()),
+                r.seconds
+            );
+        }
+        results.push(r);
+    }
+    let last = results.last().unwrap();
+    let pass = last.capacity_kg.is_none_or(|c| c >= lt.target_kg);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&results)?);
+    } else if let Some(c) = last.capacity_kg {
+        println!(
+            "\nholds {:.2} kg ({:.1}x the required {} kg): {}",
+            c,
+            c / lt.target_kg,
+            lt.target_kg,
+            if c >= 2.0 * lt.target_kg {
+                "PASS"
+            } else if pass {
+                "MARGINAL"
+            } else {
+                "FAIL"
+            }
+        );
+    }
+    Ok(pass)
+}
+
 fn orient(path: &Path, json: bool) -> Result<bool> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let study = Study::from_toml(&text)?;
@@ -349,8 +472,16 @@ fn orient(path: &Path, json: bool) -> Result<bool> {
         println!("{}", serde_json::to_string_pretty(&ranked)?);
         return Ok(true);
     }
-    println!("print orientation search: {} ({} candidates, {:.1} s)", study.study.name, ranked.len(), t.elapsed().as_secs_f64());
-    println!("{:>4} {:<8} {:>10} {:>10} {:>11} {:>14} {:>12}", "rank", "build", "governing", "strength", "interlayer", "overhang mm²", "max |u| mm");
+    println!(
+        "print orientation search: {} ({} candidates, {:.1} s)",
+        study.study.name,
+        ranked.len(),
+        t.elapsed().as_secs_f64()
+    );
+    println!(
+        "{:>4} {:<8} {:>10} {:>10} {:>11} {:>14} {:>12}",
+        "rank", "build", "governing", "strength", "interlayer", "overhang mm²", "max |u| mm"
+    );
     for (i, c) in ranked.iter().enumerate() {
         println!(
             "{:>4} {:<8} {:>10.3} {:>10.3} {:>11.3} {:>14.1} {:>12.4}",
@@ -364,7 +495,9 @@ fn orient(path: &Path, json: bool) -> Result<bool> {
         );
     }
     let best = &ranked[0];
-    println!("\nnote: compare orientations at the same mesh; confirm the chosen one with a fine mesh (mesh.size ≈ wall thickness).");
+    println!(
+        "\nnote: compare orientations at the same mesh; confirm the chosen one with a fine mesh (mesh.size ≈ wall thickness)."
+    );
     println!(
         "\nbest: build direction {:?} ({}) — set [process] build_direction = [{:.3}, {:.3}, {:.3}]",
         best.build_direction, best.label, best.build_direction[0], best.build_direction[1], best.build_direction[2]
@@ -397,7 +530,10 @@ fn solve_thermal(study: &Study, base: &Path, json: bool, out: Option<PathBuf>) -
     }
     println!("  heat balance error {:.1e}", s.heat_balance_error);
     if let Some(r) = &s.stress {
-        println!("  thermal stress: max von Mises {:.3} MPa, max displacement {:.5} mm", r.max_von_mises.value, r.max_displacement.value);
+        println!(
+            "  thermal stress: max von Mises {:.3} MPa, max displacement {:.5} mm",
+            r.max_von_mises.value, r.max_displacement.value
+        );
         if let Some(sf) = &r.min_safety_factor {
             println!("  min safety factor {:.3}", sf.value);
         }
@@ -425,7 +561,10 @@ fn solve_buckling(study: &Study, base: &Path, json: bool, out: Option<PathBuf>) 
         return Ok(s.pass);
     }
     println!("StrainVue {}: {} ({})", s.strainvue_version, s.study, s.analysis);
-    println!("  static: max von Mises {:.3} MPa, max displacement {:.5} mm", s.static_results.max_von_mises.value, s.static_results.max_displacement.value);
+    println!(
+        "  static: max von Mises {:.3} MPa, max displacement {:.5} mm",
+        s.static_results.max_von_mises.value, s.static_results.max_displacement.value
+    );
     if let Some(c) = s.static_results.load_capacity_factor {
         println!("  strength: first failure at {c:.3} × loads");
     }
@@ -457,7 +596,13 @@ fn mesh(input: &Path, size: f64, vtu: Option<&Path>) -> Result<bool> {
     let dt = t.elapsed().as_secs_f64();
     let (lo, hi) = m.bbox();
     let faces = m.boundary_faces();
-    println!("mesh: {} nodes, {} TET10 elements, {} boundary faces ({:.2} s)", m.nodes.len(), m.tets.len(), faces.len(), dt);
+    println!(
+        "mesh: {} nodes, {} TET10 elements, {} boundary faces ({:.2} s)",
+        m.nodes.len(),
+        m.tets.len(),
+        faces.len(),
+        dt
+    );
     println!("bounding box: ({:.3}, {:.3}, {:.3}) to ({:.3}, {:.3}, {:.3})", lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
     let mut bad = 0;
     let mut vol = 0.0;
@@ -540,12 +685,23 @@ fn materials(json: bool) -> Result<bool> {
         println!("{}", serde_json::to_string_pretty(sv_core::materials::LIBRARY)?);
         return Ok(true);
     }
-    println!("{:<12} {:<40} {:<8} {:>9} {:>7} {:>6} {:>7} {:>7} {:>9}", "id", "name", "process", "E (MPa)", "E_z", "nu", "yield*", "Z str.", "density");
+    println!(
+        "{:<12} {:<40} {:<8} {:>9} {:>7} {:>6} {:>7} {:>7} {:>9}",
+        "id", "name", "process", "E (MPa)", "E_z", "nu", "yield*", "Z str.", "density"
+    );
     for m in sv_core::materials::LIBRARY {
         let opt = |v: Option<f64>| v.map_or("-".to_string(), |x| format!("{x:.0}"));
         println!(
             "{:<12} {:<40} {:<8} {:>9.0} {:>7} {:>6.3} {:>7.1} {:>7} {:>9.2e}",
-            m.id, m.name, m.process, m.youngs, opt(m.youngs_z), m.poisson, m.yield_strength, opt(m.strength_z), m.density
+            m.id,
+            m.name,
+            m.process,
+            m.youngs,
+            opt(m.youngs_z),
+            m.poisson,
+            m.yield_strength,
+            opt(m.strength_z),
+            m.density
         );
     }
     println!("\n* printed polymers: XY tensile strength. Sources: `sv materials --json`.");
@@ -565,7 +721,11 @@ fn devices() -> Result<bool> {
             format!("gpu:{}", g.index),
             format!("{} ({})", g.name, g.backend),
             "-",
-            if g.shader_f64 { "native (solver uses FP32 + FP64 refinement)" } else { "none -> FP32 + FP64 refinement on CPU" }
+            if g.shader_f64 {
+                "native (solver uses FP32 + FP64 refinement)"
+            } else {
+                "none -> FP32 + FP64 refinement on CPU"
+            }
         );
     }
     let (plugins, errors) = sv_plugin::discover();
@@ -584,7 +744,10 @@ fn devices() -> Result<bool> {
         println!("plugin error: {e}");
     }
     println!();
-    println!("backend search path: {}", sv_plugin::search_dirs().iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "));
+    println!(
+        "backend search path: {}",
+        sv_plugin::search_dirs().iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
+    );
     match sv_geom::find_gmsh() {
         Some(p) => println!("geometry worker: gmsh {} ({})", sv_geom::gmsh_version().unwrap_or_default(), p.display()),
         None => println!("geometry worker: gmsh NOT FOUND (CAD/STL import disabled)"),
@@ -600,9 +763,19 @@ fn write_case_vtu(dir: &Path, out: &CaseOutput) -> Result<PathBuf> {
         &path,
         &out.mesh,
         &[
-            PointField { name: "displacement", components: 3, component_names: &["ux", "uy", "uz"], data: &sol.displacement },
+            PointField {
+                name: "displacement",
+                components: 3,
+                component_names: &["ux", "uy", "uz"],
+                data: &sol.displacement,
+            },
             PointField { name: "von_mises", components: 1, component_names: &[], data: &sol.von_mises },
-            PointField { name: "stress", components: 6, component_names: &["sxx", "syy", "szz", "sxy", "syz", "szx"], data: &stress },
+            PointField {
+                name: "stress",
+                components: 6,
+                component_names: &["sxx", "syy", "szz", "sxy", "syz", "szx"],
+                data: &stress,
+            },
         ],
     )
     .with_context(|| format!("writing {}", path.display()))?;
@@ -614,7 +787,11 @@ fn verify(out: &Path, only: Option<&str>, convergence: bool, refine: usize, json
     let cases = sv_verify::all_cases(refine);
     let selected: Vec<_> = cases.iter().filter(|(name, _)| only.is_none_or(|o| o == *name)).collect();
     if selected.is_empty() {
-        bail!("unknown case '{}'; available: {}", only.unwrap_or(""), cases.iter().map(|c| c.0).collect::<Vec<_>>().join(", "));
+        bail!(
+            "unknown case '{}'; available: {}",
+            only.unwrap_or(""),
+            cases.iter().map(|c| c.0).collect::<Vec<_>>().join(", ")
+        );
     }
     let mut pass = true;
     let mut reports = Vec::new();
@@ -632,8 +809,14 @@ fn verify(out: &Path, only: Option<&str>, convergence: bool, refine: usize, json
     if convergence {
         let case = Cantilever::default();
         if !json {
-            println!("mesh refinement study: cantilever tip deflection (reference {:.6} mm)", case.reference_tip_deflection());
-            println!("{:>10} {:>10} {:>12} {:>10} {:>9} {:>9}", "cells", "dofs", "uz (mm)", "error", "ZZ est.", "time (s)");
+            println!(
+                "mesh refinement study: cantilever tip deflection (reference {:.6} mm)",
+                case.reference_tip_deflection()
+            );
+            println!(
+                "{:>10} {:>10} {:>12} {:>10} {:>9} {:>9}",
+                "cells", "dofs", "uz (mm)", "error", "ZZ est.", "time (s)"
+            );
         }
         let mut rows = Vec::new();
         for n in [10, 20, 40, 80] {

@@ -2,6 +2,8 @@
 //! and loads, runs the solver, and produces a machine-readable summary.
 
 pub mod analyses;
+pub mod bolts;
+pub mod loadtest;
 pub mod materials;
 pub mod orient;
 pub mod process;
@@ -105,8 +107,12 @@ pub fn load_geometry(path: &Path, size: f64) -> Result<Mesh> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
         "msh" => sv_mesh::msh::read(path).map_err(|e| anyhow::anyhow!("{e}")),
-        "step" | "stp" | "iges" | "igs" | "brep" | "stl" => sv_geom::mesh_file(path, &sv_geom::MeshOptions { size, ..Default::default() }),
-        _ => bail!("unsupported geometry file type '.{ext}' (use .step, .iges, .brep, .stl or .msh)"),
+        "step" | "stp" | "iges" | "igs" | "brep" | "stl" => {
+            sv_geom::mesh_file(path, &sv_geom::MeshOptions { size, ..Default::default() })
+        }
+        _ => {
+            bail!("unsupported geometry file type '.{ext}' (use .step, .iges, .brep, .stl or .msh)")
+        }
     }
 }
 
@@ -214,6 +220,19 @@ pub struct Prepared {
     pub constraint_dofs: Vec<(String, Vec<usize>)>,
     /// (name, resultant force) per load.
     pub applied: Vec<(String, [f64; 3])>,
+    /// Bolts found in constraints and loads (for display and reporting).
+    pub bolts: Vec<BoltInfo>,
+}
+
+/// A bolt placed in a hole, for display: head side, washer size, and whether it is a support.
+#[derive(Clone, Debug, Serialize)]
+pub struct BoltInfo {
+    pub name: String,
+    pub hole: bolts::Hole,
+    pub washer_diameter: f64,
+    /// Head (and washer) at the hole end (+axis) instead of the start.
+    pub head_at_end: bool,
+    pub support: bool,
 }
 
 pub fn prepare(study: &Study, mesh: Mesh) -> Result<Prepared> {
@@ -223,23 +242,43 @@ pub fn prepare(study: &Study, mesh: Mesh) -> Result<Prepared> {
     let mut dirichlet = Dirichlet::new(ndof);
     let mut constraint_dofs = Vec::new();
 
+    let mut bolt_list = Vec::new();
     for (i, c) in study.constraints.iter().enumerate() {
         let (name, on) = match c {
-            Constraint::Fixed { name, on } | Constraint::Displacement { name, on, .. } | Constraint::Frictionless { name, on } => (name, on),
+            Constraint::Fixed { name, on }
+            | Constraint::Displacement { name, on, .. }
+            | Constraint::Frictionless { name, on }
+            | Constraint::Bolt { name, on, .. } => (name, on),
         };
         let label = name.clone().unwrap_or_else(|| format!("constraint {}", i + 1));
-        let faces = select_faces(&mesh, &boundary, on)?;
+        let mut faces = select_faces(&mesh, &boundary, on)?;
         if faces.is_empty() {
             bail!("{label}: selection matches no boundary faces");
+        }
+        if let Constraint::Bolt { washer_diameter, .. } = c {
+            let hole = bolts::fit_hole(&mesh, &faces).with_context(|| label.clone())?;
+            let wd = washer_diameter.unwrap_or_else(|| bolts::default_washer(&hole));
+            faces.extend(hole.washer_faces(&mesh, &boundary, wd));
+            bolt_list.push(BoltInfo {
+                name: label.clone(),
+                hole,
+                washer_diameter: wd,
+                head_at_end: true,
+                support: true,
+            });
         }
         let nodes = face_nodes(&faces);
         let mut dofs = Vec::new();
         let comps: Vec<(usize, f64)> = match c {
-            Constraint::Fixed { .. } => vec![(0, 0.0), (1, 0.0), (2, 0.0)],
+            Constraint::Fixed { .. } | Constraint::Bolt { .. } => {
+                vec![(0, 0.0), (1, 0.0), (2, 0.0)]
+            }
             Constraint::Displacement { ux, uy, uz, .. } => {
                 [ux, uy, uz].iter().enumerate().filter_map(|(k, v)| v.map(|v| (k, v))).collect()
             }
-            Constraint::Frictionless { .. } => vec![(frictionless_axis(&mesh, &faces).with_context(|| label.clone())?, 0.0)],
+            Constraint::Frictionless { .. } => {
+                vec![(frictionless_axis(&mesh, &faces).with_context(|| label.clone())?, 0.0)]
+            }
         };
         if comps.is_empty() {
             bail!("{label}: displacement constraint sets no components (ux, uy, uz)");
@@ -261,7 +300,11 @@ pub fn prepare(study: &Study, mesh: Mesh) -> Result<Prepared> {
     for (i, l) in study.loads.iter().enumerate() {
         let mut f = vec![0.0; ndof];
         let label = match l {
-            Load::Force { name, .. } | Load::Traction { name, .. } | Load::Pressure { name, .. } | Load::Gravity { name, .. } => name.clone(),
+            Load::Force { name, .. }
+            | Load::Traction { name, .. }
+            | Load::Pressure { name, .. }
+            | Load::Gravity { name, .. }
+            | Load::Bolt { name, .. } => name.clone(),
         }
         .unwrap_or_else(|| format!("load {}", i + 1));
         let faces_for = |on: &Selector| -> Result<Vec<BoundaryFace>> {
@@ -279,6 +322,20 @@ pub fn prepare(study: &Study, mesh: Mesh) -> Result<Prepared> {
                 let rho = material.density.with_context(|| format!("{label}: gravity needs a material density"))?;
                 bc::add_body_force(&mesh, vector.map(|g| rho * g), &mut f);
             }
+            Load::Bolt { on, vector, washer_diameter, .. } => {
+                let faces = faces_for(on)?;
+                let hole = bolts::fit_hole(&mesh, &faces).with_context(|| label.clone())?;
+                let wd = washer_diameter.unwrap_or_else(|| bolts::default_washer(&hole));
+                let parts = bolts::apply_bolt_load(&mesh, &boundary, &faces, &hole, wd, *vector, &mut f)
+                    .with_context(|| label.clone())?;
+                bolt_list.push(BoltInfo {
+                    name: label.clone(),
+                    hole,
+                    washer_diameter: wd,
+                    head_at_end: parts.head_at_end,
+                    support: false,
+                });
+            }
         }
         let mut r = [0.0; 3];
         for (d, v) in f.iter().enumerate() {
@@ -287,7 +344,7 @@ pub fn prepare(study: &Study, mesh: Mesh) -> Result<Prepared> {
         load.iter_mut().zip(&f).for_each(|(a, b)| *a += b);
         applied.push((label, r));
     }
-    Ok(Prepared { mesh, material, dirichlet, load, constraint_dofs, applied })
+    Ok(Prepared { mesh, material, dirichlet, load, constraint_dofs, applied, bolts: bolt_list })
 }
 
 fn frictionless_axis(mesh: &Mesh, faces: &[BoundaryFace]) -> Result<usize> {
@@ -435,26 +492,40 @@ pub fn run_static_inner(study: &Study, mesh: Mesh, delta_t: Option<Vec<f64>>) ->
     if let Some(dt) = delta_t {
         let alpha = prepared.material.expansion.context("thermal stress needs a material expansion coefficient")?;
         let zones = process.zones.len();
-        process.field = process.field.clone().with_thermal(sv_fem::material::ThermalStrain { delta_t: dt, alpha: vec![alpha; zones] });
+        process.field = process
+            .field
+            .clone()
+            .with_thermal(sv_fem::material::ThermalStrain { delta_t: dt, alpha: vec![alpha; zones] });
     }
     let field = process.field.clone();
-    let sol = sv_fem::solve_linear_static_with(&prepared.mesh, &field, &prepared.dirichlet, &prepared.load, &mut |k, rhs, u| {
-        let start: Vec<f64> = u.to_vec();
-        let attempt = match &device {
-            Device::Cpu => None,
-            Device::Gpu(index, mode) => Some(sv_gpu::gpu_linear_solve(*index, *mode, k, rhs, u, &coords, &opts)),
-            Device::Plugin(name, index) => Some(plugin_linear_solve(name, *index, k, rhs, u, &coords, &opts)),
-        };
-        match attempt {
-            Some(Ok(r)) if r.stats.converged => return r,
-            Some(Ok(r)) => device_error = Some(anyhow::anyhow!("accelerated solve stalled at relative residual {:.2e}", r.stats.rel_residual)),
-            Some(Err(e)) => device_error = Some(e),
-            None => {}
-        }
-        // Fall back to the FP64 CPU solver (PLAN.md §4.3 escalation).
-        u.copy_from_slice(&start);
-        sv_fem::cpu_linear_solve(k, rhs, u, &coords, &opts)
-    })?;
+    let sol = sv_fem::solve_linear_static_with(
+        &prepared.mesh,
+        &field,
+        &prepared.dirichlet,
+        &prepared.load,
+        &mut |k, rhs, u| {
+            let start: Vec<f64> = u.to_vec();
+            let attempt = match &device {
+                Device::Cpu => None,
+                Device::Gpu(index, mode) => Some(sv_gpu::gpu_linear_solve(*index, *mode, k, rhs, u, &coords, &opts)),
+                Device::Plugin(name, index) => Some(plugin_linear_solve(name, *index, k, rhs, u, &coords, &opts)),
+            };
+            match attempt {
+                Some(Ok(r)) if r.stats.converged => return r,
+                Some(Ok(r)) => {
+                    device_error = Some(anyhow::anyhow!(
+                        "accelerated solve stalled at relative residual {:.2e}",
+                        r.stats.rel_residual
+                    ))
+                }
+                Some(Err(e)) => device_error = Some(e),
+                None => {}
+            }
+            // Fall back to the FP64 CPU solver (PLAN.md §4.3 escalation).
+            u.copy_from_slice(&start);
+            sv_fem::cpu_linear_solve(k, rhs, u, &coords, &opts)
+        },
+    )?;
     let (safety, interlayer) = process::nodal_safety(&prepared.mesh, &process, &sol.displacement, &sol.stress);
     let mut summary = summarize(study, &prepared, &sol, &process, &safety, interlayer.as_deref());
     if let Some(e) = device_error {
@@ -490,7 +561,11 @@ pub fn resolve_device(spec: &str, dofs: usize, method: sv_fem::Method) -> Result
     let gpu_count = || sv_gpu::devices().len();
     match spec.as_str() {
         "cpu" => Ok(Device::Cpu),
-        "auto" => Ok(if method == sv_fem::Method::Amg && dofs >= GPU_AUTO_MIN_DOFS && gpu_count() > 0 { Device::Gpu(0, mode) } else { Device::Cpu }),
+        "auto" => Ok(if method == sv_fem::Method::Amg && dofs >= GPU_AUTO_MIN_DOFS && gpu_count() > 0 {
+            Device::Gpu(0, mode)
+        } else {
+            Device::Cpu
+        }),
         "gpu" => {
             if gpu_count() == 0 {
                 bail!("no GPU available (see `sv devices`)");
@@ -512,7 +587,9 @@ pub fn resolve_device(spec: &str, dofs: usize, method: sv_fem::Method) -> Result
             };
             Ok(Device::Plugin(name, index))
         }
-        _ => bail!("device must be cpu, auto, gpu, gpu:<index>, gpu-resident or plugin:<name>[:<index>] (got '{spec}')"),
+        _ => {
+            bail!("device must be cpu, auto, gpu, gpu:<index>, gpu-resident or plugin:<name>[:<index>] (got '{spec}')")
+        }
     }
 }
 
@@ -527,7 +604,11 @@ fn plugin_linear_solve(
 ) -> Result<sv_fem::LinearSolveReport> {
     let (plugins, errors) = sv_plugin::discover();
     let plugin = plugins.iter().find(|p| p.name == name).with_context(|| {
-        format!("no backend plugin '{name}' found in {:?}{}", sv_plugin::search_dirs(), if errors.is_empty() { String::new() } else { format!(" ({})", errors.join("; ")) })
+        format!(
+            "no backend plugin '{name}' found in {:?}{}",
+            sv_plugin::search_dirs(),
+            if errors.is_empty() { String::new() } else { format!(" ({})", errors.join("; ")) }
+        )
     })?;
     let t = std::time::Instant::now();
     let amg = sv_fem::amg::build_elasticity_amg(k, coords, &opts.amg);
@@ -540,7 +621,12 @@ fn plugin_linear_solve(
     }
     let dev = plugin.devices().into_iter().find(|d| d.index == index).map(|d| d.name).unwrap_or_default();
     stats.method = format!("PCG (FP64, CPU) + {name} plugin FP32 SA-AMG ({dev})");
-    Ok(sv_fem::LinearSolveReport { stats, amg_levels: amg.info.clone(), preconditioner_s, solve_s: t.elapsed().as_secs_f64() })
+    Ok(sv_fem::LinearSolveReport {
+        stats,
+        amg_levels: amg.info.clone(),
+        preconditioner_s,
+        solve_s: t.elapsed().as_secs_f64(),
+    })
 }
 
 pub fn summarize(
@@ -586,7 +672,10 @@ pub fn summarize(
 
     let mut warnings = Vec::new();
     if !sol.stats.converged {
-        warnings.push(format!("solver did not converge (relative residual {:.2e}); results are unreliable", sol.stats.rel_residual));
+        warnings.push(format!(
+            "solver did not converge (relative residual {:.2e}); results are unreliable",
+            sol.stats.rel_residual
+        ));
     }
     if sol.error.relative > 0.10 {
         warnings.push(format!(
@@ -612,7 +701,13 @@ pub fn summarize(
         units: UNITS,
         material: p.material.clone(),
         process: ProcessSummary { kind: process.process, zones: process.zones.clone(), notes: process.notes.clone() },
-        mesh: MeshSummary { element_type: "TET10", nodes: mesh.nodes.len(), elements: mesh.tets.len(), dofs: sol.ndof, nonzeros: sol.nnz },
+        mesh: MeshSummary {
+            element_type: "TET10",
+            nodes: mesh.nodes.len(),
+            elements: mesh.tets.len(),
+            dofs: sol.ndof,
+            nonzeros: sol.nnz,
+        },
         results: StaticResults {
             max_von_mises: max_vm,
             max_displacement: max_u,
@@ -643,12 +738,23 @@ pub fn write_outputs(out_dir: &Path, run: &RunOutput) -> Result<Vec<PathBuf>> {
     std::fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
     let sol = &run.solution;
     let stress: Vec<f64> = sol.stress.iter().flatten().copied().collect();
-    let sf: Option<Vec<f64>> = run.summary.results.min_safety_factor.as_ref().map(|_| run.safety.iter().map(|v| v.min(1e3)).collect());
+    let sf: Option<Vec<f64>> =
+        run.summary.results.min_safety_factor.as_ref().map(|_| run.safety.iter().map(|v| v.min(1e3)).collect());
     let il: Option<Vec<f64>> = run.interlayer.as_ref().map(|v| v.iter().map(|x| x.min(1e3)).collect());
     let mut fields = vec![
-        PointField { name: "displacement", components: 3, component_names: &["ux", "uy", "uz"], data: &sol.displacement },
+        PointField {
+            name: "displacement",
+            components: 3,
+            component_names: &["ux", "uy", "uz"],
+            data: &sol.displacement,
+        },
         PointField { name: "von_mises", components: 1, component_names: &[], data: &sol.von_mises },
-        PointField { name: "stress", components: 6, component_names: &["sxx", "syy", "szz", "sxy", "syz", "szx"], data: &stress },
+        PointField {
+            name: "stress",
+            components: 6,
+            component_names: &["sxx", "syy", "szz", "sxy", "syz", "szx"],
+            data: &stress,
+        },
     ];
     if let Some(sf) = &sf {
         fields.push(PointField { name: "safety_factor", components: 1, component_names: &[], data: sf });
@@ -714,7 +820,14 @@ pub fn run_modal_with_mesh(study: &Study, mesh: Mesh) -> Result<ModalOutput> {
         })
         .sum();
     let n = study.modal.modes.clamp(1, 50);
-    let sol = sv_fem::modal::solve_modal(&prepared.mesh, &process.field, &density, &prepared.dirichlet, n, &Default::default())?;
+    let sol = sv_fem::modal::solve_modal(
+        &prepared.mesh,
+        &process.field,
+        &density,
+        &prepared.dirichlet,
+        n,
+        &Default::default(),
+    )?;
     let mut warnings = Vec::new();
     if sol.stats.converged < sol.frequencies.len() {
         warnings.push(format!("only {} of {} modes converged to 1e-6", sol.stats.converged, sol.frequencies.len()));
@@ -729,7 +842,13 @@ pub fn run_modal_with_mesh(study: &Study, mesh: Mesh) -> Result<ModalOutput> {
         units: UNITS,
         material: prepared.material.clone(),
         process: ProcessSummary { kind: process.process, zones: process.zones.clone(), notes: process.notes.clone() },
-        mesh: MeshSummary { element_type: "TET10", nodes: prepared.mesh.nodes.len(), elements: prepared.mesh.tets.len(), dofs: sol.ndof, nonzeros: 0 },
+        mesh: MeshSummary {
+            element_type: "TET10",
+            nodes: prepared.mesh.nodes.len(),
+            elements: prepared.mesh.tets.len(),
+            dofs: sol.ndof,
+            nonzeros: 0,
+        },
         frequencies_hz: sol.frequencies.clone(),
         total_mass_kg: total_mass * 1000.0,
         threads: rayon::current_num_threads(),
@@ -754,4 +873,48 @@ pub fn write_modal_outputs(out_dir: &Path, run: &ModalOutput) -> Result<Vec<Path
     let vtu = out_dir.join("modes.vtu");
     write_vtu(&vtu, &run.mesh, &fields)?;
     Ok(vec![vtu])
+}
+
+/// Helper used by `bolts`: spread a total force uniformly over faces.
+pub(crate) fn sv_fem_add_total(mesh: &Mesh, faces: &[BoundaryFace], force: Point, rhs: &mut [f64]) {
+    bc::add_total_force(mesh, faces, force, rhs);
+}
+
+/// Bolts of a study on a mesh without solving (for display while setting up).
+pub fn bolt_geometry(study: &Study, mesh: &Mesh) -> Vec<BoltInfo> {
+    let boundary = mesh.boundary_faces();
+    let mut out = Vec::new();
+    let fit = |on: &Selector| {
+        select_faces(mesh, &boundary, on).ok().filter(|f| f.len() >= 4).and_then(|f| bolts::fit_hole(mesh, &f).ok())
+    };
+    for (i, c) in study.constraints.iter().enumerate() {
+        if let Constraint::Bolt { name, on, washer_diameter } = c
+            && let Some(hole) = fit(on)
+        {
+            let wd = washer_diameter.unwrap_or_else(|| bolts::default_washer(&hole));
+            out.push(BoltInfo {
+                name: name.clone().unwrap_or_else(|| format!("constraint {}", i + 1)),
+                hole,
+                washer_diameter: wd,
+                head_at_end: true,
+                support: true,
+            });
+        }
+    }
+    for (i, l) in study.loads.iter().enumerate() {
+        if let Load::Bolt { name, on, vector, washer_diameter } = l
+            && let Some(hole) = fit(on)
+        {
+            let wd = washer_diameter.unwrap_or_else(|| bolts::default_washer(&hole));
+            let fa = vector[0] * hole.axis[0] + vector[1] * hole.axis[1] + vector[2] * hole.axis[2];
+            out.push(BoltInfo {
+                name: name.clone().unwrap_or_else(|| format!("load {}", i + 1)),
+                hole,
+                washer_diameter: wd,
+                head_at_end: fa <= 0.0,
+                support: false,
+            });
+        }
+    }
+    out
 }

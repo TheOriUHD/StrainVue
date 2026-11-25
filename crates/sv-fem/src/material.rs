@@ -80,7 +80,8 @@ pub fn frame_from_axis(axis: [f64; 3]) -> [[f64; 3]; 3] {
     let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
     let e3 = axis.map(|v| v / n);
     let helper = if e3[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let cross =
+        |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
     let e1 = cross(helper, e3);
     let l = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt();
     let e1 = e1.map(|v| v / l);
@@ -339,7 +340,14 @@ mod tests {
     #[test]
     fn transversely_isotropic_reduces_to_isotropic() {
         let iso = Isotropic::new(2000.0, 0.3);
-        let ti = TransverselyIsotropic { e_plane: 2000.0, e_axis: 2000.0, nu_plane: 0.3, nu_axis_plane: 0.3, g_axis: iso.shear_modulus(), axis: [0.3, -0.5, 0.8] };
+        let ti = TransverselyIsotropic {
+            e_plane: 2000.0,
+            e_axis: 2000.0,
+            nu_plane: 0.3,
+            nu_axis_plane: 0.3,
+            g_axis: iso.shear_modulus(),
+            axis: [0.3, -0.5, 0.8],
+        };
         let (a, b) = (iso.d_matrix(), ti.d_matrix());
         for i in 0..6 {
             for j in 0..6 {
@@ -350,7 +358,14 @@ mod tests {
 
     #[test]
     fn axis_along_x_is_soft_in_x() {
-        let ti = TransverselyIsotropic { e_plane: 3000.0, e_axis: 1500.0, nu_plane: 0.35, nu_axis_plane: 0.35 * 1500.0 / 3000.0, g_axis: 600.0, axis: [1.0, 0.0, 0.0] };
+        let ti = TransverselyIsotropic {
+            e_plane: 3000.0,
+            e_axis: 1500.0,
+            nu_plane: 0.35,
+            nu_axis_plane: 0.35 * 1500.0 / 3000.0,
+            g_axis: 600.0,
+            axis: [1.0, 0.0, 0.0],
+        };
         let s = ti.compliance();
         assert!((1.0 / s[0][0] - 1500.0).abs() < 1e-6);
         assert!((1.0 / s[1][1] - 3000.0).abs() < 1e-6);

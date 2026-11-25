@@ -4,6 +4,8 @@ use sv_core::RunOutput;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
+    /// Thermal analysis temperature (values come from the thermal solution).
+    Temperature,
     VonMises,
     Displacement,
     Interlayer,
@@ -42,6 +44,7 @@ impl Field {
 
     pub fn label(self) -> &'static str {
         match self {
+            Field::Temperature => "Temperature",
             Field::VonMises => "Von Mises stress",
             Field::Displacement => "Displacement |u|",
             Field::Ux => "Displacement ux",
@@ -64,6 +67,7 @@ impl Field {
         match self {
             Field::Displacement | Field::Ux | Field::Uy | Field::Uz => "mm",
             Field::SafetyFactor | Field::Interlayer => "",
+            Field::Temperature => "°C",
             _ => "MPa",
         }
     }
@@ -73,6 +77,7 @@ impl Field {
         let sol = &run.solution;
         let u = &sol.displacement;
         Some(match self {
+            Field::Temperature => return None,
             Field::VonMises => sol.von_mises.clone(),
             Field::Displacement => u.chunks(3).map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()).collect(),
             Field::Ux => u.chunks(3).map(|v| v[0]).collect(),
@@ -109,7 +114,9 @@ pub fn principal(s: &[f64; 6]) -> [f64; 3] {
     let p = (p2 / 6.0).sqrt();
     let b = [(xx - q) / p, xy / p, zx / p, (yy - q) / p, yz / p, (zz - q) / p];
     // det(B) / 2 with B symmetric [[b0 b1 b2] [b1 b3 b4] [b2 b4 b5]]
-    let r = 0.5 * (b[0] * (b[3] * b[5] - b[4] * b[4]) - b[1] * (b[1] * b[5] - b[4] * b[2]) + b[2] * (b[1] * b[4] - b[3] * b[2]));
+    let r = 0.5
+        * (b[0] * (b[3] * b[5] - b[4] * b[4]) - b[1] * (b[1] * b[5] - b[4] * b[2])
+            + b[2] * (b[1] * b[4] - b[3] * b[2]));
     let phi = r.clamp(-1.0, 1.0).acos() / 3.0;
     let e1 = q + 2.0 * p * phi.cos();
     let e3 = q + 2.0 * p * (phi + 2.0 * std::f64::consts::PI / 3.0).cos();

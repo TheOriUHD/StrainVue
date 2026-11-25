@@ -1,5 +1,5 @@
-# L-bracket (examples/bracket.step) bolted to a wall through its vertical
-# flange, with a 1.5 kN downward load carried by the bolt hole in the base.
+# Aluminium L-bracket bolted to a wall through its flange hole (Ø8), resting
+# flat against the wall, carrying 1.5 kN through an M10 bolt in the base hole.
 # Units: mm, N, MPa.
 
 [study]
@@ -17,13 +17,18 @@ size = 3.0
 name = "al-6061-t6"
 
 [[constraint]]
-name = "wall"
-type = "fixed"
+name = "wall bolt"
+type = "bolt"
+where = { cylinder = { point = [0.0, 15.0, 40.0], direction = [1.0, 0.0, 0.0], radius = 4.0 } }
+
+[[constraint]]
+name = "wall contact"
+type = "frictionless"
 where = { plane = { axis = "x", value = 0.0 } }
 
 [[load]]
 name = "bolt load"
-type = "force"
+type = "bolt"
 where = { cylinder = { point = [55.0, 15.0, 0.0], direction = [0.0, 0.0, 1.0], radius = 5.0 } }
 vector = [0.0, 0.0, -1500.0]
 

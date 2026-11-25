@@ -38,12 +38,13 @@ pub fn find_gmsh() -> Option<PathBuf> {
     }
     let exe = if cfg!(windows) { "gmsh.exe" } else { "gmsh" };
     if let Ok(me) = std::env::current_exe()
-        && let Some(dir) = me.parent() {
-            let p = dir.join(exe);
-            if p.is_file() {
-                return Some(p);
-            }
+        && let Some(dir) = me.parent()
+    {
+        let p = dir.join(exe);
+        if p.is_file() {
+            return Some(p);
         }
+    }
     let path = std::env::var_os("PATH").unwrap_or_default();
     if let Some(p) = std::env::split_paths(&path).map(|d| d.join(exe)).find(|p| p.is_file()) {
         return Some(p);
@@ -102,7 +103,9 @@ fn script(input: &Path, output: &Path, opt: &MeshOptions, threads: usize) -> Res
         // 1/20 of the bounding-box diagonal.
         s.push_str("Mesh.MeshSizeMax = Sqrt((General.MaxX-General.MinX)^2 + (General.MaxY-General.MinY)^2 + (General.MaxZ-General.MinZ)^2) / 20;\n");
     }
-    s.push_str("Mesh.MeshSizeMin = 0;\nMesh.ElementOrder = 2;\nMesh.SecondOrderLinear = 0;\nMesh.HighOrderOptimize = 1;\n");
+    s.push_str(
+        "Mesh.MeshSizeMin = 0;\nMesh.ElementOrder = 2;\nMesh.SecondOrderLinear = 0;\nMesh.HighOrderOptimize = 1;\n",
+    );
     s.push_str("Mesh.Optimize = 1;\nMesh.MshFileVersion = 4.1;\nMesh.Binary = 0;\nMesh.SaveAll = 1;\n");
     s.push_str("Mesh 3;\n");
     s.push_str(&format!("Save \"{}\";\n", escape(output)));
@@ -124,7 +127,8 @@ pub fn mesh_file(input: &Path, opt: &MeshOptions) -> Result<Mesh> {
     std::fs::create_dir_all(&work)?;
     let out = work.join("mesh.msh");
     let geo = work.join("mesh.geo");
-    let threads = if opt.threads == 0 { std::thread::available_parallelism().map_or(1, |n| n.get()) } else { opt.threads };
+    let threads =
+        if opt.threads == 0 { std::thread::available_parallelism().map_or(1, |n| n.get()) } else { opt.threads };
     std::fs::write(&geo, script(&input, &out, opt, threads)?)?;
 
     let result = Command::new(&gmsh).arg(&geo).arg("-").output().with_context(|| format!("running {}", gmsh.display()));
@@ -142,7 +146,10 @@ pub fn mesh_file(input: &Path, opt: &MeshOptions) -> Result<Mesh> {
         let log = String::from_utf8_lossy(&output.stdout).to_string() + &String::from_utf8_lossy(&output.stderr);
         cleanup();
         let tail: Vec<&str> = log.lines().filter(|l| l.contains("Error") || l.contains("error")).take(8).collect();
-        bail!("meshing failed:\n{}", if tail.is_empty() { log.lines().rev().take(8).collect::<Vec<_>>().join("\n") } else { tail.join("\n") });
+        bail!(
+            "meshing failed:\n{}",
+            if tail.is_empty() { log.lines().rev().take(8).collect::<Vec<_>>().join("\n") } else { tail.join("\n") }
+        );
     }
     let mesh = sv_mesh::msh::read(&out).map_err(|e| anyhow::anyhow!("{e}"));
     cleanup();

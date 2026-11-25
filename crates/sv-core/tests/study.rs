@@ -97,7 +97,13 @@ fn gpu_matches_cpu_when_available() {
     for mode in ["gpu", "gpu-resident"] {
         let gpu = solve(mode);
         assert!(gpu.summary.solver.method.contains("GPU"), "{mode} did not use the GPU: {}", gpu.summary.solver.method);
-        let max_diff = cpu.solution.displacement.iter().zip(&gpu.solution.displacement).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        let max_diff = cpu
+            .solution
+            .displacement
+            .iter()
+            .zip(&gpu.solution.displacement)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
         let scale = cpu.summary.results.max_displacement.value;
         assert!(max_diff < 1e-7 * scale, "{mode}: max difference {max_diff} vs scale {scale}");
     }
@@ -146,8 +152,18 @@ fn fdm_bar_follows_build_direction_properties() {
     let stretch = |r: &sv_core::RunOutput| r.solution.displacement.chunks(3).map(|u| u[0]).fold(f64::MIN, f64::max);
     let expect_along = 10.0 * 50.0 / 1540.0;
     let expect_across = 10.0 * 50.0 / 1810.0;
-    assert!((stretch(&along) - expect_along).abs() < 1e-3 * expect_along, "along {} vs {}", stretch(&along), expect_along);
-    assert!((stretch(&across) - expect_across).abs() < 1e-3 * expect_across, "across {} vs {}", stretch(&across), expect_across);
+    assert!(
+        (stretch(&along) - expect_along).abs() < 1e-3 * expect_along,
+        "along {} vs {}",
+        stretch(&along),
+        expect_along
+    );
+    assert!(
+        (stretch(&across) - expect_across).abs() < 1e-3 * expect_across,
+        "across {} vs {}",
+        stretch(&across),
+        expect_across
+    );
     let sf = |r: &sv_core::RunOutput| r.summary.results.min_safety_factor.as_ref().unwrap().value;
     assert!((sf(&along) - 2.3).abs() < 1e-3, "sf along {}", sf(&along));
     assert!((sf(&across) - 3.4).abs() < 1e-3, "sf across {}", sf(&across));

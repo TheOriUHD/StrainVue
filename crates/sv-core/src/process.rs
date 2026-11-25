@@ -14,6 +14,7 @@
 use crate::ResolvedMaterial;
 use crate::study::{ProcessKind, ProcessSpec};
 use anyhow::{Result, bail};
+use rayon::prelude::*;
 use serde::Serialize;
 use sv_fem::material::{Elastic, Isotropic, MaterialField, TransverselyIsotropic, frame_from_axis, rotate_stress};
 use sv_mesh::Mesh;
@@ -68,7 +69,10 @@ pub fn build(mesh: &Mesh, mat: &ResolvedMaterial, spec: Option<&ProcessSpec>) ->
     let mut notes = Vec::new();
     let single = |name: &str, s: Option<f64>, elastic: Elastic| {
         let s = s.unwrap_or(f64::INFINITY);
-        (vec![Zone { name: name.into(), elastic, strength_plane: s, strength_axis: s, axis: None, elements: ne }], vec![0u16; ne])
+        (
+            vec![Zone { name: name.into(), elastic, strength_plane: s, strength_axis: s, axis: None, elements: ne }],
+            vec![0u16; ne],
+        )
     };
     let (zones, of_element) = match spec.kind {
         ProcessKind::Generic | ProcessKind::Cnc | ProcessKind::Sla | ProcessKind::Injection => {
@@ -76,7 +80,9 @@ pub fn build(mesh: &Mesh, mat: &ResolvedMaterial, spec: Option<&ProcessSpec>) ->
                 notes.push("SLA resin treated as isotropic (vendor data shows small orientation effects)".into());
             }
             if spec.kind == ProcessKind::Injection {
-                notes.push("injection moulding: isotropic model; fibre orientation of filled grades is not mapped".into());
+                notes.push(
+                    "injection moulding: isotropic model; fibre orientation of filled grades is not mapped".into(),
+                );
             }
             single("bulk", strength, iso)
         }
@@ -127,7 +133,17 @@ pub fn build(mesh: &Mesh, mat: &ResolvedMaterial, spec: Option<&ProcessSpec>) ->
                 bail!("process.infill_density must be in (0, 1]");
             }
             if rho >= 0.999 {
-                (vec![Zone { name: "solid print".into(), elastic: law(1.0), strength_plane: sxy, strength_axis: sz, axis: Some(axis), elements: ne }], vec![0u16; ne])
+                (
+                    vec![Zone {
+                        name: "solid print".into(),
+                        elastic: law(1.0),
+                        strength_plane: sxy,
+                        strength_axis: sz,
+                        axis: Some(axis),
+                        elements: ne,
+                    }],
+                    vec![0u16; ne],
+                )
             } else {
                 let t = spec.wall_thickness;
                 if t < 0.0 {
@@ -155,8 +171,22 @@ pub fn build(mesh: &Mesh, mat: &ResolvedMaterial, spec: Option<&ProcessSpec>) ->
                 }
                 (
                     vec![
-                        Zone { name: "walls (perimeters, top/bottom)".into(), elastic: law(1.0), strength_plane: sxy, strength_axis: sz, axis: Some(axis), elements: walls },
-                        Zone { name: format!("infill {}", spec.infill_pattern), elastic: law(f), strength_plane: sxy * f, strength_axis: sz * f, axis: Some(axis), elements: ne - walls },
+                        Zone {
+                            name: "walls (perimeters, top/bottom)".into(),
+                            elastic: law(1.0),
+                            strength_plane: sxy,
+                            strength_axis: sz,
+                            axis: Some(axis),
+                            elements: walls,
+                        },
+                        Zone {
+                            name: format!("infill {}", spec.infill_pattern),
+                            elastic: law(f),
+                            strength_plane: sxy * f,
+                            strength_axis: sz * f,
+                            axis: Some(axis),
+                            elements: ne - walls,
+                        },
                     ],
                     of,
                 )
@@ -197,7 +227,9 @@ pub fn failure_index(s: &[f64; 6], zone: &Zone) -> f64 {
         None => *s,
     };
     let [s1, s2, s3, t12, t23, t31] = l;
-    (s1 * s1 + s2 * s2 - s1 * s2 + 3.0 * t12 * t12) / (x * x) + (s3 * s3 - s3 * (s1 + s2) * (z / x)) / (z * z) + 3.0 * (t23 * t23 + t31 * t31) / (z * z)
+    (s1 * s1 + s2 * s2 - s1 * s2 + 3.0 * t12 * t12) / (x * x)
+        + (s3 * s3 - s3 * (s1 + s2) * (z / x)) / (z * z)
+        + 3.0 * (t23 * t23 + t31 * t31) / (z * z)
 }
 
 /// Interlayer (delamination) index: tension across layers and interlayer shear, vs Z strength.
@@ -213,7 +245,12 @@ pub fn interlayer_index(s: &[f64; 6], zone: &Zone) -> Option<f64> {
 /// Per-node minimum safety factors over adjacent elements: (strength, interlayer).
 /// Each element's stress is checked against its own zone's strength, using stresses
 /// recovered within that zone (never averaged across a stiffness jump).
-pub fn nodal_safety(mesh: &Mesh, model: &ProcessModel, u: &[f64], averaged: &[[f64; 6]]) -> (Vec<f64>, Option<Vec<f64>>) {
+pub fn nodal_safety(
+    mesh: &Mesh,
+    model: &ProcessModel,
+    u: &[f64],
+    averaged: &[[f64; 6]],
+) -> (Vec<f64>, Option<Vec<f64>>) {
     let zoned = (model.zones.len() > 1).then(|| sv_fem::error::zone_nodal_stress(mesh, &model.field, u));
     // Note: `model.field` must carry the same thermal strain as the solve.
     let n = mesh.nodes.len();
@@ -244,7 +281,14 @@ mod tests {
     use sv_fem::material::von_mises;
 
     fn iso_zone(x: f64) -> Zone {
-        Zone { name: "z".into(), elastic: Elastic::Isotropic(Isotropic::new(1.0, 0.3)), strength_plane: x, strength_axis: x, axis: None, elements: 0 }
+        Zone {
+            name: "z".into(),
+            elastic: Elastic::Isotropic(Isotropic::new(1.0, 0.3)),
+            strength_plane: x,
+            strength_axis: x,
+            axis: None,
+            elements: 0,
+        }
     }
 
     #[test]
@@ -267,4 +311,78 @@ mod tests {
         // Compression across layers does not delaminate.
         assert_eq!(interlayer_index(&[0.0, 0.0, -25.0, 0.0, 0.0, 0.0], &z).unwrap(), 0.0);
     }
+}
+
+/// Which criterion governs a failure load.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureMode {
+    /// Material strength reached (yield for metals, tensile strength for polymers).
+    Strength,
+    /// FDM layers separate.
+    Delamination,
+}
+
+/// Smallest multiplier m ≥ 0 such that the stress from `u_const + m·u_unit` reaches a failure
+/// criterion anywhere, with strengths scaled by `strength_scale` (e.g. UTS/yield).
+/// Returns (m, node, mode), or `None` if no criterion is reached for m ≤ `max_m`.
+pub fn critical_multiplier(
+    mesh: &Mesh,
+    model: &ProcessModel,
+    u_unit: &[f64],
+    u_const: Option<&[f64]>,
+    strength_scale: f64,
+    max_m: f64,
+) -> Option<(f64, usize, FailureMode)> {
+    let zs1 = sv_fem::error::zone_nodal_stress(mesh, &model.field, u_unit);
+    let zsg = u_const.map(|u| sv_fem::error::zone_nodal_stress(mesh, &model.field, u));
+    let zones: Vec<Zone> = model
+        .zones
+        .iter()
+        .map(|z| Zone {
+            strength_plane: z.strength_plane * strength_scale,
+            strength_axis: z.strength_axis * strength_scale,
+            ..z.clone()
+        })
+        .collect();
+    // Node × zone pairs actually used by elements.
+    let mut pairs: Vec<(u32, u16)> = mesh
+        .tets
+        .iter()
+        .enumerate()
+        .flat_map(|(e, t)| {
+            let z = model.field.of_element[e];
+            t.iter().map(move |&n| (n, z))
+        })
+        .collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+    let worst = |m: f64, s1: &[f64; 6], sg: Option<&[f64; 6]>, zone: &Zone| -> (f64, FailureMode) {
+        let s: [f64; 6] = std::array::from_fn(|k| sg.map_or(0.0, |g| g[k]) + m * s1[k]);
+        let fi = failure_index(&s, zone).max(0.0).sqrt();
+        let il = interlayer_index(&s, zone).unwrap_or(0.0);
+        if il > fi { (il, FailureMode::Delamination) } else { (fi, FailureMode::Strength) }
+    };
+    let results: Vec<(f64, usize, FailureMode)> = pairs
+        .par_iter()
+        .filter_map(|&(n, z)| {
+            let zone = &zones[z as usize];
+            let s1 = &zs1[z as usize][n as usize];
+            let sg = zsg.as_ref().map(|g| &g[z as usize][n as usize]);
+            if worst(0.0, s1, sg, zone).0 >= 1.0 {
+                return Some((0.0, n as usize, worst(0.0, s1, sg, zone).1));
+            }
+            if worst(max_m, s1, sg, zone).0 < 1.0 {
+                return None;
+            }
+            // Index is convex in m along the load path: bisection is safe.
+            let (mut lo, mut hi) = (0.0, max_m);
+            for _ in 0..60 {
+                let mid = 0.5 * (lo + hi);
+                if worst(mid, s1, sg, zone).0 >= 1.0 { hi = mid } else { lo = mid }
+            }
+            Some((hi, n as usize, worst(hi, s1, sg, zone).1))
+        })
+        .collect();
+    results.into_iter().min_by(|a, b| a.0.total_cmp(&b.0))
 }

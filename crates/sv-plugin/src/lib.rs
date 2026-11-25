@@ -116,7 +116,14 @@ impl Plugin {
     pub fn devices(&self) -> Vec<PluginDevice> {
         (0..(self.vt.device_count)())
             .filter_map(|i| {
-                let mut info = SvDeviceInfo { name: [0; 128], api: [0; 32], memory_bytes: 0, fp64: 0, unified_memory: 0, score: 0 };
+                let mut info = SvDeviceInfo {
+                    name: [0; 128],
+                    api: [0; 32],
+                    memory_bytes: 0,
+                    fp64: 0,
+                    unified_memory: 0,
+                    score: 0,
+                };
                 ((self.vt.device_info)(i, &mut info) == 0).then(|| PluginDevice {
                     plugin: self.name.clone(),
                     index: i,
@@ -146,7 +153,13 @@ pub fn search_dirs() -> Vec<PathBuf> {
 }
 
 fn is_backend_file(name: &str) -> bool {
-    let (prefix, ext) = if cfg!(windows) { ("sv_backend_", ".dll") } else if cfg!(target_os = "macos") { ("libsv_backend_", ".dylib") } else { ("libsv_backend_", ".so") };
+    let (prefix, ext) = if cfg!(windows) {
+        ("sv_backend_", ".dll")
+    } else if cfg!(target_os = "macos") {
+        ("libsv_backend_", ".dylib")
+    } else {
+        ("libsv_backend_", ".so")
+    };
     name.starts_with(prefix) && name.ends_with(ext)
 }
 
@@ -156,11 +169,15 @@ pub fn discover() -> (Vec<Plugin>, Vec<String>) {
     let mut errors = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for dir in search_dirs() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         let mut files: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
         files.sort();
         for f in files {
-            let Some(name) = f.file_name().and_then(|n| n.to_str()) else { continue };
+            let Some(name) = f.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
             if !is_backend_file(name) || !seen.insert(name.to_string()) {
                 continue;
             }
@@ -193,7 +210,14 @@ impl HostCsr {
         }
     }
     fn ffi(&self) -> SvCsr {
-        SvCsr { nrows: self.nrows, ncols: self.ncols, nnz: self.vals.len() as u64, row_ptr: self.row_ptr.as_ptr(), cols: self.cols.as_ptr(), vals: self.vals.as_ptr() }
+        SvCsr {
+            nrows: self.nrows,
+            ncols: self.ncols,
+            nnz: self.vals.len() as u64,
+            row_ptr: self.row_ptr.as_ptr(),
+            cols: self.cols.as_ptr(),
+            vals: self.vals.as_ptr(),
+        }
     }
 }
 
@@ -279,7 +303,11 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let out = std::env::temp_dir().join(format!("sv-plugin-test-{}", std::process::id()));
         std::fs::create_dir_all(&out).unwrap();
-        let lib = out.join(if cfg!(target_os = "macos") { "libsv_backend_reference.dylib" } else { "libsv_backend_reference.so" });
+        let lib = out.join(if cfg!(target_os = "macos") {
+            "libsv_backend_reference.dylib"
+        } else {
+            "libsv_backend_reference.so"
+        });
         if cfg!(windows) {
             eprintln!("skipping: test builds the plugin with cc");
             return;
@@ -300,7 +328,10 @@ mod tests {
         assert_eq!(plugin.devices().len(), 1);
 
         let mesh = sv_mesh::to_tet10(&sv_mesh::box_tet4([10.0, 1.0, 1.0], [20, 2, 2]));
-        let d = sv_fem::material::MaterialField::uniform(sv_fem::material::Elastic::Isotropic(sv_fem::material::Isotropic::new(1000.0, 0.3)), mesh.tets.len());
+        let d = sv_fem::material::MaterialField::uniform(
+            sv_fem::material::Elastic::Isotropic(sv_fem::material::Isotropic::new(1000.0, 0.3)),
+            mesh.tets.len(),
+        );
         let g = sv_fem::assembly::NodeGraph::build(&mesh);
         let c = sv_fem::assembly::Coloring::build(&mesh);
         let mut k = sv_fem::assembly::assemble_stiffness(&mesh, &d, &g, &c).unwrap();

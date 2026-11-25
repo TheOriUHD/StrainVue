@@ -14,7 +14,7 @@
 | 4. GPU backends | ✅ partly | Portable wgpu backend (Metal/Vulkan/DX12) measured on Apple Metal only; plugin C ABI with a tested reference backend. CUDA/HIP source is written but not compiled or run (no NVIDIA/AMD hardware reachable). SYCL and Vulkan-specific backends are not started |
 | 5. Live preview | ↺ replaced | The voxel/immersed preview tier is not built. The linear-static solves are already interactive (50k DOF in about 0.5 s), and the app has an exact live load-scale slider plus a "first failure" load factor |
 | 6. Materials & processes | ✅ done | Transversely isotropic FDM, walls + infill, Tsai-Wu-type and interlayer criteria, sourced library, `sv orient`. Infill RVE tables are not done (ρ^1.5 estimate) |
-| 7. More physics | ◐ partial | Modal analysis (LOBPCG + AMG) done. Thermal, buckling, contact, plasticity and fatigue are not started; CalculiX is not packaged in Homebrew |
+| 7. More physics | ◐ partial | Modal, linear buckling, steady thermal with thermal stress, bolt loads and supports, and a guided load test (kg to failure, live ramp, mesh refinement) are done. Contact, plasticity, transient thermal and fatigue are not started |
 | 8. Ship | ◐ partial | macOS .app script (works), Linux/Windows scripts and GitHub CI (written, not yet run), README, [verification manual](docs/VERIFICATION.md). Signing and notarisation are not done; the vendor-library licence exception text is not drafted |
 | 9. v2 | ☐ not started | Explicit dynamics, topology optimisation, warp prediction, multi-GPU |
 

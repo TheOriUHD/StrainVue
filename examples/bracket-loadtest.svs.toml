@@ -1,0 +1,33 @@
+# Load test: the aluminium L-bracket bolted to a wall. How heavy a mass can
+# hang from an M10 bolt in the base hole before the bracket yields?
+# Run: sv test examples/bracket-loadtest.svs.toml   (or open in the app: Load Test)
+
+[study]
+name = "l-bracket load test"
+
+[geometry]
+type = "file"
+path = "bracket.step"
+
+[mesh]
+size = 3.0
+
+[material]
+name = "al-6061-t6"
+
+[[constraint]]
+name = "wall bolt"
+type = "bolt"
+where = { cylinder = { point = [0.0, 15.0, 40.0], direction = [1.0, 0.0, 0.0], radius = 4.0 } }
+
+[[constraint]]
+name = "wall contact"
+type = "frictionless"
+where = { plane = { axis = "x", value = 0.0 } }
+
+[load_test]
+where = { cylinder = { point = [55.0, 15.0, 0.0], direction = [0.0, 0.0, 1.0], radius = 5.0 } }
+through_bolt = true
+direction = [0.0, 0.0, -1.0]
+target_kg = 50.0
+self_weight = true

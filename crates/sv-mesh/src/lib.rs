@@ -299,11 +299,28 @@ mod tests {
         assert_eq!(a.nodes.len(), b.nodes.len());
         assert_eq!(a.tets.len(), b.tets.len());
         // Same total volume and all positive.
-        let vol = |m: &Mesh| m.tets.iter().map(|t| tet_volume6(m.nodes[t[0] as usize], m.nodes[t[1] as usize], m.nodes[t[2] as usize], m.nodes[t[3] as usize]) / 6.0).sum::<f64>();
+        let vol = |m: &Mesh| {
+            m.tets
+                .iter()
+                .map(|t| {
+                    tet_volume6(
+                        m.nodes[t[0] as usize],
+                        m.nodes[t[1] as usize],
+                        m.nodes[t[2] as usize],
+                        m.nodes[t[3] as usize],
+                    ) / 6.0
+                })
+                .sum::<f64>()
+        };
         assert!((vol(&a) - 2.0).abs() < 1e-12 && (vol(&b) - 2.0).abs() < 1e-12);
         // Reversed map still yields positive elements.
         let c = mapped_tet10([2, 2, 2], |p| [-p[0], p[1], p[2]]);
-        assert!(c.tets.iter().all(|t| tet_volume6(c.nodes[t[0] as usize], c.nodes[t[1] as usize], c.nodes[t[2] as usize], c.nodes[t[3] as usize]) > 0.0));
+        assert!(c.tets.iter().all(|t| tet_volume6(
+            c.nodes[t[0] as usize],
+            c.nodes[t[1] as usize],
+            c.nodes[t[2] as usize],
+            c.nodes[t[3] as usize]
+        ) > 0.0));
     }
 
     #[test]
@@ -318,7 +335,11 @@ mod tests {
             let p = [0, 1, 2].map(|i| m.nodes[f.nodes[i] as usize]);
             let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
             // Outward: points away from the box centre.
-            let c = [(p[0][0] + p[1][0] + p[2][0]) / 3.0 - 0.5, (p[0][1] + p[1][1] + p[2][1]) / 3.0 - 0.5, (p[0][2] + p[1][2] + p[2][2]) / 3.0 - 0.5];
+            let c = [
+                (p[0][0] + p[1][0] + p[2][0]) / 3.0 - 0.5,
+                (p[0][1] + p[1][1] + p[2][1]) / 3.0 - 0.5,
+                (p[0][2] + p[1][2] + p[2][2]) / 3.0 - 0.5,
+            ];
             assert!(dot(n, c) > 0.0, "inward face {f:?}");
             for a in 0..3 {
                 s[a] += n[a];
@@ -390,7 +411,8 @@ impl Mesh {
                 for (a, b) in [(0, 1), (1, 2), (2, 0)] {
                     let (x, y) = (f.nodes[a], f.nodes[b]);
                     for &j in &by_edge[&if x < y { (x, y) } else { (y, x) }] {
-                        if of_face[j as usize] == u32::MAX && dot(normals[i as usize], normals[j as usize]) >= cos_limit {
+                        if of_face[j as usize] == u32::MAX && dot(normals[i as usize], normals[j as usize]) >= cos_limit
+                        {
                             of_face[j as usize] = r;
                             stack.push(j);
                         }
@@ -408,7 +430,8 @@ impl Mesh {
         }
         let faces = self.boundary_faces();
         let regions = self.regions(&faces, feature_angle_deg);
-        let mut groups: Vec<FaceGroup> = regions.names.iter().map(|n| FaceGroup { name: n.clone(), faces: Default::default() }).collect();
+        let mut groups: Vec<FaceGroup> =
+            regions.names.iter().map(|n| FaceGroup { name: n.clone(), faces: Default::default() }).collect();
         for (f, &r) in faces.iter().zip(&regions.of_face) {
             groups[r as usize].faces.insert(f.key());
         }
@@ -469,7 +492,8 @@ impl Mesh {
                                 if let Some(ids) = grid.get(&[k[0] + dx, k[1] + dy, k[2] + dz]) {
                                     for &i in ids {
                                         let s = samples[i as usize];
-                                        let d = ((p[0] - s[0]).powi(2) + (p[1] - s[1]).powi(2) + (p[2] - s[2]).powi(2)).sqrt();
+                                        let d = ((p[0] - s[0]).powi(2) + (p[1] - s[1]).powi(2) + (p[2] - s[2]).powi(2))
+                                            .sqrt();
                                         best = best.min(d);
                                     }
                                 }

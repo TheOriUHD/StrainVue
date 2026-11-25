@@ -75,7 +75,18 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
         }
         base = turbo(t);
     }
-    base = mix(base, vec3<f32>(1.0, 0.55, 0.1), clamp(in.highlight, 0.0, 1.0) * 0.75);
+    // Highlight: 1 = selected (orange), 2 = support (blue), 3 = load (amber), 4 = bolt contact (teal).
+    // Categories are per vertex; only tint where the interpolated value is near a whole
+    // category so borders between categories stay clean (no blended "in-between" colour).
+    let hcat = round(in.highlight);
+    if (hcat > 0.5 && abs(in.highlight - hcat) < 0.2) {
+        var tint = vec3<f32>(1.0, 0.55, 0.1);
+        var amount = 0.75;
+        if (hcat > 1.5 && hcat < 2.5) { tint = vec3<f32>(0.25, 0.55, 0.95); amount = 0.55; }
+        if (hcat > 2.5 && hcat < 3.5) { tint = vec3<f32>(0.95, 0.62, 0.22); amount = 0.45; }
+        if (hcat > 3.5) { tint = vec3<f32>(0.25, 0.80, 0.75); amount = 0.55; }
+        base = mix(base, tint, amount);
+    }
     // Studio lighting: hemisphere ambient (sky above, floor below) + key light + soft specular.
     let l = normalize(u.light.xyz);
     let hemi = mix(0.30, 0.48, 0.5 + 0.5 * n.z);
@@ -154,4 +165,32 @@ fn fs_grid(in: GridOut) -> @location(0) vec4<f32> {
     let d = length(in.world.xy);
     let fade = 1.0 - smoothstep(0.35 * u.grid.x, u.grid.x, d);
     return vec4<f32>(in.color.rgb, in.color.a * fade);
+}
+
+// ---- annotations (bolts, arrows): flat-shaded, clipped by the section plane ----
+
+@vertex
+fn vs_glyph(@location(0) pos: vec3<f32>, @location(1) color: vec4<f32>) -> GridOut {
+    var o: GridOut;
+    o.pos = u.view_proj * vec4<f32>(pos, 1.0);
+    o.world = pos;
+    o.color = color;
+    return o;
+}
+
+@fragment
+fn fs_glyph(in: GridOut) -> @location(0) vec4<f32> {
+    if (clipped(in.world)) {
+        discard;
+    }
+    var n = normalize(cross(dpdx(in.world), dpdy(in.world)));
+    let v = normalize(u.eye.xyz - in.world);
+    if (dot(n, v) < 0.0) { n = -n; }
+    let l = normalize(u.light.xyz);
+    let hemi = mix(0.32, 0.50, 0.5 + 0.5 * n.z);
+    let diffuse = max(dot(n, l), 0.0) * 0.55;
+    let h = normalize(l + v);
+    let spec = pow(max(dot(n, h), 0.0), 64.0) * 0.45;
+    let alpha = min(in.color.a, u.grid.y);
+    return vec4<f32>(in.color.rgb * (hemi + diffuse) + vec3<f32>(spec), alpha);
 }

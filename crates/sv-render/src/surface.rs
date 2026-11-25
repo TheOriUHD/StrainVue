@@ -72,7 +72,17 @@ impl Surface {
                 edges.push([m, y]);
             }
         }
-        Surface { node, position, triangles, triangle_region, triangle_face, edges, faces, region_names: regions.names, bbox: mesh.bbox() }
+        Surface {
+            node,
+            position,
+            triangles,
+            triangle_region,
+            triangle_face,
+            edges,
+            faces,
+            region_names: regions.names,
+            bbox: mesh.bbox(),
+        }
     }
 
     pub fn center(&self) -> Point {
@@ -96,9 +106,10 @@ impl Surface {
         for (i, t) in self.triangles.iter().enumerate() {
             let [p0, p1, p2] = t.map(|v| self.position[v as usize]);
             if let Some((d, u, v)) = ray_triangle(origin, dir, p0, p1, p2)
-                && best.is_none_or(|b| d < b.1) {
-                    best = Some((i, d, u, v));
-                }
+                && best.is_none_or(|b| d < b.1)
+            {
+                best = Some((i, d, u, v));
+            }
         }
         best
     }

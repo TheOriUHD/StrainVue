@@ -3,6 +3,7 @@
 //! export from the CLI.
 
 pub mod camera;
+pub mod glyph;
 pub mod surface;
 
 use anyhow::{Context, Result};
@@ -54,6 +55,16 @@ pub struct ViewParams {
     pub background_bottom: [f64; 4],
     /// Draw the ground grid under the part.
     pub show_grid: bool,
+    /// Bolt hardware: shown solid, see-through, or hidden.
+    pub hardware: HardwareMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum HardwareMode {
+    #[default]
+    Solid,
+    Transparent,
+    Hidden,
 }
 
 struct GpuMesh {
@@ -83,6 +94,9 @@ pub struct Renderer {
     grid_pipeline: wgpu::RenderPipeline,
     grid: Option<(wgpu::Buffer, u32)>,
     grid_extent: f32,
+    glyph_opaque: wgpu::RenderPipeline,
+    glyph_blend: wgpu::RenderPipeline,
+    glyphs: Vec<(wgpu::Buffer, wgpu::Buffer, u32, bool, f32)>,
     uniform: wgpu::Buffer,
     cap_uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -119,7 +133,11 @@ impl Renderer {
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
                 count: None,
             }],
         });
@@ -141,7 +159,12 @@ impl Renderer {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
-                vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), compilation_options: Default::default(), buffers },
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some(vs),
+                    compilation_options: Default::default(),
+                    buffers,
+                },
                 primitive: wgpu::PrimitiveState { topology, cull_mode: None, ..Default::default() },
                 depth_stencil: Some(depth.clone()),
                 multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
@@ -149,7 +172,11 @@ impl Renderer {
                     module: &shader,
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: COLOR_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -157,13 +184,29 @@ impl Renderer {
         };
         let surface_pipeline = pipeline("surface", "vs", "fs", &layouts, wgpu::PrimitiveTopology::TriangleList);
         let edge_pipeline = pipeline("edges", "vs_edge", "fs_edge", &layouts[..2], wgpu::PrimitiveTopology::LineList);
-        let blend_target = [Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })];
-        let opaque_target = [Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })];
-        let env_pipeline = |label, vs, fs, buffers: &[Option<wgpu::VertexBufferLayout>], topology, targets: &[Option<wgpu::ColorTargetState>], depth_compare| {
+        let blend_target = [Some(wgpu::ColorTargetState {
+            format: COLOR_FORMAT,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let opaque_target =
+            [Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })];
+        let env_pipeline = |label,
+                            vs,
+                            fs,
+                            buffers: &[Option<wgpu::VertexBufferLayout>],
+                            topology,
+                            targets: &[Option<wgpu::ColorTargetState>],
+                            depth_compare| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
-                vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), compilation_options: Default::default(), buffers },
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some(vs),
+                    compilation_options: Default::default(),
+                    buffers,
+                },
                 primitive: wgpu::PrimitiveState { topology, cull_mode: None, ..Default::default() },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
@@ -173,15 +216,76 @@ impl Renderer {
                     bias: Default::default(),
                 }),
                 multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
-                fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(fs), compilation_options: Default::default(), targets }),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets,
+                }),
                 multiview_mask: None,
                 cache: None,
             })
         };
         const GRID_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
-        let grid_layout = [Some(wgpu::VertexBufferLayout { array_stride: 28, step_mode: wgpu::VertexStepMode::Vertex, attributes: &GRID_ATTRS })];
-        let bg_pipeline = env_pipeline("background", "vs_bg", "fs_bg", &[], wgpu::PrimitiveTopology::TriangleList, &opaque_target, wgpu::CompareFunction::Always);
-        let grid_pipeline = env_pipeline("grid", "vs_grid", "fs_grid", &grid_layout, wgpu::PrimitiveTopology::LineList, &blend_target, wgpu::CompareFunction::LessEqual);
+        let grid_layout = [Some(wgpu::VertexBufferLayout {
+            array_stride: 28,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &GRID_ATTRS,
+        })];
+        let bg_pipeline = env_pipeline(
+            "background",
+            "vs_bg",
+            "fs_bg",
+            &[],
+            wgpu::PrimitiveTopology::TriangleList,
+            &opaque_target,
+            wgpu::CompareFunction::Always,
+        );
+        let grid_pipeline = env_pipeline(
+            "grid",
+            "vs_grid",
+            "fs_grid",
+            &grid_layout,
+            wgpu::PrimitiveTopology::LineList,
+            &blend_target,
+            wgpu::CompareFunction::LessEqual,
+        );
+        let glyph_layout = grid_layout.clone();
+        let glyph_pipeline = |label, write: bool, targets: &[Option<wgpu::ColorTargetState>]| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_glyph"),
+                    compilation_options: Default::default(),
+                    buffers: &glyph_layout,
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(write),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_glyph"),
+                    compilation_options: Default::default(),
+                    targets,
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let glyph_opaque = glyph_pipeline("glyphs", true, &opaque_target);
+        let glyph_blend = glyph_pipeline("glyphs (see-through)", false, &blend_target);
         let mk_uniform = |label| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -208,6 +312,9 @@ impl Renderer {
             grid_pipeline,
             grid: None,
             grid_extent: 1.0,
+            glyph_opaque,
+            glyph_blend,
+            glyphs: Vec::new(),
             bind_group,
             cap_bind_group,
             uniform,
@@ -230,7 +337,11 @@ impl Renderer {
     fn upload(&self, label: &str, positions: &[[f32; 3]], indices: &[u32]) -> GpuMesh {
         let n = positions.len();
         let buf = |data: &[u8], usage| {
-            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: data, usage: usage | wgpu::BufferUsages::COPY_DST })
+            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: data,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+            })
         };
         let zeros3 = vec![[0f32; 3]; n.max(1)];
         let zeros1 = vec![0f32; n.max(1)];
@@ -312,9 +423,40 @@ impl Renderer {
             }
         }
         let n = (v.len() / 7) as u32;
-        let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("grid"), contents: bytemuck::cast_slice(&v), usage: wgpu::BufferUsages::VERTEX });
+        let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("grid"),
+            contents: bytemuck::cast_slice(&v),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
         self.grid = Some((buf, n));
         self.grid_extent = extent as f32;
+    }
+
+    /// Replace the annotation geometry (bolts, arrows).
+    pub fn set_glyphs(&mut self, glyphs: &[glyph::Glyph]) {
+        self.glyphs = glyphs
+            .iter()
+            .filter(|g| !g.triangles.is_empty())
+            .map(|g| {
+                let mut v: Vec<f32> = Vec::with_capacity(7 * g.positions.len());
+                for &p in &g.positions {
+                    let l = self.local(p);
+                    v.extend_from_slice(&[l[0], l[1], l[2], g.color[0], g.color[1], g.color[2], g.color[3]]);
+                }
+                let idx: Vec<u32> = g.triangles.iter().flatten().copied().collect();
+                let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("glyph"),
+                    contents: bytemuck::cast_slice(&v),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                let ib = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("glyph idx"),
+                    contents: bytemuck::cast_slice(&idx),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+                (vb, ib, idx.len() as u32, g.hardware, g.color[3])
+            })
+            .collect();
     }
 
     fn write(&self, buf: &wgpu::Buffer, data: &[u8]) {
@@ -387,7 +529,9 @@ impl Renderer {
             "resolve",
             COLOR_FORMAT,
             1,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
         );
         let depth = tex("depth", DEPTH_FORMAT, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT);
         self.target = Some(Target {
@@ -429,7 +573,7 @@ impl Renderer {
             eye: [eye.x as f32, eye.y as f32, eye.z as f32, 1.0],
             bg_top: f(p.background),
             bg_bottom: f(p.background_bottom),
-            grid: [self.grid_extent, 0.0, 0.0, 0.0],
+            grid: [self.grid_extent, if p.hardware == HardwareMode::Transparent { 0.28 } else { 1.0 }, 0.0, 0.0],
         }
     }
 
@@ -441,7 +585,8 @@ impl Renderer {
         self.write(&self.uniform, bytemuck::bytes_of(&self.uniforms(p, aspect, false)));
         self.write(&self.cap_uniform, bytemuck::bytes_of(&self.uniforms(p, aspect, true)));
         let t = self.target.as_ref().unwrap();
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("strainvue frame") });
+        let mut enc =
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("strainvue frame") });
         {
             let bg = p.background;
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -480,18 +625,33 @@ impl Renderer {
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 draw(&mut pass, m);
                 if p.show_edges
-                    && let Some((edges, n)) = &self.edges {
-                        pass.set_pipeline(&self.edge_pipeline);
-                        pass.set_vertex_buffer(0, m.pos.slice(..));
-                        pass.set_vertex_buffer(1, m.disp.slice(..));
-                        pass.set_index_buffer(edges.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(0..*n, 0, 0..1);
-                    }
+                    && let Some((edges, n)) = &self.edges
+                {
+                    pass.set_pipeline(&self.edge_pipeline);
+                    pass.set_vertex_buffer(0, m.pos.slice(..));
+                    pass.set_vertex_buffer(1, m.disp.slice(..));
+                    pass.set_index_buffer(edges.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..*n, 0, 0..1);
+                }
             }
             if let (Some(c), Some(_)) = (&self.cap, p.clip) {
                 pass.set_pipeline(&self.surface_pipeline);
                 pass.set_bind_group(0, &self.cap_bind_group, &[]);
                 draw(&mut pass, c);
+            }
+            // Annotations: opaque ones first, then see-through hardware.
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            for transparent_pass in [false, true] {
+                for (vb, ib, n, hardware, alpha) in &self.glyphs {
+                    let see_through = *alpha < 1.0 || (*hardware && p.hardware == HardwareMode::Transparent);
+                    if (*hardware && p.hardware == HardwareMode::Hidden) || see_through != transparent_pass {
+                        continue;
+                    }
+                    pass.set_pipeline(if see_through { &self.glyph_blend } else { &self.glyph_opaque });
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..*n, 0, 0..1);
+                }
             }
             // Grid last: depth-tested against the part, alpha-blended, no depth writes.
             if let (true, Some((buf, n))) = (p.show_grid, &self.grid) {
@@ -550,18 +710,23 @@ pub fn headless_device() -> Result<(wgpu::Device, wgpu::Queue, String)> {
     pollster::block_on(async {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() })
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            })
             .await
             .context("no GPU adapter available for rendering")?;
         let info = adapter.get_info();
-        let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor::default()).await.context("creating GPU device")?;
+        let (device, queue) =
+            adapter.request_device(&wgpu::DeviceDescriptor::default()).await.context("creating GPU device")?;
         Ok((device, queue, format!("{} ({:?})", info.name, info.backend)))
     })
 }
 
 /// Encode RGBA8 pixels as PNG.
 pub fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
-    let file = std::io::BufWriter::new(std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?);
+    let file =
+        std::io::BufWriter::new(std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?);
     let mut enc = png::Encoder::new(file, w, h);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
@@ -598,7 +763,8 @@ impl Renderer {
         self.set_surface(&surf);
         let mut scale = 0.0;
         if let Some(d) = s.displacement {
-            let per: Vec<[f32; 3]> = surf.node.iter().map(|&n| [0, 1, 2].map(|c| d[3 * n as usize + c] as f32)).collect();
+            let per: Vec<[f32; 3]> =
+                surf.node.iter().map(|&n| [0, 1, 2].map(|c| d[3 * n as usize + c] as f32)).collect();
             self.set_displacement(Some(&per));
             scale = auto_deform_scale(d, surf.radius(), s.deform_fraction);
         }
@@ -622,6 +788,7 @@ impl Renderer {
             background: [1.0, 1.0, 1.0, 1.0],
             background_bottom: [1.0, 1.0, 1.0, 1.0],
             show_grid: false,
+            hardware: HardwareMode::Solid,
         };
         self.render(s.size, &params);
         self.read_rgba()

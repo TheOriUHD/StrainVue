@@ -117,7 +117,10 @@ fn jacobi_eigen(a: &[Vec<f64>]) -> (Vec<f64>, Vec<Vec<f64>>) {
         row[i] = 1.0;
     }
     for _sweep in 0..100 {
-        let off: f64 = (0..n).flat_map(|i| (0..n).filter(move |&j| j != i).map(move |j| (i, j))).map(|(i, j)| a[i][j] * a[i][j]).sum();
+        let off: f64 = (0..n)
+            .flat_map(|i| (0..n).filter(move |&j| j != i).map(move |j| (i, j)))
+            .map(|(i, j)| a[i][j] * a[i][j])
+            .sum();
         let scale: f64 = (0..n).map(|i| a[i][i] * a[i][i]).sum::<f64>().max(1e-300);
         if off < 1e-30 * scale {
             break;
@@ -250,7 +253,14 @@ fn b_orthonormalize(x: Block, mx: Block, others: &[(&Block, &Block)]) -> (Block,
 }
 
 /// Lowest `count` eigenpairs of K φ = λ M φ with LOBPCG.
-pub fn lobpcg(k: &Csr, m: &Csr, precond: &mut dyn Preconditioner, count: usize, tol: f64, max_iter: usize) -> (Vec<f64>, Block, usize, Vec<f64>) {
+pub fn lobpcg(
+    k: &Csr,
+    m: &Csr,
+    precond: &mut dyn Preconditioner,
+    count: usize,
+    tol: f64,
+    max_iter: usize,
+) -> (Vec<f64>, Block, usize, Vec<f64>) {
     let n = k.nrows;
     let bs = (count + 4).min(n);
     // Deterministic pseudo-random start.
@@ -286,10 +296,12 @@ pub fn lobpcg(k: &Csr, m: &Csr, precond: &mut dyn Preconditioner, count: usize, 
     while it < max_iter {
         it += 1;
         // Residuals.
-        let r: Block = (0..x.len())
-            .map(|j| kx[j].par_iter().zip(&mx[j]).map(|(a, b)| a - lambda[j] * b).collect())
+        let r: Block =
+            (0..x.len()).map(|j| kx[j].par_iter().zip(&mx[j]).map(|(a, b)| a - lambda[j] * b).collect()).collect();
+        res = (0..x.len())
+            .into_par_iter()
+            .map(|j| seq_dot(&r[j], &r[j]).sqrt() / seq_dot(&kx[j], &kx[j]).sqrt().max(1e-300))
             .collect();
-        res = (0..x.len()).into_par_iter().map(|j| seq_dot(&r[j], &r[j]).sqrt() / seq_dot(&kx[j], &kx[j]).sqrt().max(1e-300)).collect();
         if res[..count.min(res.len())].iter().all(|&v| v < tol) {
             break;
         }
@@ -320,7 +332,8 @@ pub fn lobpcg(k: &Csr, m: &Csr, precond: &mut dyn Preconditioner, count: usize, 
         let dim = x.len() + w.len() + pp.len();
         let flat: Vec<&Vec<f64>> = s.iter().flat_map(|b| b.iter()).collect();
         let kflat: Vec<&Vec<f64>> = ks.iter().flat_map(|b| b.iter()).collect();
-        let ga: Vec<Vec<f64>> = (0..dim).into_par_iter().map(|i| (0..dim).map(|j| seq_dot(flat[i], kflat[j])).collect()).collect();
+        let ga: Vec<Vec<f64>> =
+            (0..dim).into_par_iter().map(|i| (0..dim).map(|j| seq_dot(flat[i], kflat[j])).collect()).collect();
         let ga: Vec<Vec<f64>> = (0..dim).map(|i| (0..dim).map(|j| 0.5 * (ga[i][j] + ga[j][i])).collect()).collect();
         let (vals, vecs) = jacobi_eigen(&ga);
         let keep = x.len();
@@ -340,7 +353,14 @@ pub fn lobpcg(k: &Csr, m: &Csr, precond: &mut dyn Preconditioner, count: usize, 
 }
 
 /// Assemble and solve the generalised eigenproblem for the lowest `count` modes.
-pub fn solve_modal(mesh: &Mesh, materials: &MaterialField, density: &[f64], bc: &Dirichlet, count: usize, amg: &AmgOptions) -> Result<ModalSolution, AssemblyError> {
+pub fn solve_modal(
+    mesh: &Mesh,
+    materials: &MaterialField,
+    density: &[f64],
+    bc: &Dirichlet,
+    count: usize,
+    amg: &AmgOptions,
+) -> Result<ModalSolution, AssemblyError> {
     assert_eq!(density.len(), mesh.tets.len());
     let t0 = std::time::Instant::now();
     let graph = NodeGraph::build(mesh);
@@ -371,7 +391,8 @@ pub fn solve_modal(mesh: &Mesh, materials: &MaterialField, density: &[f64], bc: 
     let modes = x[..count]
         .iter()
         .map(|v| {
-            let umax = v.chunks(3).map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt()).fold(0.0, f64::max).max(1e-300);
+            let umax =
+                v.chunks(3).map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt()).fold(0.0, f64::max).max(1e-300);
             // Sign convention: largest component positive.
             let big = v.iter().copied().fold(0.0f64, |a, b| if b.abs() > a.abs() { b } else { a });
             let s = big.signum() / umax;
@@ -382,7 +403,14 @@ pub fn solve_modal(mesh: &Mesh, materials: &MaterialField, density: &[f64], bc: 
     Ok(ModalSolution {
         frequencies,
         modes,
-        stats: ModalStats { iterations, converged, residuals: residuals[..count].to_vec(), assembly_s, preconditioner_s, solve_s },
+        stats: ModalStats {
+            iterations,
+            converged,
+            residuals: residuals[..count].to_vec(),
+            assembly_s,
+            preconditioner_s,
+            solve_s,
+        },
         ndof: k.nrows,
     })
 }

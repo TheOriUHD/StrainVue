@@ -9,6 +9,8 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/strainvue "$APP/Contents/MacOS/StrainVue"
 cp target/release/sv "$APP/Contents/MacOS/sv"
+mkdir -p "$APP/Contents/Resources/examples"
+cp examples/*.svs.toml examples/*.step "$APP/Contents/Resources/examples/"
 # Bundle gmsh next to the binaries if available (separate GPL program, see PLAN.md §2.2).
 if command -v gmsh >/dev/null 2>&1; then
   echo "note: using system gmsh at runtime ($(command -v gmsh)); bundling it is a release-time step"

@@ -116,7 +116,13 @@ fn face_coords(mesh: &Mesh, f: &BoundaryFace) -> [Point; 6] {
     f.nodes.map(|n| mesh.nodes[n as usize])
 }
 
-pub fn solve_thermal(mesh: &Mesh, conductivity: &[f64], bcs: &[ThermalBc], opts: &PcgOptions, amg: &AmgOptions) -> ThermalSolution {
+pub fn solve_thermal(
+    mesh: &Mesh,
+    conductivity: &[f64],
+    bcs: &[ThermalBc],
+    opts: &PcgOptions,
+    amg: &AmgOptions,
+) -> ThermalSolution {
     let t0 = std::time::Instant::now();
     let n = mesh.nodes.len();
     let graph = NodeGraph::build(mesh);
@@ -176,7 +182,8 @@ pub fn solve_thermal(mesh: &Mesh, conductivity: &[f64], bcs: &[ThermalBc], opts:
     apply_dirichlet(&mut k, &mut rhs, &fixed);
     let mut temp: Vec<f64> = fixed.value.iter().map(|v| v.unwrap_or(0.0)).collect();
     let fixed_rows: Vec<bool> = fixed.value.iter().map(Option::is_some).collect();
-    let ns: Vec<[f64; 6]> = fixed_rows.iter().map(|&f| if f { [0.0; 6] } else { [1.0, 0.0, 0.0, 0.0, 0.0, 0.0] }).collect();
+    let ns: Vec<[f64; 6]> =
+        fixed_rows.iter().map(|&f| if f { [0.0; 6] } else { [1.0, 0.0, 0.0, 0.0, 0.0, 0.0] }).collect();
     let mut pre = Amg::new(k.clone(), ns, 1, amg);
     let stats = pcg(&k, &rhs, &mut temp, &mut pre, opts);
 
@@ -239,7 +246,10 @@ mod tests {
     use super::*;
 
     fn faces_at(mesh: &Mesh, axis: usize, v: f64) -> Vec<BoundaryFace> {
-        mesh.boundary_faces().into_iter().filter(|f| f.nodes.iter().all(|&n| (mesh.nodes[n as usize][axis] - v).abs() < 1e-9)).collect()
+        mesh.boundary_faces()
+            .into_iter()
+            .filter(|f| f.nodes.iter().all(|&n| (mesh.nodes[n as usize][axis] - v).abs() < 1e-9))
+            .collect()
     }
 
     #[test]
@@ -247,8 +257,17 @@ mod tests {
         // Bar 100 mm, T = 100 at x = 0 and 20 at x = 100: linear profile, q = k ΔT / L.
         let mesh = sv_mesh::to_tet10(&sv_mesh::box_tet4([100.0, 10.0, 10.0], [10, 2, 2]));
         let k = 0.167; // aluminium, W/(mm K)
-        let bcs = vec![ThermalBc::Temperature { faces: faces_at(&mesh, 0, 0.0), value: 100.0 }, ThermalBc::Temperature { faces: faces_at(&mesh, 0, 100.0), value: 20.0 }];
-        let sol = solve_thermal(&mesh, &vec![k; mesh.tets.len()], &bcs, &PcgOptions { rel_tol: 1e-12, max_iter: 2000 }, &Default::default());
+        let bcs = vec![
+            ThermalBc::Temperature { faces: faces_at(&mesh, 0, 0.0), value: 100.0 },
+            ThermalBc::Temperature { faces: faces_at(&mesh, 0, 100.0), value: 20.0 },
+        ];
+        let sol = solve_thermal(
+            &mesh,
+            &vec![k; mesh.tets.len()],
+            &bcs,
+            &PcgOptions { rel_tol: 1e-12, max_iter: 2000 },
+            &Default::default(),
+        );
         for (i, p) in mesh.nodes.iter().enumerate() {
             assert!((sol.temperature[i] - (100.0 - 0.8 * p[0])).abs() < 1e-8);
         }
@@ -263,7 +282,10 @@ mod tests {
         let all = mesh.boundary_faces();
         let hot = faces_at(&mesh, 0, 0.0);
         let cooled: Vec<_> = all.into_iter().filter(|f| !hot.contains(f)).collect();
-        let bcs = vec![ThermalBc::Heat { faces: hot, power: 2.0 }, ThermalBc::Convection { faces: cooled, h: 25e-6, ambient: 20.0 }];
+        let bcs = vec![
+            ThermalBc::Heat { faces: hot, power: 2.0 },
+            ThermalBc::Convection { faces: cooled, h: 25e-6, ambient: 20.0 },
+        ];
         let sol = solve_thermal(&mesh, &vec![0.167; mesh.tets.len()], &bcs, &Default::default(), &Default::default());
         // All heat put in leaves by convection.
         assert!((sol.heat_flows[0] + sol.heat_flows[1]).abs() < 1e-6, "{:?}", sol.heat_flows);

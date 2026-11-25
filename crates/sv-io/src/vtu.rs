@@ -26,7 +26,10 @@ pub fn write_vtu(path: &Path, mesh: &Mesh, fields: &[PointField<'_>]) -> io::Res
     }
     let mut s = String::with_capacity(64 * (n_nodes + mesh.tets.len()));
     let _ = writeln!(s, r#"<?xml version="1.0"?>"#);
-    let _ = writeln!(s, r#"<VTKFile type="UnstructuredGrid" version="1.0" byte_order="LittleEndian" header_type="UInt64">"#);
+    let _ = writeln!(
+        s,
+        r#"<VTKFile type="UnstructuredGrid" version="1.0" byte_order="LittleEndian" header_type="UInt64">"#
+    );
     let _ = writeln!(s, "<UnstructuredGrid>");
     let _ = writeln!(s, r#"<Piece NumberOfPoints="{}" NumberOfCells="{}">"#, n_nodes, mesh.tets.len());
 

@@ -3,6 +3,15 @@
 StrainVue is a **fully local structural simulator** for real parts. Import a STEP or STL file and pick a manufacturing process (FDM, SLA, SLS/MJF, CNC, casting, injection moulding) and a material. Apply loads, then get verified stress, displacement, safety factor and vibration results in seconds, with everything running on your own machine.
 
 - **Real FEA:** quadratic tetrahedra (TET10) and FP64 conjugate gradients with smoothed-aggregation AMG. It also reports a Zienkiewicz–Zhu error estimate and checks equilibrium. It is checked against analytical solutions and NAFEMS benchmarks on every test run (see [docs/VERIFICATION.md](docs/VERIFICATION.md)).
+- **Load Test mode:** open a part, pick where it is held (fixed faces or bolted holes) and where the load goes, and enter the mass it must hold.
+  - The load ramps up live, in kilograms, until something fails: the material yields or breaks, printed layers separate, or the part buckles.
+  - The view marks where it fails, and the verdict reports pass or fail with the margin.
+  - Meanwhile the mesh is refined in the background, so the answer can be seen converging.
+- **Analyses:** linear static, vibration (modal), linear buckling, and steady-state thermal with thermal stress.
+- **Real bolts:**
+  - A bolt load bears on the loaded side of the hole and presses the head and washer onto the face.
+  - A bolted support holds the hole and the washer rings.
+  - Holes are detected automatically, and the bolts are drawn in the viewport (solid, see-through or hidden).
 - **Manufacturing-aware:**
   - FDM prints are modelled as weaker along the build direction, with solid walls and a homogenised infill core.
   - Results include a layer-separation (interlayer) safety factor.
@@ -53,6 +62,7 @@ cargo build --release
 |---|---|
 | `sv solve study.svs.toml [--json] [--png img.png] [--device gpu] [--min-safety-factor 2]` | Runs a static or modal study. Writes VTU results and `summary.json`. Exits with 1 if a check fails. |
 | `sv mesh part.step [--size 2] [--vtu mesh.vtu]` | Meshes a part and lists its CAD faces (`face:<id>` groups). |
+| `sv test study.svs.toml` | Runs the study's `[load_test]`: the mass it holds before it fails, on three meshes. |
 | `sv orient study.svs.toml` | Ranks 13 FDM build directions by safety and overhang area. |
 | `sv verify [--convergence] [--refine 2]` | Runs the verification suite. |
 | `sv bench --cells 160 --devices cpu,gpu` | Compares devices on a 1M-DOF cantilever. |
@@ -67,6 +77,9 @@ The examples in `examples/` show:
 | `bracket.svs.toml` | Aluminium L-bracket from STEP |
 | `printed-bracket.svs.toml` | The same part FDM-printed in PETG |
 | `bracket-modal.svs.toml` | Natural frequencies |
+| `bracket-loadtest.svs.toml` | How many kg the bolted bracket holds (`sv test`, or Load Test in the app) |
+| `bracket-thermal.svs.toml` | Heat path and thermal stress |
+| `strut-buckling.svs.toml` | Euler buckling of a strut |
 | `beam.svs.toml` | Generated cantilever with self-weight |
 
 ## Study files
@@ -76,7 +89,7 @@ A study is a TOML file. The desktop app saves the same format.
 ```toml
 [study]
 name = "printed bracket"
-analysis = "static"          # or "modal" (see [modal] modes = 6)
+analysis = "static"          # static | modal | buckling | thermal
 
 [geometry]
 type = "file"                # or "box" / "tube" for generated shapes
@@ -161,7 +174,15 @@ The VTU files open in ParaView.
 
 Read these before trusting a number:
 
-- **Analysis types:** linear static and modal. Contact, plasticity, buckling, thermal, fatigue and explicit dynamics are on the roadmap in PLAN.md.
+- **Analysis types:** linear static, modal, linear buckling and steady thermal. Contact, plasticity, transient thermal, fatigue and explicit dynamics are on the roadmap in PLAN.md.
+- **Load test assumptions:**
+  - The model is linear elastic.
+  - "Breaks" scales first yield by UTS/yield; ductile metals really carry more.
+  - Buckling ignores the part's own weight.
+- **Supports:**
+  - Supports are ideal.
+  - Frictionless supports are two-sided: they also stop the part lifting off.
+  - Bolts are modelled by their effect on the part (no contact or preload).
 - **FDM model:**
   - The infill homogenisation (stiffness and strength × ρ^1.5) and the default Z/XY ratios are documented estimates.
   - Printed-part safety factors depend on how well the mesh resolves the walls. Use `mesh.size` at or below the wall thickness and compare designs at the same mesh.

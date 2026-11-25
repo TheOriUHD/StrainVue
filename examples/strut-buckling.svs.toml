@@ -1,0 +1,31 @@
+# A slender aluminium strut (300 × 12 × 6 mm) clamped at its base and pushed
+# down at the top: at what load does it buckle sideways?
+
+[study]
+name = "strut buckling"
+analysis = "buckling"
+
+[geometry]
+type = "box"
+size = [12.0, 6.0, 300.0]
+cells = [4, 2, 60]
+
+[material]
+name = "al-6061-t6"
+
+[[constraint]]
+name = "base"
+type = "fixed"
+where = { plane = { axis = "z", value = 0.0 } }
+
+[[load]]
+name = "top load"
+type = "force"
+where = { plane = { axis = "z", value = 300.0 } }
+vector = [0.0, 0.0, -100.0]
+
+[buckling]
+modes = 3
+
+[output]
+directory = "results/strut-buckling"

@@ -61,6 +61,20 @@ Notes:
 | Symmetry | A half model with a frictionless plane matches the full model |
 | Equilibrium | Reactions balance the applied loads to better than 1e-8 on every study |
 
+### Thermal, buckling and load test
+
+| Test | Reference | Result |
+|---|---|---|
+| Slab conduction 100 → 20 °C | Linear profile, q = kΔT/L | Exact (1e-8) |
+| Convection-cooled fin, 2 W input | Heat in = heat out | Balanced to 1e-6 W |
+| Restrained steel bar heated 80 K | σxx = −EαΔT = −191.9 MPa | Within 1e-6, other components zero |
+| Clamped-free column 200×10×10 (sv-fem and study) | Euler P_cr = π²EI/4L² | Within 3 %, equal modes for the square section |
+| Strut 300×12×6 Al (example) | Euler factor 4.080 | 4.093 (0.3 %); modes 2 and 3 at 4× and 9× as expected |
+| Bolt load on a plate hole | Resultant equals the applied force; head on the correct side | Exact |
+| Hole detection on bracket.step | Ø8 and Ø10 holes | Both found |
+| Load test, steel cantilever 100×10×10 | Beam theory first yield 62.9 kg (root stress M·c/I) | First yield just below that (the 3D clamp adds stress); break / yield = UTS / yield exactly; buckling irrelevant |
+| Load test, bracket (`sv test`) | Earlier static solve: 1500 N, SF 1.175 → 179.7 kg | 179.7, 177.1 and 174.9 kg on 52k, 101k and 246k DOF |
+
 ## 3. Accelerator consistency
 
 Every accelerated path must reproduce the FP64 CPU solution:

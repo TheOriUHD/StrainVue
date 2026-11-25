@@ -32,6 +32,9 @@ pub struct Study {
     pub thermal: ThermalSettings,
     #[serde(default, rename = "thermal_bc", skip_serializing_if = "Vec::is_empty")]
     pub thermal_bcs: Vec<ThermalBcSpec>,
+    /// Guided load test: where the load goes, its direction and the mass to hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_test: Option<LoadTestSettings>,
     #[serde(default)]
     pub output: OutputSettings,
 }
@@ -259,7 +262,11 @@ impl Axis {
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Constraint {
     /// All displacement components zero.
-    Fixed { name: Option<String>, #[serde(rename = "where")] on: Selector },
+    Fixed {
+        name: Option<String>,
+        #[serde(rename = "where")]
+        on: Selector,
+    },
     /// Prescribed components; omitted components stay free.
     Displacement {
         name: Option<String>,
@@ -270,20 +277,85 @@ pub enum Constraint {
         uz: Option<f64>,
     },
     /// No motion normal to a planar, axis-aligned face (symmetry plane / roller).
-    Frictionless { name: Option<String>, #[serde(rename = "where")] on: Selector },
+    Frictionless {
+        name: Option<String>,
+        #[serde(rename = "where")]
+        on: Selector,
+    },
+    /// Bolted to a rigid support: the hole wall and the washer rings at both
+    /// ends of the hole are held (select the hole's cylindrical faces).
+    Bolt {
+        name: Option<String>,
+        #[serde(rename = "where")]
+        on: Selector,
+        /// Washer/head outer diameter (mm); default twice the hole diameter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        washer_diameter: Option<f64>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Load {
     /// Total force vector (N) spread uniformly over the selected area.
-    Force { name: Option<String>, #[serde(rename = "where")] on: Selector, vector: [f64; 3] },
+    Force {
+        name: Option<String>,
+        #[serde(rename = "where")]
+        on: Selector,
+        vector: [f64; 3],
+    },
     /// Surface traction (MPa) vector.
-    Traction { name: Option<String>, #[serde(rename = "where")] on: Selector, vector: [f64; 3] },
+    Traction {
+        name: Option<String>,
+        #[serde(rename = "where")]
+        on: Selector,
+        vector: [f64; 3],
+    },
     /// Normal pressure (MPa); positive pushes into the surface.
-    Pressure { name: Option<String>, #[serde(rename = "where")] on: Selector, value: f64 },
+    Pressure {
+        name: Option<String>,
+        #[serde(rename = "where")]
+        on: Selector,
+        value: f64,
+    },
     /// Acceleration field (mm/s²) acting on the material density, e.g. [0, 0, -9810].
     Gravity { name: Option<String>, vector: [f64; 3] },
+    /// Force (N) transmitted by a bolt through a hole (select the hole's cylindrical
+    /// faces): sideways components bear on the hole wall, the component along the
+    /// bolt presses the head/washer onto the face around the hole.
+    Bolt {
+        name: Option<String>,
+        #[serde(rename = "where")]
+        on: Selector,
+        vector: [f64; 3],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        washer_diameter: Option<f64>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadTestSettings {
+    /// Faces carrying the load (or the hole, with `through_bolt`).
+    #[serde(rename = "where")]
+    pub on: Selector,
+    #[serde(default)]
+    pub through_bolt: bool,
+    /// Direction of the force on the part; default down (−Z, gravity).
+    #[serde(default = "down")]
+    pub direction: [f64; 3],
+    /// Mass the part must hold (kg).
+    #[serde(default = "ten")]
+    pub target_kg: f64,
+    #[serde(default = "yes_bool")]
+    pub self_weight: bool,
+}
+
+fn down() -> [f64; 3] {
+    [0.0, 0.0, -1.0]
+}
+fn ten() -> f64 {
+    10.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -333,11 +405,27 @@ fn yes_bool() -> bool {
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ThermalBcSpec {
     /// Fixed surface temperature (°C).
-    Temperature { name: Option<String>, #[serde(rename = "where")] on: Selector, value: f64 },
+    Temperature {
+        name: Option<String>,
+        #[serde(rename = "where")]
+        on: Selector,
+        value: f64,
+    },
     /// Heat input in W over the faces (negative removes heat).
-    Heat { name: Option<String>, #[serde(rename = "where")] on: Selector, power: f64 },
+    Heat {
+        name: Option<String>,
+        #[serde(rename = "where")]
+        on: Selector,
+        power: f64,
+    },
     /// Convection: coefficient h in W/(m²·K) to an ambient temperature in °C.
-    Convection { name: Option<String>, #[serde(rename = "where")] on: Selector, h: f64, ambient: f64 },
+    Convection {
+        name: Option<String>,
+        #[serde(rename = "where")]
+        on: Selector,
+        h: f64,
+        ambient: f64,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -378,7 +466,12 @@ fn default_device() -> String {
 
 impl Default for SolverSettings {
     fn default() -> Self {
-        Self { method: sv_fem::Method::Amg, tolerance: default_tol(), max_iterations: default_iter(), device: default_device() }
+        Self {
+            method: sv_fem::Method::Amg,
+            tolerance: default_tol(),
+            max_iterations: default_iter(),
+            device: default_device(),
+        }
     }
 }
 

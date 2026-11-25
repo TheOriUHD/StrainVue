@@ -17,7 +17,13 @@ use sv_mesh::Mesh;
 
 /// Geometric stiffness K_G = ∫ Gᵀ S G dV from element displacements `u`
 /// (with an optional per-node temperature change and thermal expansion per zone).
-pub fn geometric_stiffness(mesh: &Mesh, materials: &MaterialField, u: &[f64], graph: &NodeGraph, coloring: &Coloring) -> Csr {
+pub fn geometric_stiffness(
+    mesh: &Mesh,
+    materials: &MaterialField,
+    u: &[f64],
+    graph: &NodeGraph,
+    coloring: &Coloring,
+) -> Csr {
     let mut kg = graph.csr_pattern();
     let vals = SharedMut::new(&mut kg.vals);
     let row_ptr = &kg.row_ptr;
@@ -99,6 +105,20 @@ pub fn solve_buckling(
     count: usize,
     amg: &AmgOptions,
 ) -> Result<BucklingSolution, AssemblyError> {
+    solve_buckling_tol(mesh, materials, bc, u, count, amg, 1e-6)
+}
+
+/// As [`solve_buckling`] with an explicit eigen-residual tolerance (1e-3 is plenty for
+/// engineering estimates and several times faster).
+pub fn solve_buckling_tol(
+    mesh: &Mesh,
+    materials: &MaterialField,
+    bc: &Dirichlet,
+    u: &[f64],
+    count: usize,
+    amg: &AmgOptions,
+    tol: f64,
+) -> Result<BucklingSolution, AssemblyError> {
     let t0 = std::time::Instant::now();
     let graph = NodeGraph::build(mesh);
     let coloring = Coloring::build(mesh);
@@ -114,21 +134,31 @@ pub fn solve_buckling(
     constrain_zero(&mut kg, &fixed);
     let mut pre = build_elasticity_amg(&k, &mesh.nodes, amg);
     // Ask for a few extra pairs: positive ν (tension-stiffened modes) are discarded.
-    let (nu, x, iterations, residuals) = lobpcg(&kg, &k, &mut pre, count + 2, 1e-6, 400);
-    let mut pairs: Vec<(f64, &Vec<f64>, f64)> =
-        nu.iter().zip(&x).zip(&residuals).filter(|((v, _), _)| **v < 0.0).map(|((v, m), r)| (-1.0 / v, m, *r)).collect();
+    let (nu, x, iterations, residuals) = lobpcg(&kg, &k, &mut pre, count + 2, tol, 400);
+    let mut pairs: Vec<(f64, &Vec<f64>, f64)> = nu
+        .iter()
+        .zip(&x)
+        .zip(&residuals)
+        .filter(|((v, _), _)| **v < 0.0)
+        .map(|((v, m), r)| (-1.0 / v, m, *r))
+        .collect();
     pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
     pairs.truncate(count);
     let modes = pairs
         .iter()
         .map(|(_, v, _)| {
-            let umax = v.chunks(3).map(|c| (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt()).fold(0.0, f64::max).max(1e-300);
+            let umax =
+                v.chunks(3).map(|c| (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt()).fold(0.0, f64::max).max(1e-300);
             v.iter().map(|a| a / umax).collect()
         })
         .collect();
     Ok(BucklingSolution {
         factors: pairs.iter().map(|p| p.0).collect(),
-        stats: BucklingStats { iterations, residuals: pairs.iter().map(|p| p.2).collect(), solve_s: t0.elapsed().as_secs_f64() },
+        stats: BucklingStats {
+            iterations,
+            residuals: pairs.iter().map(|p| p.2).collect(),
+            solve_s: t0.elapsed().as_secs_f64(),
+        },
         modes,
     })
 }
@@ -150,7 +180,11 @@ mod tests {
                 bc.fix_node(n, [0.0; 3]);
             }
         }
-        let faces: Vec<_> = mesh.boundary_faces().into_iter().filter(|f| f.nodes.iter().all(|&n| mesh.nodes[n as usize][0] == l)).collect();
+        let faces: Vec<_> = mesh
+            .boundary_faces()
+            .into_iter()
+            .filter(|f| f.nodes.iter().all(|&n| mesh.nodes[n as usize][0] == l))
+            .collect();
         let p = 1000.0;
         let mut load = vec![0.0; 3 * mesh.nodes.len()];
         crate::bc::add_total_force(&mesh, &faces, [-p, 0.0, 0.0], &mut load);

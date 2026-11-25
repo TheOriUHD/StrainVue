@@ -5,7 +5,9 @@
 //! accent colour used for primary actions and selection, the platform UI font,
 //! and tabular numbers in a monospace face.
 
-use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Shadow, Stroke, TextStyle, Vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Shadow, Stroke, TextStyle, Vec2,
+};
 use std::sync::Arc;
 
 pub const BG_APP: Color32 = Color32::from_rgb(0x1E, 0x1F, 0x22);
@@ -243,7 +245,10 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Res
 pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let mut changed = false;
     let font = FontId::proportional(12.0);
-    let widths: Vec<f32> = options.iter().map(|(_, t)| ui.painter().layout_no_wrap((*t).to_owned(), font.clone(), TEXT).size().x + 18.0).collect();
+    let widths: Vec<f32> = options
+        .iter()
+        .map(|(_, t)| ui.painter().layout_no_wrap((*t).to_owned(), font.clone(), TEXT).size().x + 18.0)
+        .collect();
     let total: f32 = widths.iter().sum();
     let (outer, _) = ui.allocate_exact_size(Vec2::new(total, 22.0), egui::Sense::hover());
     ui.painter().rect_filled(outer, CornerRadius::same(RADIUS), BG_FIELD);
@@ -277,22 +282,39 @@ pub fn list_row(ui: &mut egui::Ui, selected: bool, title: &str, detail: &str, ta
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, CornerRadius::ZERO, ACCENT_DIM);
-        p.rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())), CornerRadius::ZERO, ACCENT_HOVER);
+        p.rect_filled(
+            egui::Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())),
+            CornerRadius::ZERO,
+            ACCENT_HOVER,
+        );
     } else if resp.hovered() {
         p.rect_filled(rect, CornerRadius::ZERO, BG_HOVER);
     }
     // Small square type marker.
     let marker = egui::Rect::from_center_size(egui::pos2(rect.left() + 12.0, rect.center().y), Vec2::splat(7.0));
     p.rect_filled(marker, CornerRadius::ZERO, tag_color);
-    p.text(egui::pos2(rect.left() + 24.0, rect.center().y), egui::Align2::LEFT_CENTER, title, FontId::proportional(12.5), if selected { Color32::WHITE } else { TEXT });
-    p.text(egui::pos2(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, detail, FontId::proportional(11.0), TEXT_DIM);
+    p.text(
+        egui::pos2(rect.left() + 24.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(12.5),
+        if selected { Color32::WHITE } else { TEXT },
+    );
+    p.text(
+        egui::pos2(rect.right() - 8.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        detail,
+        FontId::proportional(11.0),
+        TEXT_DIM,
+    );
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, format!("{title}, {detail}")));
     resp
 }
 
 /// Text-only action ("+ Add load").
 pub fn link_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let resp = ui.add(egui::Label::new(egui::RichText::new(text).color(ACCENT_HOVER).size(12.0)).sense(egui::Sense::click()));
+    let resp =
+        ui.add(egui::Label::new(egui::RichText::new(text).color(ACCENT_HOVER).size(12.0)).sense(egui::Sense::click()));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
