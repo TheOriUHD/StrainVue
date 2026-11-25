@@ -330,30 +330,11 @@ impl App {
                 }
             });
         }
-        theme::section(ui, "Replay");
-        let last = self.ramp.last();
-        theme::row(ui, "Load shown", |ui| {
-            ui.label(RichText::new(fmt_factor(&study, self.ramp.show)).monospace().strong().color(Color32::WHITE))
-        });
-        let mut m = self.ramp.show;
-        let resp = ui
-            .add_sized([ui.available_width(), 18.0], egui::Slider::new(&mut m, 0.0..=last.max(1e-9)).show_value(false));
-        if resp.changed() {
-            self.ramp.show = m;
-            self.ramp.scrubbing = true;
-            self.ramp.playing = false;
+        // What the timeline (bottom of the view) is showing right now.
+        theme::section(ui, "At this point");
+        if let Some(st) = self.ramp.step_at(self.ramp.show) {
+            theme::row(ui, "Strength used", |ui| ui.label(theme::value_text(format!("{:.0} %", 100.0 * st.peak))));
         }
-        ui.horizontal(|ui| {
-            let label = if self.ramp.playing { "Pause" } else { "Play" };
-            if ui.add_enabled(!self.ramp.running(), egui::Button::new(label)).clicked() {
-                if !self.ramp.playing && self.ramp.show >= last * 0.999 {
-                    self.ramp.show = 0.0;
-                }
-                self.ramp.playing = !self.ramp.playing;
-                self.ramp.scrubbing = false;
-            }
-            ui.label(RichText::new(format!("{} solved steps", self.ramp.steps.len())).size(12.5).color(TEXT_DIM));
-        });
         if let Some(st) = self.ramp.step_at(self.ramp.show) {
             if let Some(c) = st.contact {
                 theme::row(ui, "In contact", |ui| ui.label(theme::value_text(format!("{:.0} %", 100.0 * c))));
@@ -375,6 +356,147 @@ impl App {
                 .size(12.0)
                 .color(TEXT_FAINT),
         );
+    }
+
+    /// Timeline along the bottom of the view: drag or click to scrub through the solved
+    /// steps (deformation and stress follow), play/pause, markers at first damage and break.
+    pub(super) fn ramp_timeline(&mut self, ui: &egui::Ui, rect: Rect) {
+        if self.ramp.steps.is_empty() {
+            return;
+        }
+        let last = self.ramp.last().max(1e-12);
+        // Leave the axes gizmo (bottom left) uncovered.
+        let width = (rect.width() - 100.0).max(200.0);
+        let study = self.study.clone();
+        egui::Area::new(egui::Id::unique("ramp_timeline"))
+            .fixed_pos(Pos2::new(rect.left() + 80.0, rect.bottom() - 72.0))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                theme::overlay_frame().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                    ui.set_width(width - 20.0);
+                    ui.horizontal(|ui| {
+                        // Play / pause.
+                        let (b, resp) = ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::click());
+                        let p = ui.painter();
+                        p.rect_filled(
+                            b,
+                            CornerRadius::same(17),
+                            if resp.hovered() { theme::ACCENT_HOVER } else { theme::ACCENT },
+                        );
+                        let c = b.center();
+                        if self.ramp.playing {
+                            for dx in [-4.0, 4.0] {
+                                p.rect_filled(
+                                    Rect::from_center_size(c + Vec2::new(dx, 0.0), Vec2::new(4.0, 13.0)),
+                                    0.0,
+                                    Color32::WHITE,
+                                );
+                            }
+                        } else {
+                            p.add(egui::Shape::convex_polygon(
+                                vec![c + Vec2::new(-4.0, -7.0), c + Vec2::new(7.0, 0.0), c + Vec2::new(-4.0, 7.0)],
+                                Color32::WHITE,
+                                Stroke::NONE,
+                            ));
+                        }
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                true,
+                                if self.ramp.playing { "Pause" } else { "Play" },
+                            )
+                        });
+                        if resp.clicked() {
+                            if !self.ramp.playing && self.ramp.show >= last * 0.999 {
+                                self.ramp.show = 0.0;
+                            }
+                            self.ramp.playing = !self.ramp.playing;
+                            self.ramp.scrubbing = false;
+                        }
+                        ui.add_space(8.0);
+                        // Track.
+                        let w = ui.available_width() - 160.0;
+                        let (area, resp) =
+                            ui.allocate_exact_size(Vec2::new(w.max(100.0), 34.0), Sense::click_and_drag());
+                        let track = Rect::from_min_max(
+                            Pos2::new(area.left(), area.center().y - 3.0),
+                            Pos2::new(area.right(), area.center().y + 3.0),
+                        );
+                        let x_of = |m: f64| track.left() + (m / last) as f32 * track.width();
+                        let p = ui.painter();
+                        // Coloured by how much strength each stretch of the test uses.
+                        for pair in self.ramp.steps.windows(2) {
+                            let seg = Rect::from_min_max(
+                                Pos2::new(x_of(pair[0].kg), track.top()),
+                                Pos2::new(x_of(pair[1].kg), track.bottom()),
+                            );
+                            p.rect_filled(seg, 0.0, super::ui::turbo_pub(pair[1].peak.min(1.0) as f32));
+                        }
+                        // Step ticks.
+                        for st in &self.ramp.steps {
+                            let x = x_of(st.kg);
+                            p.vline(
+                                x,
+                                track.bottom()..=track.bottom() + 4.0,
+                                Stroke::new(1.0, Color32::from_white_alpha(70)),
+                            );
+                        }
+                        // Markers: first damage and break.
+                        for (st, color, text) in
+                            [(self.ramp.failure(), WARN, "damage"), (self.ramp.broken(), DANGER, "breaks")]
+                        {
+                            if let Some(st) = st {
+                                let x = x_of(st.kg);
+                                p.vline(x, area.top()..=area.bottom(), Stroke::new(2.0, color));
+                                // Label inside the track so it never runs into the readout.
+                                let (pos, align) = if x > track.right() - 60.0 {
+                                    (Pos2::new(x - 4.0, area.top()), Align2::RIGHT_TOP)
+                                } else {
+                                    (Pos2::new(x + 4.0, area.top()), Align2::LEFT_TOP)
+                                };
+                                p.text(pos, align, text, FontId::proportional(11.0), color);
+                            }
+                        }
+                        // Handle.
+                        let hx = x_of(self.ramp.show.clamp(0.0, last));
+                        p.circle_filled(Pos2::new(hx, track.center().y), 8.0, Color32::WHITE);
+                        p.circle_stroke(Pos2::new(hx, track.center().y), 8.0, Stroke::new(2.0, theme::ACCENT));
+                        resp.widget_info(|| egui::WidgetInfo::slider(true, self.ramp.show, "Timeline"));
+                        if (resp.dragged() || resp.clicked())
+                            && let Some(pos) = resp.interact_pointer_pos()
+                        {
+                            let t = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
+                            self.ramp.show = t * last;
+                            self.ramp.scrubbing = true;
+                            self.ramp.playing = false;
+                        }
+                        if resp.hovered() || resp.dragged() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        }
+                        // Readout.
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(fmt_factor(&study, self.ramp.show))
+                                    .monospace()
+                                    .strong()
+                                    .size(13.5)
+                                    .color(Color32::WHITE),
+                            );
+                            let follow = self.ramp.running() && self.ramp.scrubbing;
+                            if follow && ui.small_button("Follow live").clicked() {
+                                self.ramp.scrubbing = false;
+                            } else if !follow {
+                                ui.label(
+                                    RichText::new(format!("{} steps", self.ramp.steps.len()))
+                                        .size(11.5)
+                                        .color(TEXT_DIM),
+                                );
+                            }
+                        });
+                    });
+                });
+            });
     }
 
     /// Viewport readout and failure marker during the breaking test.

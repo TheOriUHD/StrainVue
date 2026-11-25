@@ -143,6 +143,22 @@ fn bracket_screw_weight_solve_and_break() {
     assert!(steps > 10, "{steps} steps");
     assert!((first - sf_steel).abs() < 0.02 * sf_steel, "breaking factor {first} vs safety factor {sf_steel}");
     shot(&mut h, "08_breaking_done");
+
+    // Timeline at the bottom of the view: click its middle → halfway through the test.
+    h.get_by_label("Timeline").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    let (shown, last) = h.state().breaking_shown();
+    assert!((shown / last - 0.5).abs() < 0.03, "shown {shown} of {last}");
+    shot(&mut h, "08b_timeline_half");
+    // Play runs it forward from there.
+    click_label(&mut h, "Play");
+    for _ in 0..30 {
+        h.step();
+    }
+    let (later, _) = h.state().breaking_shown();
+    assert!(later > shown, "playing moves forward: {later} vs {shown}");
 }
 
 /// A load on the same face as a support is flagged, not reported as "unbreakable".

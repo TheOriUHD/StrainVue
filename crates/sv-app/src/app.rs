@@ -938,6 +938,10 @@ impl App {
         }
         best.map(|b| b.1)
     }
+    /// Breaking test: the load factor shown, and the last solved one.
+    pub fn breaking_shown(&self) -> (f64, f64) {
+        (self.ramp.show, self.ramp.last())
+    }
     pub fn strength_scale_active(&self) -> bool {
         self.strength_view()
     }

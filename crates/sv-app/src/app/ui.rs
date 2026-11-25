@@ -637,6 +637,7 @@ impl App {
 
         if self.display == Display::Breaking {
             self.ramp_overlay(ui, rect);
+            self.ramp_timeline(ui, rect);
         } else if self.show_results && self.field_values.is_some() {
             self.legend(ui, rect, lo, hi);
         }
@@ -658,6 +659,7 @@ impl App {
         } else {
             "Click to probe · Drag to orbit · Right-drag to pan · Scroll to zoom · F to fit"
         };
+        let hint = if self.display == Display::Breaking { "" } else { hint };
         ui.painter().text(
             rect.center_bottom() + Vec2::new(0.0, -10.0),
             Align2::CENTER_BOTTOM,
