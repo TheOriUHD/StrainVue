@@ -1,7 +1,22 @@
 # StrainVue: Master Plan
 
-**Status:** planning only, no code yet. Research date: 2026-11-25.
+**Status:** phases 0–4 and 6 implemented, 7–8 partly (see the status table). Research date: 2026-11-25.
 **One line:** a fully local structural simulator for real engineering parts, in the spirit of Fusion 360 Simulation. It runs on any GPU vendor and any OS, with a desktop app and a scriptable CLI. It is built to use every core in the machine at once.
+
+## Implementation status (2026-11-25)
+
+| Phase | Status | Notes / deviations from the plan |
+|---|---|---|
+| 0. Spike | ✅ done | CPU TET10, cantilever within 1 % |
+| 1. Engine core | ✅ done | SA-AMG PCG, ZZ error, study files, `sv solve`/`sv verify`, JSON summary. Verified: cantilever, Lamé, Kirsch, NAFEMS LE1 |
+| 2. Geometry | ✅ done, simplified | Gmsh worker process (STEP/IGES/BREP/STL, deterministic meshes), MSH reader, CAD face groups, feature-angle regions for STL. Netgen, fTetWild and the C++ `sv-geom` library are not used yet: Gmsh covered the needs |
+| 3. Viewport app | ✅ done | egui + wgpu app: picking, BCs, contours, deformation, section caps, probes, animation, PNG/VTU export, drag and drop |
+| 4. GPU backends | ✅ partly | Portable wgpu backend (Metal/Vulkan/DX12) measured on Apple Metal only; plugin C ABI with a tested reference backend. CUDA/HIP source is written but not compiled or run (no NVIDIA/AMD hardware reachable). SYCL and Vulkan-specific backends are not started |
+| 5. Live preview | ↺ replaced | The voxel/immersed preview tier is not built. The linear-static solves are already interactive (50k DOF in about 0.5 s), and the app has an exact live load-scale slider plus a "first failure" load factor |
+| 6. Materials & processes | ✅ done | Transversely isotropic FDM, walls + infill, Tsai-Wu-type and interlayer criteria, sourced library, `sv orient`. Infill RVE tables are not done (ρ^1.5 estimate) |
+| 7. More physics | ◐ partial | Modal analysis (LOBPCG + AMG) done. Thermal, buckling, contact, plasticity and fatigue are not started; CalculiX is not packaged in Homebrew |
+| 8. Ship | ◐ partial | macOS .app script (works), Linux/Windows scripts and GitHub CI (written, not yet run), README, [verification manual](docs/VERIFICATION.md). Signing and notarisation are not done; the vendor-library licence exception text is not drafted |
+| 9. v2 | ☐ not started | Explicit dynamics, topology optimisation, warp prediction, multi-GPU |
 
 Confidence markers used below: **[V]** = verified against a source during research. **[E]** = our engineering estimate or design decision, still to be proven by benchmark. **[?]** = open item to check on real hardware or with a lawyer.
 

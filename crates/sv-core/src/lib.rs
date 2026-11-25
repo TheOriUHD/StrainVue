@@ -355,6 +355,8 @@ pub struct Summary {
     pub mesh: MeshSummary,
     pub results: StaticResults,
     pub solver: SolveStats,
+    /// AMG hierarchy: unknowns and nonzeros per level.
+    pub amg_levels: Vec<sv_fem::amg::LevelInfo>,
     pub timings: Timings,
     pub threads: usize,
     pub warnings: Vec<String>,
@@ -610,6 +612,7 @@ pub fn summarize(
             equilibrium_error,
         },
         solver: sol.stats.clone(),
+        amg_levels: sol.amg_levels.clone(),
         timings: sol.timings,
         threads: rayon::current_num_threads(),
         pass: sol.stats.converged,

@@ -1,7 +1,7 @@
 # Native StrainVue compute backends. Each builds only if its toolchain is found.
 #   cmake -S backends -B build/backends -DCMAKE_BUILD_TYPE=Release
 #   cmake --build build/backends
-# Copy the resulting libsv_backend_*.{so,dylib,dll} next to `sv` (or into a
+# Copy the resulting libsv_backend_*.so / .dylib (sv_backend_*.dll on Windows) next to `sv` (or into a
 # `backends/` folder there), or point STRAINVUE_BACKEND_PATH at the build dir.
 cmake_minimum_required(VERSION 3.24)
 project(strainvue_backends LANGUAGES C CXX)
@@ -10,7 +10,7 @@ set(SV_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 add_library(sv_backend_reference SHARED reference/sv_backend_reference.c)
 target_include_directories(sv_backend_reference PRIVATE ${SV_INCLUDE})
-set_target_properties(sv_backend_reference PROPERTIES C_VISIBILITY_PRESET hidden PREFIX "lib")
+set_target_properties(sv_backend_reference PROPERTIES C_VISIBILITY_PRESET hidden)
 
 include(CheckLanguage)
 check_language(CUDA)
@@ -22,7 +22,7 @@ if(CMAKE_CUDA_COMPILER)
   endif()
   add_library(sv_backend_cuda SHARED gpu/sv_backend_gpu.cu)
   target_include_directories(sv_backend_cuda PRIVATE ${SV_INCLUDE})
-  set_target_properties(sv_backend_cuda PROPERTIES CUDA_VISIBILITY_PRESET hidden PREFIX "lib")
+  set_target_properties(sv_backend_cuda PROPERTIES CUDA_VISIBILITY_PRESET hidden)
   message(STATUS "StrainVue: building CUDA backend")
 else()
   message(STATUS "StrainVue: CUDA not found, skipping CUDA backend")
@@ -35,7 +35,6 @@ if(CMAKE_HIP_COMPILER)
   set_source_files_properties(gpu/sv_backend_gpu.cu TARGET_DIRECTORY sv_backend_hip PROPERTIES LANGUAGE HIP)
   target_compile_definitions(sv_backend_hip PRIVATE SV_HIP)
   target_include_directories(sv_backend_hip PRIVATE ${SV_INCLUDE})
-  set_target_properties(sv_backend_hip PROPERTIES PREFIX "lib")
   message(STATUS "StrainVue: building HIP backend")
 else()
   message(STATUS "StrainVue: HIP not found, skipping HIP backend")

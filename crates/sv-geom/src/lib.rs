@@ -91,7 +91,9 @@ fn script(input: &Path, output: &Path, opt: &MeshOptions, threads: usize) -> Res
         }
         _ => bail!("unsupported geometry type '.{ext}'"),
     }
-    s.push_str(&format!("General.NumThreads = {threads};\n"));
+    // Reproducible meshes: surface meshing in parallel is order-dependent, so keep it
+    // single-threaded; the 3D HXT mesher uses all threads.
+    s.push_str(&format!("General.NumThreads = {threads};\nMesh.MaxNumThreads1D = 1;\nMesh.MaxNumThreads2D = 1;\nMesh.MaxNumThreads3D = {threads};\n"));
     s.push_str("Mesh.Algorithm = 6;\nMesh.Algorithm3D = 10;\n"); // Frontal-Delaunay 2D, HXT parallel 3D
     s.push_str(&format!("Mesh.MeshSizeFromCurvature = {};\n", opt.curvature_elements));
     if opt.size > 0.0 {

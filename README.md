@@ -1,65 +1,178 @@
 # StrainVue
 
-StrainVue is a fully local structural simulator. It runs on any GPU vendor and any OS, from both a desktop app and a CLI.
-See [PLAN.md](PLAN.md) for the architecture and roadmap.
+StrainVue is a **fully local structural simulator** for real parts. Import a STEP or STL file and pick a manufacturing process (FDM, SLA, SLS/MJF, CNC, casting, injection moulding) and a material. Apply loads, then get verified stress, displacement, safety factor and vibration results in seconds, with everything running on your own machine.
 
-**Status: Phase 0.**
-- CPU reference solver: linear elastic statics on quadratic tetrahedra (TET10), in FP64.
-- Deterministic parallel assembly on all cores.
-- Jacobi-preconditioned CG solver.
-- VTU export for ParaView.
-- `sv verify` checks results against beam theory.
+- **Real FEA:** quadratic tetrahedra (TET10) and FP64 conjugate gradients with smoothed-aggregation AMG. It also reports a Zienkiewicz–Zhu error estimate and checks equilibrium. It is checked against analytical solutions and NAFEMS benchmarks on every test run (see [docs/VERIFICATION.md](docs/VERIFICATION.md)).
+- **Manufacturing-aware:**
+  - FDM prints are modelled as weaker along the build direction, with solid walls and a homogenised infill core.
+  - Results include a layer-separation (interlayer) safety factor.
+  - `sv orient` searches for the strongest print orientation.
+- **Uses the whole machine:**
+  - Assembly and AMG setup run on every CPU core.
+  - The AMG V-cycle runs on any GPU through wgpu (Metal, Vulkan, DX12), so it works on Apple, NVIDIA, AMD and Intel.
+  - Native vendor backends (CUDA, HIP, …) plug in at runtime through a small C ABI.
+- **Desktop app and CLI** with the same engine:
+  - The desktop app has contours, an animated deformation, section cuts, probes, mode animation, a live load-scale slider and PNG/VTU export.
+  - The CLI scripts every study and writes JSON for CI gates.
+- **GPL-3.0-or-later**, cross-platform (macOS, Linux, Windows).
 
-## Build
+See [PLAN.md](PLAN.md) for the architecture, the research behind it and the roadmap status.
 
-Requires Rust 1.95+ (rustup). On macOS with Homebrew:
-
-```bash
-export PATH=/opt/homebrew/opt/rustup/bin:$PATH
-```
+## Quick start
 
 ```bash
 cargo build --release
 ```
 
 ```bash
-cargo test --workspace
-```
-
-## Use
-
-```bash
-./target/release/sv verify --convergence
+./target/release/sv verify
 ```
 
 ```bash
-./target/release/sv verify --json
+./target/release/sv solve examples/bracket.svs.toml --png bracket.png
 ```
 
 ```bash
-./target/release/sv devices
+./target/release/strainvue examples/printed-bracket.svs.toml
 ```
 
-`sv verify` writes three files to `out/`:
-- `cantilever.vtu`: displacement, von Mises and the stress tensor at the nodes. Open it in ParaView.
-- `cantilever.json`: the machine-readable report.
-- `cantilever_convergence.json`: the mesh refinement study (only with `--convergence`).
+### Requirements
 
-Exit codes:
-- `0`: all checks pass.
-- `1`: a check failed or the solver did not converge.
-- `2`: an error occurred.
+- Rust 1.95 or newer (`rustup`).
+  - On macOS with Homebrew: `export PATH=/opt/homebrew/opt/rustup/bin:$PATH`.
+- **Gmsh** for importing STEP/IGES/BREP/STL. It runs as a separate program; it is not linked in.
+  - macOS: `brew install gmsh`
+  - Debian/Ubuntu: `apt install gmsh`
+  - Windows: <https://gmsh.info>
+  - Override the location with `STRAINVUE_GMSH`.
+- Linux desktop builds need GTK 3 and xkbcommon development packages for file dialogs and windowing.
 
-## Layout
+## Command line
+
+| Command | What it does |
+|---|---|
+| `sv solve study.svs.toml [--json] [--png img.png] [--device gpu] [--min-safety-factor 2]` | Runs a static or modal study. Writes VTU results and `summary.json`. Exits with 1 if a check fails. |
+| `sv mesh part.step [--size 2] [--vtu mesh.vtu]` | Meshes a part and lists its CAD faces (`face:<id>` groups). |
+| `sv orient study.svs.toml` | Ranks 13 FDM build directions by safety and overhang area. |
+| `sv verify [--convergence] [--refine 2]` | Runs the verification suite. |
+| `sv bench --cells 160 --devices cpu,gpu` | Compares devices on a 1M-DOF cantilever. |
+| `sv devices` | Lists the CPU, GPUs, native backend plugins and the Gmsh worker. |
+| `sv materials` | Lists the material library with sources (`--json` for full records). |
+| `sv init example.svs.toml` | Writes a commented example study. |
+
+The examples in `examples/` show:
+
+| Study | What it shows |
+|---|---|
+| `bracket.svs.toml` | Aluminium L-bracket from STEP |
+| `printed-bracket.svs.toml` | The same part FDM-printed in PETG |
+| `bracket-modal.svs.toml` | Natural frequencies |
+| `beam.svs.toml` | Generated cantilever with self-weight |
+
+## Study files
+
+A study is a TOML file. The desktop app saves the same format.
+
+```toml
+[study]
+name = "printed bracket"
+analysis = "static"          # or "modal" (see [modal] modes = 6)
+
+[geometry]
+type = "file"                # or "box" / "tube" for generated shapes
+path = "bracket.step"        # STEP, IGES, BREP, STL or Gmsh .msh
+
+[mesh]
+size = 1.5                   # max element size in mm (0 = automatic)
+
+[material]
+name = "petg-hf"             # library id (sv materials), or youngs/poisson/yield/density
+
+[process]
+type = "fdm"                 # generic | fdm | sla | sls | cnc | casting | injection
+build_direction = [0, 0, 1]
+infill_density = 0.2
+wall_thickness = 1.6
+
+[[constraint]]
+type = "fixed"               # fixed | frictionless | displacement (ux/uy/uz)
+where = { plane = { axis = "x", value = 0.0 } }
+
+[[load]]
+type = "force"               # force (N) | traction (MPa) | pressure (MPa) | gravity (mm/s²)
+where = { cylinder = { point = [55, 15, 0], direction = [0, 0, 1], radius = 5 } }
+vector = [0, 0, -75]
+
+[solver]
+device = "auto"              # auto | cpu | gpu | gpu:<i> | gpu-resident | plugin:<name>[:<i>]
+```
+
+Selectors (`where`):
+
+| Selector | Picks |
+|---|---|
+| `plane` | Faces lying in a coordinate plane |
+| `box` | Faces inside a box |
+| `cylinder` | Holes and shafts |
+| `group` / `groups` | Named faces: CAD faces `face:<id>`, or auto-detected `region:<k>` patches of generated or STL meshes |
+| `all` | The whole boundary |
+
+Units are mm, N, MPa, tonne/mm³ and s.
+
+## Outputs
+
+`summary.json` contains:
+- Maximum von Mises stress and maximum displacement, each with its location.
+- Minimum strength safety factor and, for FDM, interlayer safety.
+- Load capacity factor.
+- Reactions per constraint and applied loads.
+- Equilibrium error.
+- Zienkiewicz–Zhu error estimate.
+- Solver statistics, AMG levels and timings.
+- Process zones and notes.
+- Warnings, for example a likely singularity, a coarse mesh or a fallback to the CPU solver.
+
+The VTU files open in ParaView.
+
+## Workspace
 
 | Crate | Purpose |
 |---|---|
-| `sv-mesh` | Mesh types, structured box generator, TET4→TET10 promotion, boundary faces |
-| `sv-fem` | TET10 element, coloured parallel assembly, Dirichlet/traction/pressure BCs, PCG, stress recovery, reactions |
-| `sv-io` | VTU writer |
-| `sv-verify` | Verification cases with analytical references |
-| `sv-cli` | The `sv` binary |
+| `sv-mesh` | Mesh types, generators, TET10 promotion, Gmsh MSH reader, surface regions, distance queries |
+| `sv-fem` | Elements, coloured parallel assembly, materials (isotropic and transversely isotropic), boundary conditions, PCG, SA-AMG, error estimate, modal analysis |
+| `sv-geom` | Geometry worker that drives an external Gmsh process (CAD/STL to TET10) |
+| `sv-gpu` | Portable wgpu compute backend (FP32 V-cycle, FP64 refinement) |
+| `sv-plugin` | Runtime loader for native backends (`backends/include/strainvue_backend.h`) |
+| `sv-core` | Study files, selectors, materials, manufacturing processes, orientation search, summaries |
+| `sv-render` | wgpu renderer: contours, deformation, section caps, picking, PNG export |
+| `sv-verify` | Verification cases with references |
+| `sv-cli` | The `sv` command |
+| `sv-app` | The `strainvue` desktop app (egui) |
+| `backends/` | C ABI header, reference C backend, CUDA/HIP backend source (CMake) |
+
+## Packaging
+
+- macOS: `packaging/macos/make-app.sh` builds `StrainVue.app`.
+- Linux: `packaging/linux/build.sh` builds a tarball.
+- Windows: `packaging/windows/build.ps1` builds a zip.
+- CI (`.github/workflows/ci.yml`) builds and tests on all three operating systems.
+
+## Status and limitations
+
+Read these before trusting a number:
+
+- **Analysis types:** linear static and modal. Contact, plasticity, buckling, thermal, fatigue and explicit dynamics are on the roadmap in PLAN.md.
+- **FDM model:**
+  - The infill homogenisation (stiffness and strength × ρ^1.5) and the default Z/XY ratios are documented estimates.
+  - Printed-part safety factors depend on how well the mesh resolves the walls. Use `mesh.size` at or below the wall thickness and compare designs at the same mesh.
+- **Stress singularities:** sharp re-entrant corners and point-like supports give peak stresses that grow with mesh refinement. StrainVue flags peaks on constrained nodes and reports an error estimate; judge strength away from such points.
+- **Hardware testing:**
+  - The GPU path has been measured on Apple Silicon (Metal) only.
+  - The CUDA/HIP native backend source has not yet been compiled or run on NVIDIA or AMD hardware.
+  - The Linux and Windows packaging scripts and CI have not yet been run on those systems.
 
 ## Licence
 
-GPL-3.0-or-later. See [LICENSE](LICENSE). The vendor-library linking exception described in PLAN.md §2.2 will be added before the first GPU backend lands.
+GPL-3.0-or-later; see [LICENSE](LICENSE).
+
+Gmsh (GPL-2.0-or-later) is used as a separate program. A linking exception for vendor GPU and math runtimes is planned before the first native GPU backend release (PLAN.md §2.2).
