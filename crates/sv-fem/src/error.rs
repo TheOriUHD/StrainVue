@@ -4,7 +4,7 @@
 //! element shape functions. Per element, η² = ∫ (σ* − σₕ)ᵀ S (σ* − σₕ) dV with
 //! S the compliance; the global relative error is √(Ση² / (Ση² + ‖u‖²_E)).
 
-use crate::material::DMatrix;
+use crate::material::MaterialField;
 use crate::tet10;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -19,12 +19,42 @@ pub struct ErrorEstimate {
     pub element: Vec<f64>,
 }
 
-pub fn zz_estimate(mesh: &Mesh, d: &DMatrix, compliance: &DMatrix, u: &[f64], nodal_stress: &[[f64; 6]]) -> ErrorEstimate {
+/// Nodal stresses recovered per material zone: stress jumps at zone interfaces are real,
+/// so averaging across them would be wrong. Returns `[zone][node]`.
+pub fn zone_nodal_stress(mesh: &Mesh, materials: &MaterialField, u: &[f64]) -> Vec<Vec<[f64; 6]>> {
+    let nz = materials.zones.len();
+    let n = mesh.nodes.len();
+    let mut sum = vec![vec![[0.0; 6]; n]; nz];
+    let mut count = vec![vec![0u32; n]; nz];
+    for (e, t) in mesh.tets.iter().enumerate() {
+        let z = materials.of_element[e] as usize;
+        let x = mesh.element_coords(e);
+        let mut ue = [0.0; 30];
+        for (a, &node) in t.iter().enumerate() {
+            ue[3 * a..3 * a + 3].copy_from_slice(&u[3 * node as usize..3 * node as usize + 3]);
+        }
+        for (a, &node) in t.iter().enumerate() {
+            let s = tet10::stress_at(&x, materials.d_of(e), &ue, tet10::NODE_NATURAL[a]);
+            for c in 0..6 {
+                sum[z][node as usize][c] += s[c];
+            }
+            count[z][node as usize] += 1;
+        }
+    }
+    sum.into_iter()
+        .zip(count)
+        .map(|(s, c)| s.into_iter().zip(c).map(|(v, k)| v.map(|x| x / k.max(1) as f64)).collect())
+        .collect()
+}
+
+pub fn zz_estimate(mesh: &Mesh, materials: &MaterialField, u: &[f64], nodal_stress: &[[f64; 6]]) -> ErrorEstimate {
+    let zoned = (materials.zones.len() > 1).then(|| zone_nodal_stress(mesh, materials, u));
     let per: Vec<(f64, f64)> = (0..mesh.tets.len())
         .into_par_iter()
         .with_min_len(64)
         .map(|e| {
             let t = &mesh.tets[e];
+            let (d, compliance) = (materials.d_of(e), materials.compliance_of(e));
             let x = mesh.element_coords(e);
             let mut ue = [0.0; 30];
             for (a, &n) in t.iter().enumerate() {
@@ -36,9 +66,10 @@ pub fn zz_estimate(mesh: &Mesh, d: &DMatrix, compliance: &DMatrix, u: &[f64], no
                 let sh = tet10::stress_at(&x, d, &ue, p);
                 let n = tet10::shape(p);
                 let mut ss = [0.0; 6];
+                let recovered = zoned.as_ref().map_or(nodal_stress, |z| &z[materials.of_element[e] as usize][..]);
                 for (a, &node) in t.iter().enumerate() {
                     for c in 0..6 {
-                        ss[c] += n[a] * nodal_stress[node as usize][c];
+                        ss[c] += n[a] * recovered[node as usize][c];
                     }
                 }
                 let diff: [f64; 6] = std::array::from_fn(|c| ss[c] - sh[c]);

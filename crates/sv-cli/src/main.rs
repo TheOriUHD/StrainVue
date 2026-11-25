@@ -171,6 +171,18 @@ fn solve(path: &Path, json: bool, out: Option<PathBuf>, min_sf: Option<f64>, png
     let r = &s.results;
     println!("StrainVue {}: {} ({})", s.strainvue_version, s.study, s.analysis);
     println!("  material: {} (E = {} MPa, nu = {})", s.material.name, s.material.youngs, s.material.poisson);
+    println!("  process: {}", s.process.kind.label());
+    for z in &s.process.zones {
+        let strength = if z.strength_plane.is_finite() {
+            if z.axis.is_some() { format!("strength XY {:.1} / Z {:.1} MPa", z.strength_plane, z.strength_axis) } else { format!("strength {:.1} MPa", z.strength_plane) }
+        } else {
+            "no strength data".into()
+        };
+        println!("    zone {:<32} {:>8} elements, {strength}", z.name, z.elements);
+    }
+    for n in &s.process.notes {
+        println!("    note: {n}");
+    }
     println!("  mesh: {} nodes, {} {} elements, {} DOF", s.mesh.nodes, s.mesh.elements, s.mesh.element_type, s.mesh.dofs);
     println!(
         "  solver: {}, {} iterations, residual {:.1e}, {:.2} s on {} threads",
@@ -185,7 +197,10 @@ fn solve(path: &Path, json: bool, out: Option<PathBuf>, min_sf: Option<f64>, png
     println!("  max von Mises      {:>12.4} MPa  at {}", r.max_von_mises.value, loc(r.max_von_mises.location));
     println!("  max displacement   {:>12.6} mm   at {}", r.max_displacement.value, loc(r.max_displacement.location));
     if let Some(sf) = &r.min_safety_factor {
-        println!("  min safety factor  {:>12.3}      at {}  (yield / von Mises)", sf.value, loc(sf.location));
+        println!("  min safety factor  {:>12.3}      at {}", sf.value, loc(sf.location));
+    }
+    if let Some(il) = &r.min_interlayer_safety {
+        println!("  interlayer safety  {:>12.3}      at {}  (layer separation)", il.value, loc(il.location));
     }
     println!("  error estimate     {:>11.2} %     (Zienkiewicz-Zhu, energy norm)", 100.0 * r.error_estimate);
     println!("  equilibrium error  {:>12.2e}", r.equilibrium_error);
@@ -344,13 +359,15 @@ fn materials(json: bool) -> Result<bool> {
         println!("{}", serde_json::to_string_pretty(sv_core::materials::LIBRARY)?);
         return Ok(true);
     }
-    println!("{:<14} {:<40} {:>9} {:>6} {:>8} {:>8} {:>10}", "id", "name", "E (MPa)", "nu", "yield", "UTS", "density");
+    println!("{:<12} {:<40} {:<8} {:>9} {:>7} {:>6} {:>7} {:>7} {:>9}", "id", "name", "process", "E (MPa)", "E_z", "nu", "yield*", "Z str.", "density");
     for m in sv_core::materials::LIBRARY {
+        let opt = |v: Option<f64>| v.map_or("-".to_string(), |x| format!("{x:.0}"));
         println!(
-            "{:<14} {:<40} {:>9.0} {:>6.3} {:>8.0} {:>8.0} {:>10.2e}",
-            m.id, m.name, m.youngs, m.poisson, m.yield_strength, m.ultimate, m.density
+            "{:<12} {:<40} {:<8} {:>9.0} {:>7} {:>6.3} {:>7.1} {:>7} {:>9.2e}",
+            m.id, m.name, m.process, m.youngs, opt(m.youngs_z), m.poisson, m.yield_strength, opt(m.strength_z), m.density
         );
     }
+    println!("\n* printed polymers: XY tensile strength. Sources: `sv materials --json`.");
     Ok(true)
 }
 

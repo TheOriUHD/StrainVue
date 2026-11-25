@@ -6,7 +6,7 @@ use eframe::{egui_wgpu, wgpu};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use sv_core::study::{Constraint, Geometry, Load, MaterialSpec, Selector, Study};
+use sv_core::study::{Constraint, Geometry, Load, MaterialSpec, ProcessKind, Selector, Study};
 use sv_core::{RunOutput, select_faces};
 use sv_mesh::Mesh;
 use sv_render::camera::Camera;
@@ -224,10 +224,10 @@ impl App {
         let disp: Vec<[f32; 3]> =
             model.surface.node.iter().map(|&n| [0, 1, 2].map(|c| sol.displacement[3 * n as usize + c] as f32)).collect();
         self.renderer.set_displacement(Some(&disp));
-        if self.field == Field::SafetyFactor && run.summary.material.yield_strength.is_none() {
+        if self.field.values(run).is_none() {
             self.field = Field::VonMises;
         }
-        let values = self.field.values(sol, run.summary.material.yield_strength).unwrap_or_default();
+        let values = self.field.values(run).unwrap_or_default();
         let gathered: Vec<f32> = model.surface.gather(&values).iter().map(|&v| v as f32).collect();
         self.renderer.set_scalar(&gathered);
         self.field_values = Some(values);
@@ -511,7 +511,16 @@ impl App {
             egui::ComboBox::from_id_salt("material").selected_text(&current).width(220.0).show_ui(ui, |ui| {
                 for m in sv_core::materials::LIBRARY {
                     if ui.selectable_label(current == m.id, format!("{} ({})", m.name, m.id)).clicked() {
-                        self.study.material = MaterialSpec { name: Some(m.id.into()), youngs: None, poisson: None, yield_strength: None, ultimate: None, density: None };
+                        self.study.material = MaterialSpec { name: Some(m.id.into()), youngs: None, poisson: None, yield_strength: None, ultimate: None, density: None, youngs_z: None, strength_z: None };
+                        // Suggest the material's usual process.
+                        let kind = match m.process {
+                            "fdm" => ProcessKind::Fdm,
+                            "sla" => ProcessKind::Sla,
+                            "sls" => ProcessKind::Sls,
+                            "casting" => ProcessKind::Casting,
+                            _ => ProcessKind::Cnc,
+                        };
+                        self.study.process.get_or_insert_with(Default::default).kind = kind;
                         self.dirty = true;
                     }
                 }
@@ -524,6 +533,8 @@ impl App {
                         yield_strength: r.as_ref().and_then(|m| m.yield_strength),
                         ultimate: r.as_ref().and_then(|m| m.ultimate),
                         density: r.as_ref().and_then(|m| m.density),
+                        youngs_z: r.as_ref().and_then(|m| m.youngs_z),
+                        strength_z: r.as_ref().and_then(|m| m.strength_z),
                     };
                     self.dirty = true;
                 }
@@ -545,6 +556,45 @@ impl App {
                 edit(ui, "Density", &mut m.density, " t/mm³", 1e-10);
             } else if let Ok(m) = sv_core::resolve_material(&self.study.material) {
                 ui.label(format!("E {} MPa · ν {} · yield {} MPa", m.youngs, m.poisson, m.yield_strength.map_or("–".into(), |v| v.to_string())));
+            }
+        });
+
+        egui::CollapsingHeader::new("Manufacturing").default_open(true).show(ui, |ui| {
+            let p = self.study.process.get_or_insert_with(Default::default);
+            egui::ComboBox::from_id_salt("process").selected_text(p.kind.label()).width(220.0).show_ui(ui, |ui| {
+                for k in ProcessKind::ALL {
+                    self.dirty |= ui.selectable_value(&mut p.kind, k, k.label()).changed();
+                }
+            });
+            match p.kind {
+                ProcessKind::Fdm => {
+                    ui.horizontal(|ui| {
+                        ui.label("Build direction");
+                        for (label, dir) in [("+X", [1.0, 0.0, 0.0]), ("+Y", [0.0, 1.0, 0.0]), ("+Z", [0.0, 0.0, 1.0])] {
+                            self.dirty |= ui.selectable_value(&mut p.build_direction, dir, label).changed();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Infill");
+                        let mut pct = p.infill_density * 100.0;
+                        if ui.add(egui::Slider::new(&mut pct, 5.0..=100.0).suffix(" %")).changed() {
+                            p.infill_density = pct / 100.0;
+                            self.dirty = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Walls");
+                        self.dirty |= ui.add(egui::DragValue::new(&mut p.wall_thickness).range(0.0..=50.0).speed(0.05).suffix(" mm")).changed();
+                    });
+                    ui.label(egui::RichText::new("Layers are weaker in the build direction: results include interlayer safety.").weak());
+                }
+                ProcessKind::Casting => {
+                    ui.horizontal(|ui| {
+                        ui.label("Casting quality");
+                        self.dirty |= ui.add(egui::Slider::new(&mut p.casting_quality, 0.3..=1.0)).changed();
+                    });
+                }
+                _ => {}
             }
         });
 
@@ -764,12 +814,9 @@ impl App {
                 changed = true;
             }
         });
-        let has_yield = s.material.yield_strength.is_some();
+        let available: Vec<Field> = Field::ALL.into_iter().filter(|f| f.values(run).is_some()).collect();
         egui::ComboBox::from_label("Field").selected_text(self.field.label()).show_ui(ui, |ui| {
-            for f in Field::ALL {
-                if f == Field::SafetyFactor && !has_yield {
-                    continue;
-                }
+            for f in available {
                 changed |= ui.selectable_value(&mut self.field, f, f.label()).changed();
             }
         });
@@ -803,6 +850,12 @@ impl App {
                 ui.colored_label(color, format!("{:.2}", sf.value));
                 ui.end_row();
             }
+            if let Some(il) = &r.min_interlayer_safety {
+                ui.label("Min interlayer safety");
+                let color = if il.value < 1.0 { Color32::from_rgb(230, 60, 50) } else if il.value < 2.0 { Color32::from_rgb(240, 170, 40) } else { Color32::from_rgb(60, 170, 90) };
+                ui.colored_label(color, format!("{:.2}", il.value));
+                ui.end_row();
+            }
             ui.label("Error estimate");
             ui.label(format!("{:.2} %", 100.0 * r.error_estimate));
             ui.end_row();
@@ -815,6 +868,9 @@ impl App {
         });
         for f in &r.reactions {
             ui.label(format!("Reaction {}: [{:.1}, {:.1}, {:.1}] N", f.name, f.force[0], f.force[1], f.force[2]));
+        }
+        for n in &s.process.notes {
+            ui.label(egui::RichText::new(format!("Note: {n}")).weak());
         }
         for w in &s.warnings {
             ui.colored_label(Color32::from_rgb(240, 170, 40), format!("Warning: {w}"));

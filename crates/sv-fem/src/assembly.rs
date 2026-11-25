@@ -5,7 +5,7 @@
 //! atomics, no locks, and the summation order is fixed, so results are
 //! bit-identical regardless of thread count.
 
-use crate::material::DMatrix;
+use crate::material::MaterialField;
 use crate::tet10;
 use rayon::prelude::*;
 use sv_mesh::Mesh;
@@ -150,14 +150,14 @@ impl Coloring {
 }
 
 /// Assemble the global stiffness matrix.
-pub fn assemble_stiffness(mesh: &Mesh, d: &DMatrix, graph: &NodeGraph, coloring: &Coloring) -> Result<Csr, AssemblyError> {
+pub fn assemble_stiffness(mesh: &Mesh, materials: &MaterialField, graph: &NodeGraph, coloring: &Coloring) -> Result<Csr, AssemblyError> {
     let mut k = graph.csr_pattern();
     let vals = SharedMut::new(&mut k.vals);
     let row_ptr = &k.row_ptr;
     let bad = std::sync::Mutex::new(None::<(usize, f64)>);
     coloring.for_each(|e| {
         let t = &mesh.tets[e];
-        let ke = match tet10::stiffness(&mesh.element_coords(e), d) {
+        let ke = match tet10::stiffness(&mesh.element_coords(e), materials.d_of(e)) {
             Ok(ke) => ke,
             Err(b) => {
                 bad.lock().unwrap().get_or_insert((e, b.det_j));

@@ -15,7 +15,7 @@ pub mod tet10;
 
 use assembly::{Coloring, NodeGraph, SharedMut};
 use bc::Dirichlet;
-use material::{DMatrix, Isotropic, von_mises};
+use material::{Elastic, Isotropic, MaterialField, von_mises};
 use serde::Serialize;
 use solver::{PcgOptions, SolveStats};
 
@@ -115,14 +115,15 @@ pub fn solve_linear_static(
     load: &[f64],
     opts: &SolverOptions,
 ) -> Result<StaticSolution, AssemblyError> {
-    solve_linear_static_with(mesh, material, bc, load, &mut |k, rhs, u| cpu_linear_solve(k, rhs, u, &mesh.nodes, opts))
+    let field = MaterialField::uniform(Elastic::Isotropic(*material), mesh.tets.len());
+    solve_linear_static_with(mesh, &field, bc, load, &mut |k, rhs, u| cpu_linear_solve(k, rhs, u, &mesh.nodes, opts))
 }
 
 /// Solve K u = f with a caller-supplied linear solver (e.g. a GPU backend).
 /// `u` arrives holding the prescribed values and zeros elsewhere.
 pub fn solve_linear_static_with(
     mesh: &Mesh,
-    material: &Isotropic,
+    materials: &MaterialField,
     bc: &Dirichlet,
     load: &[f64],
     linear_solve: &mut LinearSolveFn<'_>,
@@ -130,7 +131,7 @@ pub fn solve_linear_static_with(
     let ndof = 3 * mesh.nodes.len();
     assert_eq!(bc.value.len(), ndof);
     assert_eq!(load.len(), ndof);
-    let d = material.d_matrix();
+    assert_eq!(materials.of_element.len(), mesh.tets.len(), "one material zone per element");
     let mut timings = Timings::default();
 
     let t = Instant::now();
@@ -139,7 +140,7 @@ pub fn solve_linear_static_with(
     timings.setup_s = t.elapsed().as_secs_f64();
 
     let t = Instant::now();
-    let mut k = assembly::assemble_stiffness(mesh, &d, &graph, &coloring)?;
+    let mut k = assembly::assemble_stiffness(mesh, materials, &graph, &coloring)?;
     timings.assembly_s = t.elapsed().as_secs_f64();
 
     let t = Instant::now();
@@ -156,10 +157,10 @@ pub fn solve_linear_static_with(
     drop(k);
 
     let t = Instant::now();
-    let stress = nodal_stress(mesh, &d, &u, &coloring);
+    let stress = nodal_stress(mesh, materials, &u, &coloring);
     let vm = stress.iter().map(von_mises).collect();
-    let error = error::zz_estimate(mesh, &d, &material.compliance(), &u, &stress);
-    let mut reaction = internal_force(mesh, &d, &u, &coloring);
+    let error = error::zz_estimate(mesh, materials, &u, &stress);
+    let mut reaction = internal_force(mesh, materials, &u, &coloring);
     for (i, r) in reaction.iter_mut().enumerate() {
         *r = if bc.value[i].is_some() { *r - load[i] } else { 0.0 };
     }
@@ -189,7 +190,7 @@ fn element_displacement(mesh: &Mesh, u: &[f64], e: usize) -> [f64; 30] {
 }
 
 /// Element stresses evaluated at element nodes, averaged over adjacent elements.
-pub fn nodal_stress(mesh: &Mesh, d: &DMatrix, u: &[f64], coloring: &Coloring) -> Vec<[f64; 6]> {
+pub fn nodal_stress(mesh: &Mesh, materials: &MaterialField, u: &[f64], coloring: &Coloring) -> Vec<[f64; 6]> {
     let mut sum = vec![[0.0; 6]; mesh.nodes.len()];
     let mut count = vec![0u32; mesh.nodes.len()];
     let (s_ptr, c_ptr) = (SharedMut::new(&mut sum), SharedMut::new(&mut count));
@@ -197,7 +198,7 @@ pub fn nodal_stress(mesh: &Mesh, d: &DMatrix, u: &[f64], coloring: &Coloring) ->
         let x = mesh.element_coords(e);
         let ue = element_displacement(mesh, u, e);
         for (a, &n) in mesh.tets[e].iter().enumerate() {
-            let s = tet10::stress_at(&x, d, &ue, tet10::NODE_NATURAL[a]);
+            let s = tet10::stress_at(&x, materials.d_of(e), &ue, tet10::NODE_NATURAL[a]);
             // SAFETY: elements of one colour share no nodes.
             unsafe {
                 let acc = s_ptr.get(n as usize);
@@ -212,11 +213,11 @@ pub fn nodal_stress(mesh: &Mesh, d: &DMatrix, u: &[f64], coloring: &Coloring) ->
 }
 
 /// Assembled internal force vector ∫ Bᵀ σ dV.
-pub fn internal_force(mesh: &Mesh, d: &DMatrix, u: &[f64], coloring: &Coloring) -> Vec<f64> {
+pub fn internal_force(mesh: &Mesh, materials: &MaterialField, u: &[f64], coloring: &Coloring) -> Vec<f64> {
     let mut f = vec![0.0; u.len()];
     let fp = SharedMut::new(&mut f);
     coloring.for_each(|e| {
-        let fe = tet10::internal_force(&mesh.element_coords(e), d, &element_displacement(mesh, u, e));
+        let fe = tet10::internal_force(&mesh.element_coords(e), materials.d_of(e), &element_displacement(mesh, u, e));
         for (a, &n) in mesh.tets[e].iter().enumerate() {
             for c in 0..3 {
                 // SAFETY: elements of one colour share no nodes.
@@ -286,7 +287,7 @@ mod tests {
     #[test]
     fn assembly_is_deterministic_across_thread_counts() {
         let mesh = to_tet10(&box_tet4([3.0, 1.0, 1.0], [6, 2, 2]));
-        let d = Isotropic::new(1000.0, 0.25).d_matrix();
+        let d = MaterialField::uniform(Elastic::Isotropic(Isotropic::new(1000.0, 0.25)), mesh.tets.len());
         let build = |threads| {
             rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
                 let g = NodeGraph::build(&mesh);

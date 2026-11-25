@@ -1,11 +1,12 @@
 //! Result fields the viewer can contour.
 
-use sv_fem::StaticSolution;
+use sv_core::RunOutput;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
     VonMises,
     Displacement,
+    Interlayer,
     Ux,
     Uy,
     Uz,
@@ -21,9 +22,10 @@ pub enum Field {
 }
 
 impl Field {
-    pub const ALL: [Field; 14] = [
+    pub const ALL: [Field; 15] = [
         Field::VonMises,
         Field::SafetyFactor,
+        Field::Interlayer,
         Field::Displacement,
         Field::Ux,
         Field::Uy,
@@ -46,6 +48,7 @@ impl Field {
             Field::Uy => "Displacement uy",
             Field::Uz => "Displacement uz",
             Field::SafetyFactor => "Safety factor",
+            Field::Interlayer => "Interlayer safety (FDM)",
             Field::MaxPrincipal => "Max principal stress",
             Field::MinPrincipal => "Min principal stress",
             Field::Sxx => "Stress σxx",
@@ -60,13 +63,14 @@ impl Field {
     pub fn unit(self) -> &'static str {
         match self {
             Field::Displacement | Field::Ux | Field::Uy | Field::Uz => "mm",
-            Field::SafetyFactor => "",
+            Field::SafetyFactor | Field::Interlayer => "",
             _ => "MPa",
         }
     }
 
-    /// Nodal values, or `None` if unavailable (safety factor without yield strength).
-    pub fn values(self, sol: &StaticSolution, yield_strength: Option<f64>) -> Option<Vec<f64>> {
+    /// Nodal values, or `None` if unavailable (no strength data, or not an FDM part).
+    pub fn values(self, run: &RunOutput) -> Option<Vec<f64>> {
+        let sol = &run.solution;
         let u = &sol.displacement;
         Some(match self {
             Field::VonMises => sol.von_mises.clone(),
@@ -75,9 +79,10 @@ impl Field {
             Field::Uy => u.chunks(3).map(|v| v[1]).collect(),
             Field::Uz => u.chunks(3).map(|v| v[2]).collect(),
             Field::SafetyFactor => {
-                let y = yield_strength?;
-                sol.von_mises.iter().map(|&s| if s > 0.0 { (y / s).min(10.0) } else { 10.0 }).collect()
+                run.summary.results.min_safety_factor.as_ref()?;
+                run.safety.iter().map(|&s| s.min(10.0)).collect()
             }
+            Field::Interlayer => run.interlayer.as_ref()?.iter().map(|&s| s.min(10.0)).collect(),
             Field::MaxPrincipal => sol.stress.iter().map(|s| principal(s)[0]).collect(),
             Field::MinPrincipal => sol.stress.iter().map(|s| principal(s)[2]).collect(),
             Field::Sxx => sol.stress.iter().map(|s| s[0]).collect(),

@@ -428,3 +428,81 @@ mod region_tests {
         assert_eq!(m.groups.iter().map(|g| g.faces.len()).sum::<usize>(), m.boundary_faces().len());
     }
 }
+
+impl Mesh {
+    /// Approximate distance from each point to the boundary surface, using the
+    /// boundary's corner and mid-edge nodes as samples (accurate to about half a
+    /// boundary element size). Uses a uniform hash grid.
+    pub fn distance_to_boundary(&self, points: &[Point]) -> Vec<f64> {
+        let faces = self.boundary_faces();
+        let mut samples: Vec<Point> = faces.iter().flat_map(|f| f.nodes.map(|n| self.nodes[n as usize])).collect();
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        samples.dedup();
+        if samples.is_empty() {
+            return vec![f64::INFINITY; points.len()];
+        }
+        let (lo, hi) = self.bbox();
+        let diag = ((0..3).map(|a| (hi[a] - lo[a]).powi(2)).sum::<f64>()).sqrt().max(1e-12);
+        let cell = (diag / (samples.len() as f64).cbrt()).max(diag * 1e-4);
+        let key = |p: &Point| [0, 1, 2].map(|a| ((p[a] - lo[a]) / cell).floor() as i64);
+        let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+        for (i, s) in samples.iter().enumerate() {
+            grid.entry(key(s)).or_default().push(i as u32);
+        }
+        let max_ring = ((diag / cell).ceil() as i64) + 1;
+        points
+            .iter()
+            .map(|p| {
+                let k = key(p);
+                let mut best = f64::INFINITY;
+                for ring in 0..=max_ring {
+                    // Points in ring r are at least (r - 1) * cell away.
+                    if best.is_finite() && (ring - 1) as f64 * cell > best {
+                        break;
+                    }
+                    for dx in -ring..=ring {
+                        for dy in -ring..=ring {
+                            for dz in -ring..=ring {
+                                if dx.abs().max(dy.abs()).max(dz.abs()) != ring {
+                                    continue;
+                                }
+                                if let Some(ids) = grid.get(&[k[0] + dx, k[1] + dy, k[2] + dz]) {
+                                    for &i in ids {
+                                        let s = samples[i as usize];
+                                        let d = ((p[0] - s[0]).powi(2) + (p[1] - s[1]).powi(2) + (p[2] - s[2]).powi(2)).sqrt();
+                                        best = best.min(d);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                best
+            })
+            .collect()
+    }
+
+    pub fn element_centroids(&self) -> Vec<Point> {
+        self.tets
+            .iter()
+            .map(|t| {
+                let p = [0, 1, 2, 3].map(|i| self.nodes[t[i] as usize]);
+                [0, 1, 2].map(|a| 0.25 * (p[0][a] + p[1][a] + p[2][a] + p[3][a]))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod distance_tests {
+    use super::*;
+
+    #[test]
+    fn distance_inside_box() {
+        let m = to_tet10(&box_tet4([10.0, 4.0, 4.0], [10, 4, 4]));
+        let d = m.distance_to_boundary(&[[5.0, 2.0, 2.0], [5.0, 0.5, 2.0], [0.0, 2.0, 2.0]]);
+        assert!((d[0] - 2.0).abs() < 1e-9, "{}", d[0]);
+        assert!((d[1] - 0.5).abs() < 1e-9);
+        assert!(d[2].abs() < 1e-9);
+    }
+}

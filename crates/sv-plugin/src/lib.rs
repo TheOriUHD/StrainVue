@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(plugin.devices().len(), 1);
 
         let mesh = sv_mesh::to_tet10(&sv_mesh::box_tet4([10.0, 1.0, 1.0], [20, 2, 2]));
-        let d = sv_fem::material::Isotropic::new(1000.0, 0.3).d_matrix();
+        let d = sv_fem::material::MaterialField::uniform(sv_fem::material::Elastic::Isotropic(sv_fem::material::Isotropic::new(1000.0, 0.3)), mesh.tets.len());
         let g = sv_fem::assembly::NodeGraph::build(&mesh);
         let c = sv_fem::assembly::Coloring::build(&mesh);
         let mut k = sv_fem::assembly::assemble_stiffness(&mesh, &d, &g, &c).unwrap();

@@ -2,6 +2,7 @@
 //! and loads, runs the solver, and produces a machine-readable summary.
 
 pub mod materials;
+pub mod process;
 pub mod study;
 
 use anyhow::{Context, Result, bail};
@@ -24,6 +25,10 @@ pub struct ResolvedMaterial {
     pub yield_strength: Option<f64>,
     pub ultimate: Option<f64>,
     pub density: Option<f64>,
+    pub youngs_z: Option<f64>,
+    pub strength_z: Option<f64>,
+    pub fiber_filled: bool,
+    pub source: Option<String>,
 }
 
 pub fn resolve_material(spec: &MaterialSpec) -> Result<ResolvedMaterial> {
@@ -43,6 +48,10 @@ pub fn resolve_material(spec: &MaterialSpec) -> Result<ResolvedMaterial> {
         yield_strength: spec.yield_strength.or(base.map(|m| m.yield_strength)),
         ultimate: spec.ultimate.or(base.map(|m| m.ultimate)),
         density: spec.density.or(base.map(|m| m.density)),
+        youngs_z: spec.youngs_z.or(base.and_then(|m| m.youngs_z)),
+        strength_z: spec.strength_z.or(base.and_then(|m| m.strength_z)),
+        fiber_filled: base.is_some_and(|m| m.fiber_filled),
+        source: base.map(|m| m.source.to_string()),
     })
 }
 
@@ -318,8 +327,11 @@ pub struct MeshSummary {
 pub struct StaticResults {
     pub max_von_mises: Extremum,
     pub max_displacement: Extremum,
-    /// yield / von Mises at the most critical node; `None` without a yield strength.
+    /// Minimum strength safety factor (yield / von Mises for isotropic metals; a
+    /// quadratic criterion in material axes for printed parts); `None` without strength data.
     pub min_safety_factor: Option<Extremum>,
+    /// FDM only: minimum safety against layer separation.
+    pub min_interlayer_safety: Option<Extremum>,
     /// Zienkiewicz–Zhu relative energy-norm error estimate.
     pub error_estimate: f64,
     pub reactions: Vec<NamedVector>,
@@ -335,6 +347,7 @@ pub struct Summary {
     pub analysis: &'static str,
     pub units: Units,
     pub material: ResolvedMaterial,
+    pub process: ProcessSummary,
     pub mesh: MeshSummary,
     pub results: StaticResults,
     pub solver: SolveStats,
@@ -342,6 +355,13 @@ pub struct Summary {
     pub threads: usize,
     pub warnings: Vec<String>,
     pub pass: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProcessSummary {
+    pub kind: study::ProcessKind,
+    pub zones: Vec<process::Zone>,
+    pub notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -358,6 +378,11 @@ pub struct RunOutput {
     pub summary: Summary,
     pub prepared: Prepared,
     pub solution: StaticSolution,
+    pub process: process::ProcessModel,
+    /// Strength safety factor per node (∞ where unstressed or no strength given).
+    pub safety: Vec<f64>,
+    /// FDM interlayer (delamination) safety factor per node.
+    pub interlayer: Option<Vec<f64>>,
 }
 
 fn argmax(v: impl Iterator<Item = f64>) -> (usize, f64) {
@@ -387,7 +412,10 @@ pub fn run_static_with_mesh(study: &Study, mesh: Mesh) -> Result<RunOutput> {
     let device = resolve_device(&study.solver.device, 3 * prepared.mesh.nodes.len(), study.solver.method)?;
     let coords = prepared.mesh.nodes.clone();
     let mut device_error: Option<anyhow::Error> = None;
-    let sol = sv_fem::solve_linear_static_with(&prepared.mesh, &mat, &prepared.dirichlet, &prepared.load, &mut |k, rhs, u| {
+    let _ = mat;
+    let process = process::build(&prepared.mesh, &prepared.material, study.process.as_ref())?;
+    let field = process.field.clone();
+    let sol = sv_fem::solve_linear_static_with(&prepared.mesh, &field, &prepared.dirichlet, &prepared.load, &mut |k, rhs, u| {
         let start: Vec<f64> = u.to_vec();
         let attempt = match &device {
             Device::Cpu => None,
@@ -404,11 +432,12 @@ pub fn run_static_with_mesh(study: &Study, mesh: Mesh) -> Result<RunOutput> {
         u.copy_from_slice(&start);
         sv_fem::cpu_linear_solve(k, rhs, u, &coords, &opts)
     })?;
-    let mut summary = summarize(study, &prepared, &sol);
+    let (safety, interlayer) = process::nodal_safety(&prepared.mesh, &process, &sol.displacement, &sol.stress);
+    let mut summary = summarize(study, &prepared, &sol, &process, &safety, interlayer.as_deref());
     if let Some(e) = device_error {
         summary.warnings.push(format!("accelerator {} failed, used the CPU instead: {e:#}", study.solver.device));
     }
-    Ok(RunOutput { summary, prepared, solution: sol })
+    Ok(RunOutput { summary, prepared, solution: sol, process, safety, interlayer })
 }
 
 /// Models below this many unknowns solve faster on the CPU (GPU setup dominates).
@@ -491,16 +520,25 @@ fn plugin_linear_solve(
     Ok(sv_fem::LinearSolveReport { stats, amg_levels: amg.info.clone(), preconditioner_s, solve_s: t.elapsed().as_secs_f64() })
 }
 
-pub fn summarize(study: &Study, p: &Prepared, sol: &StaticSolution) -> Summary {
+pub fn summarize(
+    study: &Study,
+    p: &Prepared,
+    sol: &StaticSolution,
+    process: &process::ProcessModel,
+    safety: &[f64],
+    interlayer: Option<&[f64]>,
+) -> Summary {
     let mesh = &p.mesh;
     let ext = |(node, value): (usize, f64)| Extremum { value, node, location: mesh.nodes[node] };
     let max_vm = ext(argmax(sol.von_mises.iter().copied()));
     let max_u = ext(argmax(sol.displacement.chunks(3).map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())));
-    let min_sf = p.material.yield_strength.map(|y| {
-        let mut e = ext(argmax(sol.von_mises.iter().copied()));
-        e.value = if e.value > 0.0 { y / e.value } else { f64::INFINITY };
-        e
-    });
+    let argmin = |v: &[f64]| {
+        let (i, x) = argmax(v.iter().map(|x| -x));
+        Extremum { value: -x, node: i, location: mesh.nodes[i] }
+    };
+    let has_strength = process.zones.iter().any(|z| z.strength_plane.is_finite());
+    let min_sf = has_strength.then(|| argmin(safety));
+    let min_interlayer = interlayer.map(argmin);
     let reactions: Vec<NamedVector> = p
         .constraint_dofs
         .iter()
@@ -550,11 +588,13 @@ pub fn summarize(study: &Study, p: &Prepared, sol: &StaticSolution) -> Summary {
         analysis: "linear static",
         units: UNITS,
         material: p.material.clone(),
+        process: ProcessSummary { kind: process.process, zones: process.zones.clone(), notes: process.notes.clone() },
         mesh: MeshSummary { element_type: "TET10", nodes: mesh.nodes.len(), elements: mesh.tets.len(), dofs: sol.ndof, nonzeros: sol.nnz },
         results: StaticResults {
             max_von_mises: max_vm,
             max_displacement: max_u,
             min_safety_factor: min_sf,
+            min_interlayer_safety: min_interlayer,
             error_estimate: sol.error.relative,
             reactions,
             applied_loads: applied,
@@ -574,11 +614,8 @@ pub fn write_outputs(out_dir: &Path, run: &RunOutput) -> Result<Vec<PathBuf>> {
     std::fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
     let sol = &run.solution;
     let stress: Vec<f64> = sol.stress.iter().flatten().copied().collect();
-    let sf: Option<Vec<f64>> = run
-        .summary
-        .material
-        .yield_strength
-        .map(|y| sol.von_mises.iter().map(|&v| if v > 0.0 { (y / v).min(1e3) } else { 1e3 }).collect());
+    let sf: Option<Vec<f64>> = run.summary.results.min_safety_factor.as_ref().map(|_| run.safety.iter().map(|v| v.min(1e3)).collect());
+    let il: Option<Vec<f64>> = run.interlayer.as_ref().map(|v| v.iter().map(|x| x.min(1e3)).collect());
     let mut fields = vec![
         PointField { name: "displacement", components: 3, component_names: &["ux", "uy", "uz"], data: &sol.displacement },
         PointField { name: "von_mises", components: 1, component_names: &[], data: &sol.von_mises },
@@ -586,6 +623,9 @@ pub fn write_outputs(out_dir: &Path, run: &RunOutput) -> Result<Vec<PathBuf>> {
     ];
     if let Some(sf) = &sf {
         fields.push(PointField { name: "safety_factor", components: 1, component_names: &[], data: sf });
+    }
+    if let Some(il) = &il {
+        fields.push(PointField { name: "interlayer_safety", components: 1, component_names: &[], data: il });
     }
     let vtu = out_dir.join("result.vtu");
     write_vtu(&vtu, &run.prepared.mesh, &fields).with_context(|| format!("writing {}", vtu.display()))?;

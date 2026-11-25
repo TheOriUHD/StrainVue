@@ -15,6 +15,9 @@ pub struct Study {
     #[serde(default)]
     pub mesh: MeshSettings,
     pub material: MaterialSpec,
+    /// Manufacturing process (default: generic isotropic).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<ProcessSpec>,
     #[serde(default, rename = "constraint")]
     pub constraints: Vec<Constraint>,
     #[serde(default, rename = "load")]
@@ -98,6 +101,112 @@ pub struct MaterialSpec {
     pub yield_strength: Option<f64>,
     pub ultimate: Option<f64>,
     pub density: Option<f64>,
+    /// Printed materials: modulus and strength along the build direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub youngs_z: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength_z: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProcessKind {
+    /// Isotropic bulk material, no process effects.
+    #[default]
+    Generic,
+    /// Fused deposition (FFF) 3D printing: anisotropic, walls + infill.
+    Fdm,
+    /// Resin printing (SLA/DLP/MSLA).
+    Sla,
+    /// Powder bed fusion (SLS, MJF).
+    Sls,
+    /// Machined from wrought stock.
+    Cnc,
+    /// Cast metal.
+    Casting,
+    /// Injection-moulded polymer.
+    Injection,
+}
+
+impl ProcessKind {
+    pub const ALL: [ProcessKind; 7] = [
+        ProcessKind::Generic,
+        ProcessKind::Fdm,
+        ProcessKind::Sla,
+        ProcessKind::Sls,
+        ProcessKind::Cnc,
+        ProcessKind::Casting,
+        ProcessKind::Injection,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            ProcessKind::Generic => "Generic (isotropic)",
+            ProcessKind::Fdm => "3D print: FDM / FFF",
+            ProcessKind::Sla => "3D print: SLA / resin",
+            ProcessKind::Sls => "3D print: SLS / MJF",
+            ProcessKind::Cnc => "CNC machined",
+            ProcessKind::Casting => "Casting",
+            ProcessKind::Injection => "Injection moulded",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessSpec {
+    #[serde(rename = "type", default)]
+    pub kind: ProcessKind,
+    /// FDM build (layer stacking) direction.
+    #[serde(default = "z_up")]
+    pub build_direction: [f64; 3],
+    /// FDM infill relative density in (0, 1]; 1 = solid.
+    #[serde(default = "one")]
+    pub infill_density: f64,
+    #[serde(default = "gyroid")]
+    pub infill_pattern: String,
+    /// FDM solid wall/skin thickness (mm).
+    #[serde(default = "wall")]
+    pub wall_thickness: f64,
+    /// Override the Z/XY strength ratio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_strength_factor: Option<f64>,
+    /// Override the Z/XY stiffness ratio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_stiffness_factor: Option<f64>,
+    /// Casting strength knock-down in (0, 1].
+    #[serde(default = "casting_q")]
+    pub casting_quality: f64,
+}
+
+impl Default for ProcessSpec {
+    fn default() -> Self {
+        Self {
+            kind: ProcessKind::Generic,
+            build_direction: z_up(),
+            infill_density: 1.0,
+            infill_pattern: gyroid(),
+            wall_thickness: wall(),
+            z_strength_factor: None,
+            z_stiffness_factor: None,
+            casting_quality: casting_q(),
+        }
+    }
+}
+
+fn z_up() -> [f64; 3] {
+    [0.0, 0.0, 1.0]
+}
+fn one() -> f64 {
+    1.0
+}
+fn gyroid() -> String {
+    "gyroid".into()
+}
+fn wall() -> f64 {
+    1.2
+}
+fn casting_q() -> f64 {
+    0.8
 }
 
 /// Which part of the boundary a constraint or load acts on.

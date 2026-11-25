@@ -1,0 +1,39 @@
+# The L-bracket printed in PETG HF on an FDM printer, standing upright (layers
+# stack along +Z), 20% gyroid infill with 1.6 mm walls (4 perimeters). Same load as
+# bracket.svs.toml but 1/10 of it (75 N): plastic, not aluminium.
+# Compare with build_direction = [1, 0, 0] (printed lying on its back) to see
+# how print orientation changes the interlayer safety.
+
+[study]
+name = "printed l-bracket"
+
+[geometry]
+type = "file"
+path = "bracket.step"
+
+[mesh]
+size = 1.5
+
+[material]
+name = "petg-hf"
+
+[process]
+type = "fdm"
+build_direction = [0.0, 0.0, 1.0]
+infill_density = 0.2
+infill_pattern = "gyroid"
+wall_thickness = 1.6
+
+[[constraint]]
+name = "wall"
+type = "fixed"
+where = { plane = { axis = "x", value = 0.0 } }
+
+[[load]]
+name = "bolt load"
+type = "force"
+where = { cylinder = { point = [55.0, 15.0, 0.0], direction = [0.0, 0.0, 1.0], radius = 5.0 } }
+vector = [0.0, 0.0, -75.0]
+
+[output]
+directory = "results/printed-bracket"

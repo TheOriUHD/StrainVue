@@ -101,3 +101,90 @@ fn gpu_matches_cpu_when_available() {
         assert!(max_diff < 1e-7 * scale, "{mode}: max difference {max_diff} vs scale {scale}");
     }
 }
+
+/// A 50 mm FDM tensile bar (10 x 10 section) pulled with 1 kN; roller supports keep it
+/// in uniaxial stress. Stretch must follow E_z when pulled along the build direction and
+/// E_xy across it; the safety factor must follow the Z or XY strength.
+fn tensile_bar(build: [f64; 3]) -> sv_core::RunOutput {
+    let text = format!(
+        r#"
+[geometry]
+type = "box"
+size = [50.0, 10.0, 10.0]
+cells = [10, 2, 2]
+[material]
+name = "petg-hf"
+[process]
+type = "fdm"
+build_direction = [{}, {}, {}]
+[[constraint]]
+type = "frictionless"
+where = {{ plane = {{ axis = "x", value = 0.0 }} }}
+[[constraint]]
+type = "frictionless"
+where = {{ plane = {{ axis = "y", value = 0.0 }} }}
+[[constraint]]
+type = "frictionless"
+where = {{ plane = {{ axis = "z", value = 0.0 }} }}
+[[load]]
+type = "force"
+where = {{ plane = {{ axis = "x", value = 50.0 }} }}
+vector = [1000.0, 0.0, 0.0]
+"#,
+        build[0], build[1], build[2]
+    );
+    sv_core::run_static(&Study::from_toml(&text).unwrap(), Path::new(".")).unwrap()
+}
+
+#[test]
+fn fdm_bar_follows_build_direction_properties() {
+    // PETG HF: E 1810 / 1540 MPa, strength 34 / 23 MPa. Stress = 1000 N / 100 mm² = 10 MPa.
+    let along = tensile_bar([1.0, 0.0, 0.0]);
+    let across = tensile_bar([0.0, 0.0, 1.0]);
+    // Axial stretch (max |u| would also include the Poisson contraction).
+    let stretch = |r: &sv_core::RunOutput| r.solution.displacement.chunks(3).map(|u| u[0]).fold(f64::MIN, f64::max);
+    let expect_along = 10.0 * 50.0 / 1540.0;
+    let expect_across = 10.0 * 50.0 / 1810.0;
+    assert!((stretch(&along) - expect_along).abs() < 1e-3 * expect_along, "along {} vs {}", stretch(&along), expect_along);
+    assert!((stretch(&across) - expect_across).abs() < 1e-3 * expect_across, "across {} vs {}", stretch(&across), expect_across);
+    let sf = |r: &sv_core::RunOutput| r.summary.results.min_safety_factor.as_ref().unwrap().value;
+    assert!((sf(&along) - 2.3).abs() < 1e-3, "sf along {}", sf(&along));
+    assert!((sf(&across) - 3.4).abs() < 1e-3, "sf across {}", sf(&across));
+    // Pulling layers apart: interlayer safety = 23 / 10.
+    let il = along.summary.results.min_interlayer_safety.as_ref().unwrap().value;
+    assert!((il - 2.3).abs() < 1e-3, "interlayer {il}");
+}
+
+#[test]
+fn fdm_infill_softens_the_core() {
+    let solid = tensile_bar([0.0, 0.0, 1.0]);
+    let text = r#"
+[geometry]
+type = "box"
+size = [50.0, 10.0, 10.0]
+cells = [10, 4, 4]
+[material]
+name = "petg-hf"
+[process]
+type = "fdm"
+infill_density = 0.2
+wall_thickness = 1.0
+[[constraint]]
+type = "frictionless"
+where = { plane = { axis = "x", value = 0.0 } }
+[[constraint]]
+type = "frictionless"
+where = { plane = { axis = "y", value = 0.0 } }
+[[constraint]]
+type = "frictionless"
+where = { plane = { axis = "z", value = 0.0 } }
+[[load]]
+type = "force"
+where = { plane = { axis = "x", value = 50.0 } }
+vector = [1000.0, 0.0, 0.0]
+"#;
+    let infill = sv_core::run_static(&Study::from_toml(text).unwrap(), Path::new(".")).unwrap();
+    assert_eq!(infill.process.zones.len(), 2);
+    assert!(infill.process.zones[1].elements > 0, "no infill elements");
+    assert!(infill.summary.results.max_displacement.value > 1.2 * solid.summary.results.max_displacement.value);
+}
