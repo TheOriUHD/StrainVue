@@ -20,6 +20,7 @@ anyhow.workspace = true
 serde_json.workspace = true
 eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "wayland", "x11"] }
 rfd = "0.18"
+glam = "0.34"
 
 [lints]
 workspace = true

@@ -2919,6 +2919,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "eframe",
+ "glam",
  "rfd",
  "serde_json",
  "sv-core",

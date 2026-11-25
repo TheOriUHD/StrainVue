@@ -12,7 +12,7 @@ StrainVue is a **fully local structural simulator** for real parts. Import a STE
   - The AMG V-cycle runs on any GPU through wgpu (Metal, Vulkan, DX12), so it works on Apple, NVIDIA, AMD and Intel.
   - Native vendor backends (CUDA, HIP, …) plug in at runtime through a small C ABI.
 - **Desktop app and CLI** with the same engine:
-  - The desktop app has contours, an animated deformation, section cuts, probes, mode animation, a live load-scale slider and PNG/VTU export.
+  - The desktop app has a model browser and inspector layout, unlimited orbit, a ground-grid environment (or free space), contours, an animated deformation, section cuts, probes, mode animation, a live load-scale slider and PNG/VTU export.
   - The CLI scripts every study and writes JSON for CI gates.
 - **GPL-3.0-or-later**, cross-platform (macOS, Linux, Windows).
 

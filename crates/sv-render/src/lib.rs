@@ -27,6 +27,10 @@ struct Uniforms {
     light: [f32; 4],
     base_color: [f32; 4],
     edge_color: [f32; 4],
+    eye: [f32; 4],
+    bg_top: [f32; 4],
+    bg_bottom: [f32; 4],
+    grid: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,7 +49,11 @@ pub struct ViewParams {
     /// Section plane: keep the side where n·x ≤ offset.
     pub clip: Option<([f64; 3], f64)>,
     pub show_edges: bool,
+    /// Background colour at the top (and bottom: same for a flat backdrop), linear RGB.
     pub background: [f64; 4],
+    pub background_bottom: [f64; 4],
+    /// Draw the ground grid under the part.
+    pub show_grid: bool,
 }
 
 struct GpuMesh {
@@ -71,6 +79,10 @@ pub struct Renderer {
     queue: wgpu::Queue,
     surface_pipeline: wgpu::RenderPipeline,
     edge_pipeline: wgpu::RenderPipeline,
+    bg_pipeline: wgpu::RenderPipeline,
+    grid_pipeline: wgpu::RenderPipeline,
+    grid: Option<(wgpu::Buffer, u32)>,
+    grid_extent: f32,
     uniform: wgpu::Buffer,
     cap_uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -145,6 +157,31 @@ impl Renderer {
         };
         let surface_pipeline = pipeline("surface", "vs", "fs", &layouts, wgpu::PrimitiveTopology::TriangleList);
         let edge_pipeline = pipeline("edges", "vs_edge", "fs_edge", &layouts[..2], wgpu::PrimitiveTopology::LineList);
+        let blend_target = [Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })];
+        let opaque_target = [Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })];
+        let env_pipeline = |label, vs, fs, buffers: &[Option<wgpu::VertexBufferLayout>], topology, targets: &[Option<wgpu::ColorTargetState>], depth_compare| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), compilation_options: Default::default(), buffers },
+                primitive: wgpu::PrimitiveState { topology, cull_mode: None, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(depth_compare),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: SAMPLES, ..Default::default() },
+                fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(fs), compilation_options: Default::default(), targets }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        const GRID_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
+        let grid_layout = [Some(wgpu::VertexBufferLayout { array_stride: 28, step_mode: wgpu::VertexStepMode::Vertex, attributes: &GRID_ATTRS })];
+        let bg_pipeline = env_pipeline("background", "vs_bg", "fs_bg", &[], wgpu::PrimitiveTopology::TriangleList, &opaque_target, wgpu::CompareFunction::Always);
+        let grid_pipeline = env_pipeline("grid", "vs_grid", "fs_grid", &grid_layout, wgpu::PrimitiveTopology::LineList, &blend_target, wgpu::CompareFunction::LessEqual);
         let mk_uniform = |label| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -167,6 +204,10 @@ impl Renderer {
         Renderer {
             surface_pipeline,
             edge_pipeline,
+            bg_pipeline,
+            grid_pipeline,
+            grid: None,
+            grid_extent: 1.0,
             bind_group,
             cap_bind_group,
             uniform,
@@ -226,6 +267,54 @@ impl Renderer {
             (b, edges.len() as u32)
         });
         self.cap = None;
+        self.build_grid(s);
+    }
+
+    /// Ground grid in the plane just below the part (world Z up), centred under it.
+    fn build_grid(&mut self, s: &Surface) {
+        let (lo, _) = s.bbox;
+        let r = s.radius();
+        let extent = 4.0 * r;
+        // Nice spacing (1, 2, 5 × 10^k) giving about 40 cells across the grid.
+        let raw = 2.0 * extent / 40.0;
+        let mag = 10f64.powf(raw.log10().floor());
+        let step = [1.0, 2.0, 5.0, 10.0].iter().map(|m| m * mag).find(|&v| v >= raw).unwrap_or(10.0 * mag);
+        let c = self.center;
+        let z = lo[2] - 1e-3 * r - c[2];
+        let mut v: Vec<f32> = Vec::new();
+        let mut line = |a: [f64; 2], b: [f64; 2], rgba: [f32; 4]| {
+            for p in [a, b] {
+                v.extend_from_slice(&[p[0] as f32, p[1] as f32, z as f32]);
+                v.extend_from_slice(&rgba);
+            }
+        };
+        // Align lines to the world grid so they do not swim as parts change.
+        let first = |o: f64| ((o - extent) / step).ceil() as i64;
+        let last = |o: f64| ((o + extent) / step).floor() as i64;
+        let minor = [0.55, 0.58, 0.63, 0.22];
+        let major = [0.62, 0.65, 0.70, 0.45];
+        for i in first(c[0])..=last(c[0]) {
+            let x = i as f64 * step - c[0];
+            let col = if i % 5 == 0 { major } else { minor };
+            if i == 0 {
+                line([x, -extent], [x, extent], [0.33, 0.75, 0.38, 0.85]); // world Y axis (green)
+            } else {
+                line([x, -extent], [x, extent], col);
+            }
+        }
+        for j in first(c[1])..=last(c[1]) {
+            let y = j as f64 * step - c[1];
+            let col = if j % 5 == 0 { major } else { minor };
+            if j == 0 {
+                line([-extent, y], [extent, y], [0.90, 0.32, 0.30, 0.85]); // world X axis (red)
+            } else {
+                line([-extent, y], [extent, y], col);
+            }
+        }
+        let n = (v.len() / 7) as u32;
+        let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("grid"), contents: bytemuck::cast_slice(&v), usage: wgpu::BufferUsages::VERTEX });
+        self.grid = Some((buf, n));
+        self.grid_extent = extent as f32;
     }
 
     fn write(&self, buf: &wgpu::Buffer, data: &[u8]) {
@@ -324,9 +413,10 @@ impl Renderer {
             }
             None => ([0.0; 4], 0.0),
         };
-        // Headlight slightly above and to the left of the eye.
-        let eye_dir = (p.camera.eye() - p.camera.target).normalize();
-        let light = (eye_dir + 0.3 * p.camera.up).normalize();
+        // Key light above and to the left of the eye, in camera space.
+        let light = (p.camera.back() + 0.45 * p.camera.up() - 0.35 * p.camera.right()).normalize();
+        let eye = p.camera.eye() - c;
+        let f = |v: [f64; 4]| [v[0] as f32, v[1] as f32, v[2] as f32, v[3] as f32];
         Uniforms {
             view_proj: vp.as_mat4().to_cols_array_2d(),
             deform: [p.deform_scale, 0.0, 0.0, 0.0],
@@ -334,8 +424,12 @@ impl Renderer {
             clip,
             flags: [on, if cap { 1.0 } else { 0.0 }, 0.0, 0.0],
             light: [light.x as f32, light.y as f32, light.z as f32, 0.0],
-            base_color: [0.72, 0.75, 0.79, 1.0],
-            edge_color: [0.08, 0.09, 0.11, 1.0],
+            base_color: [0.70, 0.72, 0.75, 1.0],
+            edge_color: [0.10, 0.11, 0.13, 1.0],
+            eye: [eye.x as f32, eye.y as f32, eye.z as f32, 1.0],
+            bg_top: f(p.background),
+            bg_bottom: f(p.background_bottom),
+            grid: [self.grid_extent, 0.0, 0.0, 0.0],
         }
     }
 
@@ -378,6 +472,9 @@ impl Renderer {
                 pass.set_index_buffer(m.index.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..m.count, 0, 0..1);
             };
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_pipeline(&self.bg_pipeline);
+            pass.draw(0..3, 0..1);
             if let Some(m) = &self.surface {
                 pass.set_pipeline(&self.surface_pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[]);
@@ -395,6 +492,13 @@ impl Renderer {
                 pass.set_pipeline(&self.surface_pipeline);
                 pass.set_bind_group(0, &self.cap_bind_group, &[]);
                 draw(&mut pass, c);
+            }
+            // Grid last: depth-tested against the part, alpha-blended, no depth writes.
+            if let (true, Some((buf, n))) = (p.show_grid, &self.grid) {
+                pass.set_pipeline(&self.grid_pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, buf.slice(..));
+                pass.draw(0..*n, 0..1);
             }
         }
         self.queue.submit([enc.finish()]);
@@ -516,6 +620,8 @@ impl Renderer {
             clip: s.clip,
             show_edges: true,
             background: [1.0, 1.0, 1.0, 1.0],
+            background_bottom: [1.0, 1.0, 1.0, 1.0],
+            show_grid: false,
         };
         self.render(s.size, &params);
         self.read_rgba()

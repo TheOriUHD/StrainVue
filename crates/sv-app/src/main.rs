@@ -1,6 +1,7 @@
 //! StrainVue desktop application.
 
 mod app;
+mod theme;
 mod fields;
 
 fn main() -> eframe::Result {
