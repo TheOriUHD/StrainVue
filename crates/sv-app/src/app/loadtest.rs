@@ -1,10 +1,16 @@
-//! Guided "Load Test" workspace: supports, a load in kilograms, and a live test
-//! that ramps the load until the part fails, refining the mesh in the background.
+//! Guided "Load Test" workspace: supports, a load in kilograms, and a live test.
+//!
+//! The test really runs live: a background thread raises the load step by step, each
+//! step a full static solve (with contact and bolt preload where set), and streams
+//! every solved step here. The view follows the newest step, interpolating between
+//! solved steps for smooth motion. After the failure is found, finer meshes check
+//! the answer in the background.
 
 use super::*;
 use crate::theme::{self, BORDER, DANGER, OK, TEXT, TEXT_DIM, TEXT_FAINT, WARN};
 use eframe::egui::{Align2, CornerRadius, FontId, Margin, RichText};
-use sv_core::loadtest::{Governing, TestFields, TestLoad, TestResult, TestSpec};
+use std::sync::atomic::{AtomicBool, Ordering};
+use sv_core::loadtest::{Governing, Step, StepEvent, TestLoad, TestResult, TestSpec};
 use sv_core::process::FailureMode;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,7 +42,9 @@ pub(super) enum LtPick {
 }
 
 pub(super) enum LtMsg {
-    Level(Box<TestResult>, Arc<TestFields>),
+    /// One solved load step of the live ramp.
+    Step(Box<Step>),
+    Level(Box<TestResult>),
     /// Buckling load (kg) for level i, computed after its strength result.
     Buckling(usize, Option<f64>),
     Error(String),
@@ -50,16 +58,23 @@ pub(super) struct LoadTestState {
     pub self_weight: bool,
     pub target_kg: f64,
     pub picking: Option<LtPick>,
+    /// Results per mesh level (first: the live mesh; then refinements).
     pub levels: Vec<TestResult>,
-    pub fields: Option<Arc<TestFields>>,
+    /// Solved steps of the live ramp, in increasing load.
+    pub steps: Vec<Step>,
     pub job: Option<Receiver<LtMsg>>,
-    pub ramp_kg: f64,
+    pub cancel: Arc<AtomicBool>,
+    /// Load shown in the view (follows the newest step while solving).
+    pub show_kg: f64,
+    /// Replaying the finished ramp.
     pub playing: bool,
+    /// User took over with the slider.
+    pub scrubbing: bool,
     pub error: Option<String>,
-    /// Exaggeration so the capacity load shows a visible but sane deflection.
+    /// Exaggeration so the failure load shows a visible but sane deflection.
     pub deform_scale: f32,
-    /// Fields uploaded for the current mesh (re-upload after refinement).
-    pub uploaded: bool,
+    /// Index of the step pair last uploaded, to skip redundant uploads.
+    pub uploaded: Option<(usize, u32)>,
 }
 
 impl Default for LoadTestState {
@@ -72,24 +87,45 @@ impl Default for LoadTestState {
             target_kg: 10.0,
             picking: None,
             levels: Vec::new(),
-            fields: None,
+            steps: Vec::new(),
             job: None,
-            ramp_kg: 0.0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            show_kg: 0.0,
             playing: false,
+            scrubbing: false,
             error: None,
             deform_scale: 0.0,
-            uploaded: false,
+            uploaded: None,
         }
     }
 }
 
 impl LoadTestState {
-    pub fn capacity(&self) -> Option<f64> {
-        self.levels.last().and_then(|r| r.capacity_kg)
+    /// A live display exists (at least one solved step).
+    pub fn live(&self) -> bool {
+        !self.steps.is_empty()
     }
-    fn ramp_end(&self) -> f64 {
-        let cap = self.capacity().unwrap_or(self.target_kg);
-        (cap * 1.15).max(self.target_kg * 1.2).max(1e-3)
+    /// Forget results (setup changed). Stops a running test.
+    pub fn reset(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.job = None;
+        self.levels.clear();
+        self.steps.clear();
+        self.uploaded = None;
+        self.show_kg = 0.0;
+    }
+    pub fn last_kg_pub(&self) -> f64 {
+        self.last_kg()
+    }
+    fn last_kg(&self) -> f64 {
+        self.steps.last().map_or(0.0, |s| s.kg)
+    }
+    /// First solved step with a failure event.
+    fn failure_step(&self) -> Option<&Step> {
+        self.steps.iter().find(|s| s.event != StepEvent::Holding)
+    }
+    fn break_step(&self) -> Option<&Step> {
+        self.steps.iter().find(|s| s.event == StepEvent::Break)
     }
 }
 
@@ -133,18 +169,22 @@ impl App {
             self.lt.error = Some("add at least one support".into());
             return;
         }
+        self.lt.reset();
         self.lt.error = None;
-        self.lt.levels.clear();
-        self.lt.fields = None;
-        self.lt.ramp_kg = 0.0;
-        self.lt.playing = true;
+        self.lt.show_kg = 0.0;
+        self.lt.playing = false;
+        self.lt.scrubbing = false;
+        self.lt.deform_scale = 0.0;
         self.lt.picking = None;
         self.picking = false;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.lt.cancel = cancel.clone();
         let study = self.study.clone();
         let base = self.base_dir.clone();
         let mesh0 = (*model.mesh).clone();
         let (lo, hi) = mesh0.bbox();
         let diag = ((0..3).map(|a| (hi[a] - lo[a]).powi(2)).sum::<f64>()).sqrt();
+        let target = self.lt.target_kg;
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -152,40 +192,73 @@ impl App {
                 let _ = tx.send(m);
                 ctx.request_repaint();
             };
-            // Level 0 on the current mesh, then refine (stop before the mesh gets too large).
             let s0 = if study.mesh.size > 0.0 { study.mesh.size } else { diag / 20.0 };
+            // Live ramp on the current mesh: every solved step goes to the view.
+            let live = sv_core::loadtest::ramp(
+                &study,
+                mesh0.clone(),
+                &spec,
+                s0,
+                target,
+                &mut |step| {
+                    send(LtMsg::Step(Box::new(step)));
+                    !cancel.load(Ordering::Relaxed)
+                },
+                true,
+            );
+            match live {
+                Ok((r, fields)) => {
+                    let fields = Arc::new(fields);
+                    send(LtMsg::Level(Box::new(r)));
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let b = sv_core::loadtest::buckling_kg(&study, &fields, &spec).ok().flatten();
+                    send(LtMsg::Buckling(0, b));
+                }
+                Err(e) => {
+                    send(LtMsg::Error(format!("{e:#}")));
+                    send(LtMsg::Done);
+                    return;
+                }
+            }
+            // Check on finer meshes (stop before the mesh gets too large).
             let refine: [f64; 3] = [1.0, 1.45, 2.0];
             let mut dofs = 3 * mesh0.nodes.len();
-            for (k, f) in refine.iter().enumerate() {
-                if k > 0 && dofs as f64 * f.powi(3) / refine[k - 1].powi(3) > 3.0e6 {
+            for k in 1..refine.len() {
+                if cancel.load(Ordering::Relaxed) || dofs as f64 * (refine[k] / refine[k - 1]).powi(3) > 3.0e6 {
                     break;
                 }
-                let (mesh, size) = if k == 0 {
-                    (mesh0.clone(), s0)
-                } else {
-                    let mut s = study.clone();
-                    let size = s0 / f;
-                    match &mut s.geometry {
-                        Geometry::File { .. } => s.mesh.size = size,
-                        Geometry::Box { cells, .. } | Geometry::Tube { cells, .. } => {
-                            for c in cells.iter_mut() {
-                                *c = ((*c as f64) * f / refine[k - 1]).round().max(1.0) as usize;
-                            }
+                let mut s = study.clone();
+                let size = s0 / refine[k];
+                match &mut s.geometry {
+                    Geometry::File { .. } => s.mesh.size = size,
+                    Geometry::Box { cells, .. } | Geometry::Tube { cells, .. } => {
+                        for c in cells.iter_mut() {
+                            *c = ((*c as f64) * refine[k]).round().max(1.0) as usize;
                         }
                     }
-                    match sv_core::build_mesh(&s, &base) {
-                        Ok(m) => (m, size),
-                        Err(e) => {
-                            send(LtMsg::Error(format!("refinement failed: {e:#}")));
-                            break;
-                        }
+                }
+                let mesh = match sv_core::build_mesh(&s, &base) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        send(LtMsg::Error(format!("refinement failed: {e:#}")));
+                        break;
                     }
                 };
                 dofs = 3 * mesh.nodes.len();
-                match sv_core::loadtest::run_stage(&study, mesh, &spec, size, false) {
+                match sv_core::loadtest::ramp(
+                    &study,
+                    mesh,
+                    &spec,
+                    size,
+                    target,
+                    &mut |_| !cancel.load(Ordering::Relaxed),
+                    false,
+                ) {
                     Ok((r, fields)) => {
                         let fields = Arc::new(fields);
-                        send(LtMsg::Level(Box::new(r), fields.clone()));
+                        send(LtMsg::Level(Box::new(r)));
                         let b = sv_core::loadtest::buckling_kg(&study, &fields, &spec).ok().flatten();
                         send(LtMsg::Buckling(k, b));
                     }
@@ -209,27 +282,28 @@ impl App {
         }
         for m in msgs {
             match m {
-                LtMsg::Level(r, fields) => {
-                    // Adopt the refined mesh as the model so picking and display stay consistent.
-                    if self.model.as_ref().is_none_or(|m| m.mesh.nodes.len() != fields.mesh.nodes.len()) {
-                        let surface = Surface::new(&fields.mesh, FEATURE_ANGLE);
-                        self.renderer.set_surface(&surface);
-                        let holes = sv_core::bolts::find_holes(&fields.mesh);
-                        self.model = Some(Model { mesh: Arc::new(fields.mesh.clone()), surface, holes });
-                        self.scene_results = None;
-                        if let Geometry::File { .. } = self.study.geometry {
-                            self.study.mesh.size = r.element_size;
-                        }
+                LtMsg::Step(step) => {
+                    if self.lt.deform_scale == 0.0
+                        && step.kg > 0.0
+                        && let Some(model) = &self.model
+                    {
+                        // The first steps are about 1/18 of the failure load: scale so that
+                        // the failure deflection shows as 5 % of the part size.
+                        let peak: Vec<f64> = step.u.iter().map(|v| *v as f64 * 18.0).collect();
+                        self.lt.deform_scale = sv_render::auto_deform_scale(&peak, model.surface.radius(), 0.05);
                     }
-                    self.status = format!("Load test: {} DOF solved in {:.2} s", r.mesh_dofs, r.seconds);
+                    self.status = format!(
+                        "Load test: step {} at {} solved ({} PCG iterations)",
+                        self.lt.steps.len() + 1,
+                        fmt_kg(step.kg),
+                        step.iterations
+                    );
+                    self.lt.steps.push(*step);
+                    self.scene_workspace = None; // annotations switch to the live display
+                }
+                LtMsg::Level(r) => {
+                    self.status = format!("Load test: {} DOF, {} steps in {:.1} s", r.mesh_dofs, r.steps, r.seconds);
                     self.lt.levels.push(*r);
-                    self.lt.fields = Some(fields);
-                    self.lt.uploaded = false;
-                    self.scene_workspace = None; // rebuild annotations for the live display
-                    if self.lt.levels.len() == 1 {
-                        self.lt.ramp_kg = 0.0;
-                        self.lt.playing = true;
-                    }
                 }
                 LtMsg::Buckling(i, b) => {
                     if let Some(r) = self.lt.levels.get(i).cloned() {
@@ -245,48 +319,55 @@ impl App {
         }
     }
 
-    /// Per-frame: advance the ramp and upload displacement + utilisation for the current load.
+    /// Per-frame: move the shown load and upload the interpolated state.
     pub(super) fn lt_frame(&mut self, dt: f64) {
-        let Some(fields) = self.lt.fields.clone() else {
+        if self.lt.steps.is_empty() {
             return;
-        };
+        }
         let Some(model) = &self.model else { return };
-        if model.mesh.nodes.len() != fields.mesh.nodes.len() {
+        if model.mesh.nodes.len() * 3 != self.lt.steps[0].u.len() {
             return;
         }
-        let cap = self.lt.capacity();
-        let end = self.lt.ramp_end();
-        let dt = dt.min(0.05); // a stalled frame must not jump the load
+        let dt = dt.min(0.05);
+        let last = self.lt.last_kg();
+        let solving = self.lt.job.is_some() && self.lt.levels.is_empty();
         if self.lt.playing {
-            // Reach the capacity in about four seconds.
-            let rate = cap.unwrap_or(end) / 4.0;
-            self.lt.ramp_kg += rate * dt;
-            if let Some(c) = cap
-                && self.lt.ramp_kg >= c
-                && self.lt.ramp_kg - rate * dt < c
-            {
-                self.lt.ramp_kg = c;
+            self.lt.show_kg += last / 4.0 * dt;
+            if self.lt.show_kg >= last {
+                self.lt.show_kg = last;
                 self.lt.playing = false;
             }
-            if self.lt.ramp_kg >= end {
-                self.lt.ramp_kg = end;
-                self.lt.playing = false;
+        } else if !self.lt.scrubbing {
+            // Follow the newest solved step (critically damped, so it never overshoots).
+            let gap = last - self.lt.show_kg;
+            self.lt.show_kg += gap * (1.0 - (-dt * if solving { 7.0 } else { 4.0 }).exp());
+            if gap.abs() < 1e-6 * last.max(1e-9) {
+                self.lt.show_kg = last;
             }
         }
-        let m = self.lt.ramp_kg;
-        // Exaggeration fixed per test: the capacity deflection shows as 5 % of the part size.
-        if !self.lt.uploaded {
-            let peak: Vec<f64> =
-                fields.u_unit.iter().zip(&fields.u_self).map(|(a, b)| b + cap.unwrap_or(end) * a).collect();
-            self.lt.deform_scale = sv_render::auto_deform_scale(&peak, model.surface.radius(), 0.05);
-            self.lt.uploaded = true;
+        let m = self.lt.show_kg.clamp(0.0, last);
+        // Bracketing steps and blend.
+        let steps = &self.lt.steps;
+        let i = steps.partition_point(|s| s.kg <= m).saturating_sub(1).min(steps.len() - 1);
+        let j = (i + 1).min(steps.len() - 1);
+        let t = if j > i && steps[j].kg > steps[i].kg {
+            ((m - steps[i].kg) / (steps[j].kg - steps[i].kg)) as f32
+        } else {
+            0.0
+        };
+        let key = (i, (t * 4096.0) as u32);
+        if self.lt.uploaded == Some(key) {
+            return;
         }
+        self.lt.uploaded = Some(key);
+        let (a, b) = (&steps[i], &steps[j]);
         let disp: Vec<[f32; 3]> = model
             .surface
             .node
             .iter()
             .map(|&n| {
-                [0, 1, 2].map(|c| (fields.u_self[3 * n as usize + c] + m * fields.u_unit[3 * n as usize + c]) as f32)
+                let n = 3 * n as usize;
+                [0, 1, 2].map(|c| a.u[n + c] + t * (b.u[n + c] - a.u[n + c]))
             })
             .collect();
         self.renderer.set_displacement(Some(&disp));
@@ -296,9 +377,7 @@ impl App {
             .iter()
             .map(|&n| {
                 let n = n as usize;
-                let s: [f64; 6] = std::array::from_fn(|k| fields.stress_self[n][k] + m * fields.stress_unit[n][k]);
-                let vm = sv_fem::material::von_mises(&s);
-                (vm / fields.node_strength[n]) as f32
+                a.utilisation[n] + t * (b.utilisation[n] - a.utilisation[n])
             })
             .collect();
         self.renderer.set_scalar(&util);
@@ -342,58 +421,10 @@ impl App {
         });
 
         // 2. Material
-        step_header(ui, 2, "Material", true);
-        let current = self.study.material.name.clone().unwrap_or_else(|| "custom".into());
-        let current_name = sv_core::materials::find(&current).map_or("Custom".to_string(), |m| m.name.to_string());
-        egui::ComboBox::from_id_salt("lt_material")
-            .selected_text(current_name)
-            .width(ui.available_width() - 4.0)
-            .show_ui(ui, |ui| {
-                for m in sv_core::materials::LIBRARY {
-                    if ui.selectable_label(current == m.id, m.name).clicked() {
-                        self.study.material = MaterialSpec {
-                            name: Some(m.id.into()),
-                            youngs: None,
-                            poisson: None,
-                            yield_strength: None,
-                            ultimate: None,
-                            density: None,
-                            youngs_z: None,
-                            strength_z: None,
-                            conductivity: None,
-                            expansion: None,
-                        };
-                        let kind = match m.process {
-                            "fdm" => ProcessKind::Fdm,
-                            "sla" => ProcessKind::Sla,
-                            "sls" => ProcessKind::Sls,
-                            "casting" => ProcessKind::Casting,
-                            _ => ProcessKind::Cnc,
-                        };
-                        self.study.process.get_or_insert_with(Default::default).kind = kind;
-                        self.dirty = true;
-                    }
-                }
-            });
-        let p = self.study.process.get_or_insert_with(Default::default);
-        theme::row(ui, "Made by", |ui| ui.label(RichText::new(p.kind.label()).color(TEXT)));
-        if p.kind == ProcessKind::Fdm {
-            theme::row(ui, "Printed upright", |ui| {
-                let mut d = p.build_direction;
-                if theme::segmented(
-                    ui,
-                    &mut d,
-                    &[([1.0, 0.0, 0.0], "X"), ([0.0, 1.0, 0.0], "Y"), ([0.0, 0.0, 1.0], "Z")],
-                ) {
-                    p.build_direction = d;
-                }
-            });
-            theme::row(ui, "Infill", |ui| {
-                let mut pct = p.infill_density * 100.0;
-                if ui.add(egui::DragValue::new(&mut pct).range(5.0..=100.0).speed(0.5).suffix(" %")).changed() {
-                    p.infill_density = pct / 100.0;
-                }
-            });
+        step_header(ui, 2, "How it's made", true);
+        if self.material_picker(ui) {
+            self.lt.levels.clear();
+            self.lt.steps.clear();
         }
 
         // 3. Supports
@@ -413,6 +444,7 @@ impl App {
                 Constraint::Fixed { .. } => ("Fixed faces", Color32::from_rgb(0x4C, 0x9A, 0xE6)),
                 Constraint::Frictionless { .. } => ("Sliding faces", Color32::from_rgb(0x4C, 0x9A, 0xE6)),
                 Constraint::Displacement { .. } => ("Moved faces", Color32::from_rgb(0x4C, 0x9A, 0xE6)),
+                Constraint::Contact { .. } => ("Rests on", Color32::from_rgb(0x4C, 0x9A, 0xE6)),
             };
             ui.horizontal(|ui| {
                 let w = ui.available_width() - 26.0;
@@ -443,6 +475,8 @@ impl App {
                             name: Some("bolt".into()),
                             on: Selector::Groups(vec![]),
                             washer_diameter: None,
+                            preload: None,
+                            grade: None,
                         });
                         select = Some(Item::Constraint(self.study.constraints.len() - 1));
                         ui.close();
@@ -454,6 +488,8 @@ impl App {
                             name: Some(format!("bolt Ø{:.0}", 2.0 * h.hole.radius)),
                             on: Selector::Groups(h.groups.clone()),
                             washer_diameter: None,
+                            preload: None,
+                            grade: None,
                         });
                         self.dirty = true;
                         self.update_highlight();
@@ -502,8 +538,7 @@ impl App {
                         for h in &holes {
                             if ui.selectable_label(h.groups == self.lt.load_faces, &h.label).clicked() {
                                 self.lt.load_faces = h.groups.clone();
-                                self.lt.fields = None;
-                                self.lt.levels.clear();
+                                self.lt.reset();
                                 self.update_highlight();
                             }
                         }
@@ -525,9 +560,31 @@ impl App {
                 self.update_highlight();
             }
         });
+        self.lt_load_settings(ui);
+
+        ui.add_space(14.0);
+        let ready = self.model.is_some()
+            && !self.study.constraints.is_empty()
+            && !self.lt.load_faces.is_empty()
+            && self.lt.job.is_none();
+        ui.horizontal(|ui| {
+            let label = if self.lt.job.is_some() { "Testing…" } else { "Run load test" };
+            if theme::primary_button(ui, label, ready).clicked() {
+                self.lt_run(&ctx);
+            }
+        });
+        if let Some(e) = &self.lt.error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(e).size(11.5).color(DANGER));
+        }
+        ui.add_space(12.0);
+    }
+
+    /// Direction, target mass and own weight of the test load.
+    pub(super) fn lt_load_settings(&mut self, ui: &mut egui::Ui) {
         theme::row(ui, "Direction", |ui| {
             let mut d = self.lt.direction;
-            egui::ComboBox::from_id_salt("lt_dir")
+            egui::ComboBox::from_id_salt(ui.scope_id().with("lt_dir"))
                 .selected_text(match d {
                     Dir::Down => "Down (gravity)",
                     Dir::Up => "Up",
@@ -558,40 +615,54 @@ impl App {
             ui.add(egui::DragValue::new(&mut self.lt.target_kg).range(0.001..=1e6).speed(0.1).suffix(" kg"));
         });
         theme::row(ui, "Own weight", |ui| ui.checkbox(&mut self.lt.self_weight, "include"));
-
-        ui.add_space(14.0);
-        let ready = self.model.is_some()
-            && !self.study.constraints.is_empty()
-            && !self.lt.load_faces.is_empty()
-            && self.lt.job.is_none();
-        ui.horizontal(|ui| {
-            let label = if self.lt.job.is_some() { "Testing…" } else { "Run load test" };
-            if theme::primary_button(ui, label, ready).clicked() {
-                self.lt_run(&ctx);
-            }
-        });
-        if let Some(e) = &self.lt.error {
-            ui.add_space(6.0);
-            ui.label(RichText::new(e).size(11.5).color(DANGER));
-        }
-        ui.add_space(12.0);
     }
 
     // ---------- right panel: verdict ----------
 
     pub(super) fn lt_verdict(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
-        ui.label(RichText::new("Result").strong().size(13.0).color(Color32::WHITE));
-        let Some(r) = self.lt.levels.last().cloned() else {
-            ui.add_space(6.0);
-            let msg = if self.lt.job.is_some() { "Solving…" } else { "Set supports and a load, then run the test." };
+        let solving = self.lt.job.is_some() && self.lt.levels.is_empty();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Result").strong().size(14.0).color(Color32::WHITE));
+            if self.lt.job.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::tool_button(ui, "Stop", false).on_hover_text("Stop the test").clicked() {
+                        self.lt.cancel.store(true, Ordering::Relaxed);
+                    }
+                    ui.spinner();
+                });
+            }
+        });
+        let target = self.lt.target_kg;
+        if self.lt.steps.is_empty() {
+            ui.add_space(4.0);
+            let msg = if self.lt.job.is_some() {
+                "Setting up the solver…"
+            } else {
+                "Set the supports and the load, then run the test."
+            };
             ui.label(RichText::new(msg).color(TEXT_DIM));
             return;
-        };
-        let target = self.lt.target_kg;
-        ui.add_space(8.0);
-        match r.capacity_kg {
-            Some(cap) => {
+        }
+        ui.add_space(6.0);
+        let r = self.lt.levels.last().cloned();
+        match (solving, r.as_ref().and_then(|r| r.capacity_kg)) {
+            (true, _) => {
+                let last = self.lt.steps.last().unwrap();
+                let (color, head) = match self.lt.failure_step() {
+                    Some(f) => (WARN, format!("Damage from {}", fmt_kg(f.kg))),
+                    None => (TEXT_DIM, format!("{} holding", fmt_kg(last.kg))),
+                };
+                verdict_box(
+                    ui,
+                    color,
+                    "TESTING",
+                    &head,
+                    &format!("{:.0} % of strength used at {}", 100.0 * last.peak, fmt_kg(last.kg)),
+                    &format!("Must hold {}", fmt_kg(target)),
+                );
+            }
+            (false, Some(cap)) => {
                 let margin = cap / target;
                 let (verdict, color) = if margin >= 2.0 {
                     ("PASS", OK)
@@ -600,171 +671,200 @@ impl App {
                 } else {
                     ("FAIL", DANGER)
                 };
-                egui::Frame::new()
-                    .fill(color.gamma_multiply(0.16))
-                    .stroke(Stroke::new(1.0, color))
-                    .corner_radius(CornerRadius::same(theme::RADIUS))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new(verdict).strong().size(15.0).color(color));
-                        ui.label(
-                            RichText::new(format!("Holds up to {}", fmt_kg(cap)))
-                                .size(20.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                        );
-                        let why = match r.governing {
-                            Some(Governing::Strength) if r.first_failure_mode == Some(FailureMode::Strength) => {
-                                "then the material starts to yield"
-                            }
-                            Some(Governing::Delamination) => "then the printed layers start to separate",
-                            Some(Governing::Buckling) => "then it buckles (bends away sideways)",
-                            _ => "",
-                        };
-                        ui.label(RichText::new(why).size(11.5).color(TEXT));
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!("Must hold {} → margin {:.1}×", fmt_kg(target), margin))
-                                .size(12.0)
-                                .color(TEXT),
-                        );
-                    });
+                let why = match r.as_ref().and_then(|r| r.governing) {
+                    Some(Governing::Delamination) => "then the printed layers start to separate",
+                    Some(Governing::Buckling) => "then it buckles (bends away sideways)",
+                    _ => "then the material starts to yield",
+                };
+                verdict_box(
+                    ui,
+                    color,
+                    verdict,
+                    &format!("Holds up to {}", fmt_kg(cap)),
+                    why,
+                    &format!("Must hold {} → margin {margin:.1}×", fmt_kg(target)),
+                );
             }
-            None => {
+            (false, None) => {
                 ui.label(RichText::new("No failure found for this load direction.").color(TEXT));
             }
         }
 
-        theme::section(ui, "Failure loads");
-        let line = |ui: &mut egui::Ui, label: &str, v: Option<f64>| {
-            theme::row(ui, label, |ui| ui.label(theme::value_text(v.map_or("—".into(), fmt_kg))));
-        };
-        line(ui, "First damage", r.first_failure_kg);
-        line(ui, "Breaks (est.)", r.break_kg);
-        if r.buckling_kg.is_none() && self.lt.job.is_some() {
-            theme::row(ui, "Buckles", |ui| ui.label(RichText::new("checking…").color(TEXT_DIM)));
-        } else {
-            line(ui, "Buckles", r.buckling_kg);
+        if let Some(r) = &r {
+            theme::section(ui, "Failure loads");
+            let line = |ui: &mut egui::Ui, label: &str, v: Option<f64>| {
+                theme::row(ui, label, |ui| ui.label(theme::value_text(v.map_or("—".into(), fmt_kg))));
+            };
+            line(ui, "First damage", r.first_failure_kg);
+            line(ui, "Breaks (est.)", r.break_kg);
+            if r.buckling_kg.is_none() && self.lt.job.is_some() {
+                theme::row(ui, "Buckles", |ui| ui.label(RichText::new("checking…").color(TEXT_DIM)));
+            } else {
+                line(ui, "Buckles", r.buckling_kg);
+            }
+            theme::row(ui, "Part weight", |ui| ui.label(theme::value_text(fmt_kg(r.part_mass_kg))));
         }
-        theme::row(ui, "Part weight", |ui| ui.label(theme::value_text(fmt_kg(r.part_mass_kg))));
 
         theme::section(ui, "Live test");
-        theme::row(ui, "Load now", |ui| {
-            ui.label(RichText::new(fmt_kg(self.lt.ramp_kg)).monospace().strong().color(Color32::WHITE))
+        let last = self.lt.last_kg();
+        theme::row(ui, "Load shown", |ui| {
+            ui.label(RichText::new(fmt_kg(self.lt.show_kg)).monospace().strong().color(Color32::WHITE))
         });
-        let mut kg = self.lt.ramp_kg;
-        let end = self.lt.ramp_end();
-        ui.add(egui::Slider::new(&mut kg, 0.0..=end).show_value(false));
-        if kg != self.lt.ramp_kg {
-            self.lt.ramp_kg = kg;
+        let mut kg = self.lt.show_kg;
+        let resp = ui.add_sized(
+            [ui.available_width(), 18.0],
+            egui::Slider::new(&mut kg, 0.0..=last.max(1e-9)).show_value(false),
+        );
+        if resp.dragged() || resp.changed() {
+            self.lt.show_kg = kg;
+            self.lt.scrubbing = true;
             self.lt.playing = false;
         }
         ui.horizontal(|ui| {
-            if ui.button(if self.lt.playing { "Pause" } else { "Play" }).clicked() {
-                if !self.lt.playing && self.lt.ramp_kg >= end {
-                    self.lt.ramp_kg = 0.0;
+            let label = if self.lt.playing { "Pause" } else { "Replay" };
+            if ui.add_enabled(!solving, egui::Button::new(label)).clicked() {
+                if !self.lt.playing && self.lt.show_kg >= last * 0.999 {
+                    self.lt.show_kg = 0.0;
                 }
                 self.lt.playing = !self.lt.playing;
+                self.lt.scrubbing = false;
             }
-            if ui.button("Restart").clicked() {
-                self.lt.ramp_kg = 0.0;
-                self.lt.playing = true;
+            if self.lt.scrubbing && ui.button("Follow").on_hover_text("Jump back to the newest step").clicked() {
+                self.lt.scrubbing = false;
             }
+            ui.label(RichText::new(format!("{} solved steps", self.lt.steps.len())).size(12.0).color(TEXT_DIM));
         });
-
-        theme::section(ui, "Convergence");
-        for (i, l) in self.lt.levels.iter().enumerate() {
-            theme::row(ui, &format!("Mesh {}", i + 1), |ui| {
-                ui.label(theme::value_text(format!(
-                    "{:>9} DOF  {}  {:.1}s",
-                    l.mesh_dofs,
-                    l.capacity_kg.map_or("—".into(), fmt_kg),
-                    l.seconds
-                )));
+        // What the current step shows: contact and bolts.
+        let steps = &self.lt.steps;
+        let i = steps.partition_point(|s| s.kg <= self.lt.show_kg).saturating_sub(1).min(steps.len() - 1);
+        let st = &steps[i];
+        if let Some(c) = st.contact {
+            theme::row(ui, "In contact", |ui| ui.label(theme::value_text(format!("{:.0} %", 100.0 * c))));
+        }
+        for (name, t, proof) in &st.bolts {
+            theme::row(ui, name, |ui| {
+                let col = if t > proof { DANGER } else { TEXT };
+                ui.label(
+                    RichText::new(format!("{:.2} kN  ({:.0} % proof)", t / 1000.0, 100.0 * t / proof))
+                        .monospace()
+                        .color(col),
+                )
             });
         }
-        if self.lt.job.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new("Refining the mesh…").size(11.5).color(TEXT_DIM));
-            });
-        } else if self.lt.levels.len() >= 2 {
-            let n = self.lt.levels.len();
-            if let (Some(a), Some(b)) = (self.lt.levels[n - 2].capacity_kg, self.lt.levels[n - 1].capacity_kg) {
-                let change = (b - a).abs() / b;
-                ui.label(
-                    RichText::new(format!("Last refinement changed the result by {:.1} %", 100.0 * change))
-                        .size(11.5)
-                        .color(if change < 0.05 { OK } else { WARN }),
-                );
+
+        if self.lt.levels.len() > 1 || (self.lt.job.is_some() && !self.lt.levels.is_empty()) {
+            theme::section(ui, "Mesh check");
+            for (i, l) in self.lt.levels.iter().enumerate() {
+                theme::row(ui, &format!("Mesh {}", i + 1), |ui| {
+                    ui.label(theme::value_text(format!(
+                        "{:>9} DOF  {:>8}  {:.1}s",
+                        l.mesh_dofs,
+                        l.capacity_kg.map_or("—".into(), fmt_kg),
+                        l.seconds
+                    )));
+                });
+            }
+            if self.lt.job.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Checking on a finer mesh…").size(12.0).color(TEXT_DIM));
+                });
+            } else if self.lt.levels.len() >= 2 {
+                let n = self.lt.levels.len();
+                if let (Some(a), Some(b)) = (self.lt.levels[n - 2].capacity_kg, self.lt.levels[n - 1].capacity_kg) {
+                    let change = (b - a).abs() / b;
+                    ui.label(
+                        RichText::new(format!("Last refinement changed the result by {:.1} %", 100.0 * change))
+                            .size(12.0)
+                            .color(if change < 0.05 { OK } else { WARN }),
+                    );
+                }
             }
         }
 
         theme::section(ui, "Assumptions");
+        let nonlinear = self.lt.levels.first().is_some_and(|r| r.nonlinear);
         ui.label(
-            RichText::new(
-                "Linear elastic with typical material data and ideal supports. Ductile metals carry more after first yield; \
-                 plastics creep under long-term load. Design for a margin of at least 2×.",
-            )
-            .size(11.0)
+            RichText::new(if nonlinear {
+                "Elastic material with contact and bolt preload solved at every step. Ductile metals carry more after first yield; plastics creep under long-term load. Design for a margin of at least 2×."
+            } else {
+                "Linear elastic with typical material data and ideal supports. Ductile metals carry more after first yield; plastics creep under long-term load. Design for a margin of at least 2×."
+            })
+            .size(11.5)
             .color(TEXT_FAINT),
         );
     }
 
     /// Viewport overlay: load readout and the failure marker.
     pub(super) fn lt_overlay(&self, ui: &egui::Ui, rect: Rect) {
-        let Some(r) = self.lt.levels.last() else {
+        if self.lt.steps.is_empty() {
             return;
-        };
-        let cap = r.capacity_kg;
-        let failed = cap.is_some_and(|c| self.lt.ramp_kg >= c * 0.9999);
-        // Load readout, top left.
+        }
+        let m = self.lt.show_kg;
+        let first = self.lt.failure_step();
+        let brk = self.lt.break_step();
+        let failed = first.is_some_and(|f| m >= f.kg * 0.9999);
+        let broken = brk.is_some_and(|f| m >= f.kg * 0.9999);
+        let steps = &self.lt.steps;
+        let i = steps.partition_point(|s| s.kg <= m).saturating_sub(1).min(steps.len() - 1);
+        let peak = steps[i].peak;
+        let solving = self.lt.job.is_some() && self.lt.levels.is_empty();
         egui::Area::new(egui::Id::unique("lt_hud"))
             .fixed_pos(rect.left_top() + Vec2::new(10.0, 10.0))
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 theme::overlay_frame().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-                    ui.label(RichText::new("LOAD").size(10.0).color(TEXT_DIM).strong());
-                    ui.label(RichText::new(fmt_kg(self.lt.ramp_kg)).size(24.0).strong().color(if failed {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("LOAD").size(11.0).color(TEXT_DIM).strong());
+                        if solving {
+                            ui.label(RichText::new("● LIVE").size(11.0).color(DANGER).strong());
+                        }
+                    });
+                    ui.label(RichText::new(fmt_kg(m)).size(26.0).strong().color(if failed {
                         DANGER
                     } else {
                         Color32::WHITE
                     }));
-                    let state = if failed {
-                        match r.governing {
-                            Some(Governing::Buckling) => "BUCKLES",
-                            Some(Governing::Delamination) => "LAYERS SEPARATE",
+                    let state = if broken {
+                        "BREAKS"
+                    } else if failed {
+                        match first.map(|f| f.mode) {
+                            Some(FailureMode::Delamination) => "LAYERS SEPARATE",
                             _ => "YIELDS",
                         }
                     } else {
                         "HOLDING"
                     };
-                    ui.label(RichText::new(state).size(11.5).strong().color(if failed { DANGER } else { OK }));
+                    ui.label(RichText::new(state).size(12.5).strong().color(if failed { DANGER } else { OK }));
                     ui.add_space(6.0);
-                    // Utilisation colour bar.
-                    let (bar, _) = ui.allocate_exact_size(Vec2::new(150.0, 8.0), Sense::hover());
-                    for i in 0..30 {
-                        let t0 = i as f32 / 30.0;
+                    // Utilisation bar with the current peak marked.
+                    let (bar, _) = ui.allocate_exact_size(Vec2::new(170.0, 9.0), Sense::hover());
+                    for k in 0..34 {
+                        let t0 = k as f32 / 34.0;
                         let seg = Rect::from_min_max(
                             Pos2::new(bar.left() + t0 * bar.width(), bar.top()),
-                            Pos2::new(bar.left() + (t0 + 1.0 / 30.0) * bar.width(), bar.bottom()),
+                            Pos2::new(bar.left() + (t0 + 1.0 / 34.0) * bar.width(), bar.bottom()),
                         );
                         ui.painter().rect_filled(seg, 0.0, super::ui::turbo_pub(t0));
                     }
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("0").size(10.0).color(TEXT_DIM));
-                        ui.add_space(116.0);
-                        ui.label(RichText::new("100 %").size(10.0).color(TEXT_DIM));
-                    });
-                    ui.label(RichText::new("of strength used").size(10.0).color(TEXT_DIM));
+                    let x = bar.left() + (peak.min(1.0) as f32) * bar.width();
+                    ui.painter().vline(x, bar.top() - 3.0..=bar.bottom() + 3.0, Stroke::new(2.0, Color32::WHITE));
+                    ui.label(
+                        RichText::new(format!("{:.0} % of strength used (peak)", 100.0 * peak))
+                            .size(11.5)
+                            .color(TEXT_DIM),
+                    );
                 });
             });
-        // Failure marker.
+        // Failure marker at the deformed position.
         if failed
-            && let Some(p) = r.first_failure_at
-            && r.governing != Some(Governing::Buckling)
+            && let Some(f) = first
+            && let Some(model) = &self.model
+            && f.peak_node < model.mesh.nodes.len()
         {
+            let n = f.peak_node;
+            let s = self.lt.deform_scale as f64;
+            let p = [0, 1, 2].map(|c| model.mesh.nodes[n][c] + s * steps[i].u[3 * n + c] as f64);
             let aspect = rect.width() as f64 / rect.height() as f64;
             let vp = self.camera.proj(aspect, self.renderer.radius()) * self.camera.view();
             let c = vp * glam::DVec4::new(p[0], p[1], p[2], 1.0);
@@ -781,8 +881,8 @@ impl App {
                 painter.text(
                     sp + Vec2::new(20.0, -18.0),
                     Align2::LEFT_BOTTOM,
-                    "fails here",
-                    FontId::proportional(12.0),
+                    if broken { "breaks here" } else { "fails here" },
+                    FontId::proportional(13.0),
                     DANGER,
                 );
                 ui.ctx().request_repaint();
@@ -790,6 +890,22 @@ impl App {
         }
         let _ = BORDER;
     }
+}
+
+fn verdict_box(ui: &mut egui::Ui, color: Color32, verdict: &str, headline: &str, why: &str, target: &str) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.14))
+        .stroke(Stroke::new(1.0, color))
+        .corner_radius(CornerRadius::same(theme::RADIUS))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(verdict).strong().size(13.0).color(color));
+            ui.label(RichText::new(headline).size(21.0).strong().color(Color32::WHITE));
+            ui.label(RichText::new(why).size(12.5).color(TEXT));
+            ui.add_space(2.0);
+            ui.label(RichText::new(target).size(12.5).color(TEXT_DIM));
+        });
 }
 
 fn step_header(ui: &mut egui::Ui, n: usize, title: &str, done: bool) {

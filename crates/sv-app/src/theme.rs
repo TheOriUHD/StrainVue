@@ -35,6 +35,8 @@ pub const VIEW_BOTTOM: [u8; 3] = [0x1C, 0x1E, 0x22];
 pub const VIEW_FLAT: [u8; 3] = [0x26, 0x28, 0x2C];
 
 pub const RADIUS: u8 = 2;
+/// Width of the label column in property rows.
+pub const ROW_LABEL: f32 = 100.0;
 
 /// Colour for the renderer. The viewport texture is composited by egui as display
 /// values, so sRGB bytes map straight through.
@@ -81,22 +83,22 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         style.text_styles = [
-            (TextStyle::Heading, FontId::proportional(15.0)),
-            (TextStyle::Body, FontId::proportional(12.5)),
-            (TextStyle::Button, FontId::proportional(12.5)),
-            (TextStyle::Small, FontId::proportional(10.5)),
-            (TextStyle::Monospace, FontId::monospace(11.5)),
+            (TextStyle::Heading, FontId::proportional(16.0)),
+            (TextStyle::Body, FontId::proportional(13.5)),
+            (TextStyle::Button, FontId::proportional(13.5)),
+            (TextStyle::Small, FontId::proportional(11.5)),
+            (TextStyle::Monospace, FontId::monospace(12.5)),
         ]
         .into();
 
         let sp = &mut style.spacing;
-        sp.item_spacing = Vec2::new(6.0, 5.0);
-        sp.button_padding = Vec2::new(9.0, 3.0);
-        sp.interact_size = Vec2::new(40.0, 22.0);
+        sp.item_spacing = Vec2::new(6.0, 3.0);
+        sp.button_padding = Vec2::new(8.0, 3.0);
+        sp.interact_size = Vec2::new(40.0, 24.0);
         sp.indent = 12.0;
-        sp.slider_width = 150.0;
+        sp.slider_width = 140.0;
         sp.combo_width = 190.0;
-        sp.window_margin = Margin::same(10);
+        sp.window_margin = Margin::same(8);
         sp.menu_margin = Margin::same(4);
 
         let v = &mut style.visuals;
@@ -162,9 +164,9 @@ pub fn apply(ctx: &egui::Context) {
 
 /// Uppercase section header with a hairline, as used in property panels.
 pub fn section(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(10.0);
+    ui.add_space(9.0);
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(title.to_uppercase()).size(10.5).color(TEXT_DIM).strong());
+        ui.label(egui::RichText::new(title.to_uppercase()).size(11.5).color(TEXT_DIM).strong());
         let rect = ui.available_rect_before_wrap();
         let y = rect.center().y;
         ui.painter().hline(rect.left() + 4.0..=rect.right(), y, Stroke::new(1.0, BORDER));
@@ -175,8 +177,14 @@ pub fn section(ui: &mut egui::Ui, title: &str) {
 /// Two-column property row: dim label on the left, value widget on the right.
 pub fn row<R>(ui: &mut egui::Ui, label: &str, value: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(104.0, 22.0), egui::Sense::hover());
-        ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, label, FontId::proportional(12.0), TEXT_DIM);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ROW_LABEL, 24.0), egui::Sense::hover());
+        ui.painter().with_clip_rect(rect).text(
+            rect.left_center(),
+            egui::Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
         value(ui)
     })
     .inner
@@ -198,8 +206,8 @@ pub fn toggle_button(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response 
 }
 
 fn flat_button(ui: &mut egui::Ui, text: &str, on: bool, toggle: bool) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(12.5), TEXT);
-    let size = Vec2::new(galley.size().x + 16.0, 24.0);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(13.5), TEXT);
+    let size = Vec2::new(galley.size().x + 14.0, 26.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let fill = if on {
         ACCENT_DIM
@@ -210,7 +218,7 @@ fn flat_button(ui: &mut egui::Ui, text: &str, on: bool, toggle: bool) -> egui::R
     };
     ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), fill);
     let color = if on || resp.hovered() { Color32::WHITE } else { TEXT };
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, FontId::proportional(12.5), color);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, FontId::proportional(13.5), color);
     let enabled = ui.is_enabled();
     if toggle {
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, on, text));
@@ -222,9 +230,9 @@ fn flat_button(ui: &mut egui::Ui, text: &str, on: bool, toggle: bool) -> egui::R
 
 /// Filled accent button for the one primary action.
 pub fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
-    let font = FontId::proportional(12.5);
+    let font = FontId::proportional(13.5);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
-    let size = Vec2::new(galley.size().x + 28.0, 26.0);
+    let size = Vec2::new(galley.size().x + 28.0, 28.0);
     let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
     let fill = if !enabled {
@@ -244,13 +252,13 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Res
 /// Segmented control: equal-height adjacent options sharing one border.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let mut changed = false;
-    let font = FontId::proportional(12.0);
+    let font = FontId::proportional(13.0);
     let widths: Vec<f32> = options
         .iter()
-        .map(|(_, t)| ui.painter().layout_no_wrap((*t).to_owned(), font.clone(), TEXT).size().x + 18.0)
+        .map(|(_, t)| ui.painter().layout_no_wrap((*t).to_owned(), font.clone(), TEXT).size().x + 16.0)
         .collect();
     let total: f32 = widths.iter().sum();
-    let (outer, _) = ui.allocate_exact_size(Vec2::new(total, 22.0), egui::Sense::hover());
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(total, 24.0), egui::Sense::hover());
     ui.painter().rect_filled(outer, CornerRadius::same(RADIUS), BG_FIELD);
     let mut x = outer.left();
     for ((opt, label), w) in options.iter().zip(&widths) {
@@ -297,14 +305,14 @@ pub fn list_row(ui: &mut egui::Ui, selected: bool, title: &str, detail: &str, ta
         egui::pos2(rect.left() + 24.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         title,
-        FontId::proportional(12.5),
+        FontId::proportional(13.5),
         if selected { Color32::WHITE } else { TEXT },
     );
     p.text(
         egui::pos2(rect.right() - 8.0, rect.center().y),
         egui::Align2::RIGHT_CENTER,
         detail,
-        FontId::proportional(11.0),
+        FontId::proportional(12.0),
         TEXT_DIM,
     );
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, format!("{title}, {detail}")));
@@ -314,7 +322,7 @@ pub fn list_row(ui: &mut egui::Ui, selected: bool, title: &str, detail: &str, ta
 /// Text-only action ("+ Add load").
 pub fn link_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let resp =
-        ui.add(egui::Label::new(egui::RichText::new(text).color(ACCENT_HOVER).size(12.0)).sense(egui::Sense::click()));
+        ui.add(egui::Label::new(egui::RichText::new(text).color(ACCENT_HOVER).size(13.0)).sense(egui::Sense::click()));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -328,4 +336,49 @@ pub fn overlay_frame() -> egui::Frame {
         .stroke(Stroke::new(1.0, BORDER_STRONG))
         .corner_radius(CornerRadius::same(RADIUS))
         .inner_margin(Margin::symmetric(8, 6))
+}
+
+/// Document-style tab strip: the active tab is filled with the panel colour and open at
+/// the bottom, so it joins the content below; inactive tabs sit flat on the bar.
+/// Returns the index clicked.
+pub fn tab_strip(ui: &mut egui::Ui, tabs: &[(&str, bool)], active: usize) -> Option<usize> {
+    let font = FontId::proportional(13.5);
+    let h = ui.available_height();
+    let bottom = ui.max_rect().bottom();
+    let mut clicked = None;
+    for (i, (label, enabled)) in tabs.iter().enumerate() {
+        let w = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), TEXT).size().x + 32.0;
+        let sense = if *enabled { egui::Sense::click() } else { egui::Sense::hover() };
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w.max(96.0), h), sense);
+        let rect =
+            egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top() + 5.0), egui::pos2(rect.right(), bottom));
+        let on = i == active;
+        let p = ui.painter();
+        if on {
+            p.rect_filled(rect, CornerRadius::ZERO, BG_APP);
+            let s = Stroke::new(1.0, BORDER_STRONG);
+            p.vline(rect.left(), rect.y_range(), s);
+            p.vline(rect.right(), rect.y_range(), s);
+            p.hline(rect.x_range(), rect.top(), s);
+            p.hline(rect.left()..=rect.right(), rect.top(), Stroke::new(2.0, ACCENT));
+        } else if resp.hovered() && *enabled {
+            p.rect_filled(rect.shrink2(Vec2::new(1.0, 0.0)), CornerRadius::ZERO, BG_HOVER);
+        }
+        let color = if !enabled {
+            TEXT_FAINT
+        } else if on {
+            Color32::WHITE
+        } else if resp.hovered() {
+            TEXT
+        } else {
+            TEXT_DIM
+        };
+        p.text(rect.center(), egui::Align2::CENTER_CENTER, *label, font.clone(), color);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, *enabled, on, *label));
+        if resp.clicked() && *enabled && !on {
+            clicked = Some(i);
+        }
+        ui.add_space(1.0);
+    }
+    clicked
 }

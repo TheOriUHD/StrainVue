@@ -291,7 +291,72 @@ pub enum Constraint {
         /// Washer/head outer diameter (mm); default twice the hole diameter.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         washer_diameter: Option<f64>,
+        /// Tightening preload (N). Set it to model the bolt as an elastic clamp that
+        /// presses the part onto its support (the joint can then open under load);
+        /// leave it out for an ideal rigid bolt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preload: Option<f64>,
+        /// Property class: 8.8 (default), 10.9 or 12.9.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grade: Option<String>,
     },
+    /// Rests against a rigid support: pushes back but never pulls, so the part can
+    /// lift off (frictionless, compression-only contact).
+    Contact {
+        name: Option<String>,
+        #[serde(rename = "where")]
+        on: Selector,
+    },
+}
+
+impl Constraint {
+    pub fn name(&self) -> &Option<String> {
+        match self {
+            Constraint::Fixed { name, .. }
+            | Constraint::Displacement { name, .. }
+            | Constraint::Frictionless { name, .. }
+            | Constraint::Bolt { name, .. }
+            | Constraint::Contact { name, .. } => name,
+        }
+    }
+    pub fn name_mut(&mut self) -> &mut Option<String> {
+        match self {
+            Constraint::Fixed { name, .. }
+            | Constraint::Displacement { name, .. }
+            | Constraint::Frictionless { name, .. }
+            | Constraint::Bolt { name, .. }
+            | Constraint::Contact { name, .. } => name,
+        }
+    }
+    pub fn selector(&self) -> &Selector {
+        match self {
+            Constraint::Fixed { on, .. }
+            | Constraint::Displacement { on, .. }
+            | Constraint::Frictionless { on, .. }
+            | Constraint::Bolt { on, .. }
+            | Constraint::Contact { on, .. } => on,
+        }
+    }
+    pub fn selector_mut(&mut self) -> &mut Selector {
+        match self {
+            Constraint::Fixed { on, .. }
+            | Constraint::Displacement { on, .. }
+            | Constraint::Frictionless { on, .. }
+            | Constraint::Bolt { on, .. }
+            | Constraint::Contact { on, .. } => on,
+        }
+    }
+    /// Short display name of the kind.
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            Constraint::Fixed { .. } => "Fixed",
+            Constraint::Displacement { .. } => "Displacement",
+            Constraint::Frictionless { .. } => "Sliding",
+            Constraint::Bolt { preload: Some(_), .. } => "Bolt (preloaded)",
+            Constraint::Bolt { .. } => "Bolt",
+            Constraint::Contact { .. } => "Rests on",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

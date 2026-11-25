@@ -259,10 +259,10 @@ pub fn apply_bolt_load(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn plate_with_hole() -> Mesh {
+    pub(crate) fn plate_with_hole() -> Mesh {
         // 40×40×5 plate with a Ø10 hole along z (quarter-symmetric mapped mesh welded into a full ring).
         let m = sv_mesh::mapped_tet10([6, 32, 2], |q| {
             let th = std::f64::consts::TAU * q[1];

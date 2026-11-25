@@ -50,6 +50,9 @@ enum Command {
         levels: usize,
         #[arg(long)]
         json: bool,
+        /// Print every solved load step of the ramp on the first mesh.
+        #[arg(long)]
+        steps: bool,
     },
     /// Find the strongest FDM print orientation for a study.
     Orient {
@@ -130,7 +133,7 @@ fn run() -> Result<bool> {
         }
         Command::Bench { cells, devices } => bench(cells, &devices),
         Command::Orient { study, json } => orient(&study, json),
-        Command::Test { study, levels, json } => load_test(&study, levels, json),
+        Command::Test { study, levels, json, steps } => load_test(&study, levels, json, steps),
         Command::Mesh { input, size, vtu } => mesh(&input, size, vtu.as_deref()),
         Command::Init { path } => init(&path),
         Command::Materials { json } => materials(json),
@@ -257,6 +260,27 @@ fn solve(
     for f in &r.reactions {
         println!("  reaction  {:<20} [{:>10.3}, {:>10.3}, {:>10.3}] N", f.name, f.force[0], f.force[1], f.force[2]);
     }
+    for c in &s.contacts {
+        println!(
+            "  contact   {:<20} {:>5.1} % in contact, pushes [{:>10.3}, {:>10.3}, {:>10.3}] N",
+            c.name,
+            100.0 * c.in_contact,
+            c.force[0],
+            c.force[1],
+            c.force[2]
+        );
+    }
+    for b in &s.bolts {
+        println!(
+            "  bolt      {:<20} {}  preload {:.0} N, tension {:.0} N = {:.0} % of proof{}",
+            b.name,
+            b.size,
+            b.preload,
+            b.tension,
+            100.0 * b.utilisation,
+            if b.joint_open { ", JOINT OPEN" } else { "" }
+        );
+    }
     for w in &s.warnings {
         println!("  warning: {w}");
     }
@@ -379,7 +403,7 @@ fn solve_modal(
     Ok(s.pass)
 }
 
-fn load_test(path: &Path, levels: usize, json: bool) -> Result<bool> {
+fn load_test(path: &Path, levels: usize, json: bool, show_steps: bool) -> Result<bool> {
     use sv_core::loadtest::{TestLoad, TestSpec};
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let study = Study::from_toml(&text)?;
@@ -422,7 +446,35 @@ fn load_test(path: &Path, levels: usize, json: bool) -> Result<bool> {
             }
             sv_core::build_mesh(&s, base)?
         };
-        let (r, _) = sv_core::loadtest::run(&study, mesh, &spec, s0 / f)?;
+        let (r, _) = if k == 0 && show_steps && !json {
+            println!("  {:>10} {:>9} {:>9} {:>8} {:>8}  event", "load (kg)", "peak %", "contact", "PCG it", "time");
+            let (r, fields) = sv_core::loadtest::ramp(
+                &study,
+                mesh,
+                &spec,
+                s0 / f,
+                lt.target_kg,
+                &mut |st| {
+                    let bolts: String =
+                        st.bolts.iter().map(|(n, t, p)| format!("  {n} {:.0} N ({:.0} %)", t, 100.0 * t / p)).collect();
+                    println!(
+                        "  {:>10.3} {:>9.1} {:>9} {:>8} {:>7.2}s  {:?}{bolts}",
+                        st.kg,
+                        100.0 * st.peak,
+                        st.contact.map_or("-".into(), |c| format!("{:.0} %", 100.0 * c)),
+                        st.iterations,
+                        st.seconds,
+                        st.event
+                    );
+                    true
+                },
+                true,
+            )?;
+            let b = sv_core::loadtest::buckling_kg(&study, &fields, &spec)?;
+            (sv_core::loadtest::with_buckling(r, b), fields)
+        } else {
+            sv_core::loadtest::run(&study, mesh, &spec, s0 / f)?
+        };
         if !json {
             let kg = |v: Option<f64>| v.map_or("-".to_string(), |x| format!("{x:.2}"));
             println!(

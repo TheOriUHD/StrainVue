@@ -1,0 +1,39 @@
+# The L-bracket again, now with a real joint: an M6 8.8 bolt tightened to 8 kN
+# clamps the flange onto the wall, and the wall only pushes (the flange can lift
+# off). Compare with bracket.svs.toml, where the bolt and wall are rigid.
+# Units: mm, N, MPa.
+
+[study]
+name = "l-bracket-preload"
+analysis = "static"
+
+[geometry]
+type = "file"
+path = "bracket.step"
+
+[mesh]
+size = 3.0
+
+[material]
+name = "al-6061-t6"
+
+[[constraint]]
+name = "wall bolt"
+type = "bolt"
+where = { cylinder = { point = [0.0, 15.0, 40.0], direction = [1.0, 0.0, 0.0], radius = 4.0 } }
+preload = 8000.0
+grade = "8.8"
+
+[[constraint]]
+name = "wall contact"
+type = "contact"
+where = { plane = { axis = "x", value = 0.0 } }
+
+[[load]]
+name = "bolt load"
+type = "bolt"
+where = { cylinder = { point = [55.0, 15.0, 0.0], direction = [0.0, 0.0, 1.0], radius = 5.0 } }
+vector = [0.0, 0.0, -1500.0]
+
+[output]
+directory = "results/bracket-preload"

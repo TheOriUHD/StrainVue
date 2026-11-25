@@ -13,6 +13,7 @@ pub mod material;
 pub mod modal;
 pub mod solver;
 pub mod sparse;
+pub mod system;
 pub mod tet10;
 pub mod thermal;
 

@@ -3,6 +3,7 @@
 
 pub mod analyses;
 pub mod bolts;
+pub mod contact;
 pub mod loadtest;
 pub mod materials;
 pub mod orient;
@@ -243,11 +244,13 @@ pub fn prepare(study: &Study, mesh: Mesh) -> Result<Prepared> {
     let mut constraint_dofs = Vec::new();
 
     let mut bolt_list = Vec::new();
+    let support = support_nodes(study, &mesh, &boundary);
     for (i, c) in study.constraints.iter().enumerate() {
         let (name, on) = match c {
             Constraint::Fixed { name, on }
             | Constraint::Displacement { name, on, .. }
             | Constraint::Frictionless { name, on }
+            | Constraint::Contact { name, on }
             | Constraint::Bolt { name, on, .. } => (name, on),
         };
         let label = name.clone().unwrap_or_else(|| format!("constraint {}", i + 1));
@@ -255,17 +258,26 @@ pub fn prepare(study: &Study, mesh: Mesh) -> Result<Prepared> {
         if faces.is_empty() {
             bail!("{label}: selection matches no boundary faces");
         }
-        if let Constraint::Bolt { washer_diameter, .. } = c {
+        if matches!(c, Constraint::Contact { .. }) {
+            // Compression-only: handled by the contact solver; reactions reported per node.
+            let dofs = face_nodes(&faces).iter().flat_map(|n| [3 * n, 3 * n + 1, 3 * n + 2]).collect();
+            constraint_dofs.push((label, dofs));
+            continue;
+        }
+        if let Constraint::Bolt { washer_diameter, preload, .. } = c {
             let hole = bolts::fit_hole(&mesh, &faces).with_context(|| label.clone())?;
             let wd = washer_diameter.unwrap_or_else(|| bolts::default_washer(&hole));
+            if preload.is_some() {
+                // Elastic clamp: springs and contact, built by the contact module.
+                let dofs = face_nodes(&faces).iter().flat_map(|n| [3 * n, 3 * n + 1, 3 * n + 2]).collect();
+                constraint_dofs.push((label.clone(), dofs));
+                let head_at_end = bolt_head_at_end(&hole, &mesh, &boundary, wd, &support);
+                bolt_list.push(BoltInfo { name: label, hole, washer_diameter: wd, head_at_end, support: true });
+                continue;
+            }
             faces.extend(hole.washer_faces(&mesh, &boundary, wd));
-            bolt_list.push(BoltInfo {
-                name: label.clone(),
-                hole,
-                washer_diameter: wd,
-                head_at_end: true,
-                support: true,
-            });
+            let head_at_end = bolt_head_at_end(&hole, &mesh, &boundary, wd, &support);
+            bolt_list.push(BoltInfo { name: label.clone(), hole, washer_diameter: wd, head_at_end, support: true });
         }
         let nodes = face_nodes(&faces);
         let mut dofs = Vec::new();
@@ -279,6 +291,7 @@ pub fn prepare(study: &Study, mesh: Mesh) -> Result<Prepared> {
             Constraint::Frictionless { .. } => {
                 vec![(frictionless_axis(&mesh, &faces).with_context(|| label.clone())?, 0.0)]
             }
+            Constraint::Contact { .. } => unreachable!(),
         };
         if comps.is_empty() {
             bail!("{label}: displacement constraint sets no components (ux, uy, uz)");
@@ -291,7 +304,9 @@ pub fn prepare(study: &Study, mesh: Mesh) -> Result<Prepared> {
         }
         constraint_dofs.push((label, dofs));
     }
-    if dirichlet.count() == 0 {
+    if dirichlet.count() == 0
+        && !study.constraints.iter().any(|c| matches!(c, Constraint::Bolt { preload: Some(_), .. }))
+    {
         bail!("the study has no constraints; add at least one so the part cannot float away");
     }
 
@@ -425,6 +440,12 @@ pub struct Summary {
     pub threads: usize,
     pub warnings: Vec<String>,
     pub pass: bool,
+    /// Compression-only supports: how much of each is still in contact.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<contact::ContactResult>,
+    /// Preloaded bolts: tension under load against proof load.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bolts: Vec<contact::BoltResult>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -498,6 +519,19 @@ pub fn run_static_inner(study: &Study, mesh: Mesh, delta_t: Option<Vec<f64>>) ->
             .with_thermal(sv_fem::material::ThermalStrain { delta_t: dt, alpha: vec![alpha; zones] });
     }
     let field = process.field.clone();
+    if contact::is_nonlinear(study) {
+        let mut prepared = prepared;
+        let (sol, contacts, bolts_res, warnings) = contact::solve(study, &mut prepared, &field, &opts.pcg)?;
+        let (safety, interlayer) = process::nodal_safety(&prepared.mesh, &process, &sol.displacement, &sol.stress);
+        let mut summary = summarize(study, &prepared, &sol, &process, &safety, interlayer.as_deref());
+        summary.warnings.extend(warnings);
+        if bolts_res.iter().any(|b| b.utilisation > 1.0) {
+            summary.pass = false;
+        }
+        summary.contacts = contacts;
+        summary.bolts = bolts_res;
+        return Ok(RunOutput { summary, prepared, solution: sol, process, safety, interlayer });
+    }
     let sol = sv_fem::solve_linear_static_with(
         &prepared.mesh,
         &field,
@@ -729,6 +763,8 @@ pub fn summarize(
         threads: rayon::current_num_threads(),
         pass: sol.stats.converged,
         warnings,
+        contacts: Vec::new(),
+        bolts: Vec::new(),
     }
 }
 
@@ -880,6 +916,38 @@ pub(crate) fn sv_fem_add_total(mesh: &Mesh, faces: &[BoundaryFace], force: Point
     bc::add_total_force(mesh, faces, force, rhs);
 }
 
+/// Nodes of every non-bolt support face (fixed, sliding, resting): where the part sits
+/// against something.
+pub fn support_nodes(study: &Study, mesh: &Mesh, boundary: &[BoundaryFace]) -> std::collections::HashSet<usize> {
+    let mut out = std::collections::HashSet::new();
+    for c in &study.constraints {
+        if matches!(c, Constraint::Bolt { .. }) {
+            continue;
+        }
+        if let Ok(faces) = select_faces(mesh, boundary, c.selector()) {
+            out.extend(faces.iter().flat_map(|f| f.nodes.iter().map(|&n| n as usize)));
+        }
+    }
+    out
+}
+
+/// A support bolt's head sits on the hole mouth away from the support: true when that
+/// is the hole end (+axis). Without a support touching either mouth, the end.
+pub fn bolt_head_at_end(
+    hole: &bolts::Hole,
+    mesh: &Mesh,
+    boundary: &[BoundaryFace],
+    washer: f64,
+    support: &std::collections::HashSet<usize>,
+) -> bool {
+    let touches = |at_end: bool| {
+        hole.washer_faces_at(mesh, boundary, washer, at_end)
+            .iter()
+            .any(|f| f.nodes.iter().any(|&n| support.contains(&(n as usize))))
+    };
+    !touches(true) || touches(false)
+}
+
 /// Bolts of a study on a mesh without solving (for display while setting up).
 pub fn bolt_geometry(study: &Study, mesh: &Mesh) -> Vec<BoltInfo> {
     let boundary = mesh.boundary_faces();
@@ -887,16 +955,18 @@ pub fn bolt_geometry(study: &Study, mesh: &Mesh) -> Vec<BoltInfo> {
     let fit = |on: &Selector| {
         select_faces(mesh, &boundary, on).ok().filter(|f| f.len() >= 4).and_then(|f| bolts::fit_hole(mesh, &f).ok())
     };
+    let support = support_nodes(study, mesh, &boundary);
     for (i, c) in study.constraints.iter().enumerate() {
-        if let Constraint::Bolt { name, on, washer_diameter } = c
+        if let Constraint::Bolt { name, on, washer_diameter, .. } = c
             && let Some(hole) = fit(on)
         {
             let wd = washer_diameter.unwrap_or_else(|| bolts::default_washer(&hole));
+            let head_at_end = bolt_head_at_end(&hole, mesh, &boundary, wd, &support);
             out.push(BoltInfo {
                 name: name.clone().unwrap_or_else(|| format!("constraint {}", i + 1)),
                 hole,
                 washer_diameter: wd,
-                head_at_end: true,
+                head_at_end,
                 support: true,
             });
         }

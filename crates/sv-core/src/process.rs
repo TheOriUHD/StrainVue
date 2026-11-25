@@ -386,3 +386,39 @@ pub fn critical_multiplier(
         .collect();
     results.into_iter().min_by(|a, b| a.0.total_cmp(&b.0))
 }
+
+/// Utilisation of the state `u` against the failure criteria (1 = failure), with strengths
+/// scaled by `strength_scale`: per node (the worst zone at the node) and the peak.
+pub fn utilisation(
+    mesh: &Mesh,
+    model: &ProcessModel,
+    u: &[f64],
+    strength_scale: f64,
+) -> (Vec<f32>, f64, usize, FailureMode) {
+    let zs = sv_fem::error::zone_nodal_stress(mesh, &model.field, u);
+    let mut out = vec![0.0f32; mesh.nodes.len()];
+    let mut peak = (0.0, 0, FailureMode::Strength);
+    for (e, t) in mesh.tets.iter().enumerate() {
+        let zi = model.field.of_element[e] as usize;
+        let z = &model.zones[zi];
+        let zone = Zone {
+            strength_plane: z.strength_plane * strength_scale,
+            strength_axis: z.strength_axis * strength_scale,
+            ..z.clone()
+        };
+        for &n in t {
+            let s = &zs[zi][n as usize];
+            let fi = failure_index(s, &zone).max(0.0).sqrt();
+            let il = interlayer_index(s, &zone).unwrap_or(0.0);
+            let (v, mode) = if il > fi { (il, FailureMode::Delamination) } else { (fi, FailureMode::Strength) };
+            let k = n as usize;
+            if v as f32 > out[k] {
+                out[k] = v as f32;
+            }
+            if v > peak.0 {
+                peak = (v, k, mode);
+            }
+        }
+    }
+    (out, peak.0, peak.1, peak.2)
+}

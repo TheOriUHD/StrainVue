@@ -1,0 +1,36 @@
+# Load test with a real joint: the L-bracket is clamped to the wall by an M6 8.8
+# bolt tightened to 8 kN, and the wall only pushes, so the flange can peel off as
+# the hanging mass grows. Every load step is a contact solve.
+# Run: sv test examples/bracket-joint-loadtest.svs.toml   (or open it in the app)
+
+[study]
+name = "l-bracket joint load test"
+
+[geometry]
+type = "file"
+path = "bracket.step"
+
+[mesh]
+size = 3.0
+
+[material]
+name = "al-6061-t6"
+
+[[constraint]]
+name = "wall bolt"
+type = "bolt"
+where = { cylinder = { point = [0.0, 15.0, 40.0], direction = [1.0, 0.0, 0.0], radius = 4.0 } }
+preload = 8000.0
+grade = "8.8"
+
+[[constraint]]
+name = "wall contact"
+type = "contact"
+where = { plane = { axis = "x", value = 0.0 } }
+
+[load_test]
+where = { cylinder = { point = [55.0, 15.0, 0.0], direction = [0.0, 0.0, 1.0], radius = 5.0 } }
+through_bolt = true
+direction = [0.0, 0.0, -1.0]
+target_kg = 50.0
+self_weight = true

@@ -10,12 +10,7 @@ const C_LOAD: Color32 = Color32::from_rgb(0xE6, 0x8A, 0x3C);
 const C_GRAVITY: Color32 = Color32::from_rgb(0xB0, 0x86, 0xE0);
 
 fn constraint_name(c: &mut Constraint) -> &mut Option<String> {
-    match c {
-        Constraint::Fixed { name, .. }
-        | Constraint::Displacement { name, .. }
-        | Constraint::Frictionless { name, .. }
-        | Constraint::Bolt { name, .. } => name,
-    }
+    c.name_mut()
 }
 
 fn load_name(l: &mut Load) -> &mut Option<String> {
@@ -94,31 +89,6 @@ impl App {
                 self.rebuild_model(&ctx);
             }
 
-            // Centre: workspace tabs.
-            let centre = ui.max_rect().center().x;
-            let tabs_w = 270.0;
-            let here = ui.cursor().left();
-            if centre - tabs_w / 2.0 > here {
-                ui.add_space(centre - tabs_w / 2.0 - here);
-            }
-            let has = self.results.is_some() || self.modal.is_some() || self.thermal.is_some();
-            for (ws, label, enabled) in [
-                (Workspace::LoadTest, "Load Test", true),
-                (Workspace::Simulate, "Simulate", true),
-                (Workspace::Results, "Results", has),
-            ] {
-                if workspace_tab(ui, label, self.workspace == ws, enabled).clicked() && enabled && self.workspace != ws
-                {
-                    self.workspace = ws;
-                    self.show_results = ws == Workspace::Results;
-                    self.picking = false;
-                    self.lt.picking = None;
-                    self.selected = None;
-                    self.texture_dirty_restore();
-                    self.update_highlight();
-                }
-            }
-
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
                 if self.workspace == Workspace::LoadTest {
@@ -148,6 +118,41 @@ impl App {
         });
     }
 
+    /// Workspace tabs under the toolbar, with the study name on the right.
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        let has = self.results.is_some() || self.modal.is_some() || self.thermal.is_some();
+        let spaces = [Workspace::LoadTest, Workspace::Simulate, Workspace::Results];
+        let active = spaces.iter().position(|w| *w == self.workspace).unwrap_or(0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(6.0);
+            let picked = theme::tab_strip(ui, &[("Load Test", true), ("Simulate", true), ("Results", has)], active);
+            if let Some(i) = picked {
+                let ws = spaces[i];
+                self.workspace = ws;
+                self.show_results = ws == Workspace::Results;
+                self.picking = false;
+                self.lt.picking = None;
+                self.selected = None;
+                self.face_menu = None;
+                self.texture_dirty_restore();
+                self.update_highlight();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(10.0);
+                if self.dirty {
+                    ui.label(RichText::new("●").size(11.0).color(TEXT_DIM)).on_hover_text("Unsaved changes");
+                }
+                let file = self
+                    .study_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map_or_else(|| self.study.study.name.clone(), |n| n.to_string_lossy().to_string());
+                ui.label(RichText::new(file).size(13.0).color(TEXT_DIM));
+            });
+        });
+    }
+
     /// Restore the model's own displacement/scalars after leaving the load test display.
     fn texture_dirty_restore(&mut self) {
         if let Some(m) = &self.model {
@@ -162,7 +167,7 @@ impl App {
                 self.upload_results();
             }
         }
-        self.lt.uploaded = false;
+        self.lt.uploaded = None;
     }
 
     // ---------- model browser (left) ----------
@@ -271,137 +276,8 @@ impl App {
             }
         });
 
-        theme::section(ui, "Material");
-        let current = self.study.material.name.clone().unwrap_or_else(|| "custom".into());
-        let current_name = sv_core::materials::find(&current).map_or("Custom".to_string(), |m| m.name.to_string());
-        egui::ComboBox::from_id_salt("material").selected_text(current_name).width(ui.available_width() - 4.0).show_ui(
-            ui,
-            |ui| {
-                let mut last_cat = "";
-                for m in sv_core::materials::LIBRARY {
-                    if m.category != last_cat {
-                        last_cat = m.category;
-                        ui.label(RichText::new(m.category.to_uppercase()).size(10.0).color(TEXT_FAINT));
-                    }
-                    if ui.selectable_label(current == m.id, m.name).clicked() {
-                        self.study.material = MaterialSpec {
-                            name: Some(m.id.into()),
-                            youngs: None,
-                            poisson: None,
-                            yield_strength: None,
-                            ultimate: None,
-                            density: None,
-                            youngs_z: None,
-                            strength_z: None,
-                            conductivity: None,
-                            expansion: None,
-                        };
-                        let kind = match m.process {
-                            "fdm" => ProcessKind::Fdm,
-                            "sla" => ProcessKind::Sla,
-                            "sls" => ProcessKind::Sls,
-                            "casting" => ProcessKind::Casting,
-                            _ => ProcessKind::Cnc,
-                        };
-                        self.study.process.get_or_insert_with(Default::default).kind = kind;
-                        self.dirty = true;
-                    }
-                }
-                ui.separator();
-                if ui.selectable_label(current == "custom", "Custom…").clicked() {
-                    let r = sv_core::resolve_material(&self.study.material).ok();
-                    self.study.material = MaterialSpec {
-                        name: None,
-                        youngs: Some(r.as_ref().map_or(200_000.0, |m| m.youngs)),
-                        poisson: Some(r.as_ref().map_or(0.3, |m| m.poisson)),
-                        yield_strength: r.as_ref().and_then(|m| m.yield_strength),
-                        ultimate: r.as_ref().and_then(|m| m.ultimate),
-                        density: r.as_ref().and_then(|m| m.density),
-                        youngs_z: r.as_ref().and_then(|m| m.youngs_z),
-                        strength_z: r.as_ref().and_then(|m| m.strength_z),
-                        conductivity: r.as_ref().and_then(|m| m.conductivity),
-                        expansion: r.as_ref().and_then(|m| m.expansion),
-                    };
-                    self.dirty = true;
-                }
-            },
-        );
-        if self.study.material.name.is_none() {
-            let m = &mut self.study.material;
-            let mut dirty = false;
-            for (label, v, suffix, speed) in [
-                ("Young's modulus", &mut m.youngs, " MPa", 100.0),
-                ("Poisson's ratio", &mut m.poisson, "", 0.001),
-                ("Yield strength", &mut m.yield_strength, " MPa", 1.0),
-                ("Density", &mut m.density, " t/mm³", 1e-10),
-            ] {
-                theme::row(ui, label, |ui| {
-                    let mut x = v.unwrap_or(0.0);
-                    if ui.add(egui::DragValue::new(&mut x).speed(speed).suffix(suffix)).changed() {
-                        *v = Some(x);
-                        dirty = true;
-                    }
-                });
-            }
-            self.dirty |= dirty;
-        } else if let Ok(m) = sv_core::resolve_material(&self.study.material) {
-            theme::row(ui, "Stiffness", |ui| {
-                let z = m.youngs_z.map_or(String::new(), |z| format!(" / {z:.0} Z"));
-                ui.label(theme::value_text(format!("E {:.0}{z} MPa", m.youngs)))
-            });
-            theme::row(ui, "Strength", |ui| {
-                let s = m.yield_strength.map_or("—".to_string(), |v| format!("{v:.0}"));
-                let z = m.strength_z.map_or(String::new(), |z| format!(" / {z:.0} Z"));
-                ui.label(theme::value_text(format!("{s}{z} MPa")))
-            });
-        }
-
-        theme::section(ui, "Manufacturing");
-        let p = self.study.process.get_or_insert_with(Default::default);
-        let mut dirty = false;
-        egui::ComboBox::from_id_salt("process")
-            .selected_text(p.kind.label())
-            .width(ui.available_width() - 4.0)
-            .show_ui(ui, |ui| {
-                for k in ProcessKind::ALL {
-                    dirty |= ui.selectable_value(&mut p.kind, k, k.label()).changed();
-                }
-            });
-        match p.kind {
-            ProcessKind::Fdm => {
-                theme::row(ui, "Build direction", |ui| {
-                    let mut d = p.build_direction;
-                    if theme::segmented(
-                        ui,
-                        &mut d,
-                        &[([1.0, 0.0, 0.0], "X"), ([0.0, 1.0, 0.0], "Y"), ([0.0, 0.0, 1.0], "Z")],
-                    ) {
-                        p.build_direction = d;
-                        dirty = true;
-                    }
-                });
-                theme::row(ui, "Infill", |ui| {
-                    let mut pct = p.infill_density * 100.0;
-                    if ui.add(egui::DragValue::new(&mut pct).range(5.0..=100.0).speed(0.5).suffix(" %")).changed() {
-                        p.infill_density = pct / 100.0;
-                        dirty = true;
-                    }
-                });
-                theme::row(ui, "Wall thickness", |ui| {
-                    dirty |= ui
-                        .add(egui::DragValue::new(&mut p.wall_thickness).range(0.0..=50.0).speed(0.05).suffix(" mm"))
-                        .changed();
-                });
-            }
-            ProcessKind::Casting => {
-                theme::row(ui, "Casting quality", |ui| {
-                    dirty |=
-                        ui.add(egui::DragValue::new(&mut p.casting_quality).range(0.3..=1.0).speed(0.01)).changed();
-                });
-            }
-            _ => {}
-        }
-        self.dirty |= dirty;
+        theme::section(ui, "Manufacturing & material");
+        self.material_picker(ui);
 
         let mut clicked = None;
         if self.study.study.analysis == Analysis::Thermal {
@@ -447,12 +323,7 @@ impl App {
             let item = Item::Constraint(i);
             let info = self.selection_info(item);
             let c = &mut self.study.constraints[i];
-            let kind = match c {
-                Constraint::Fixed { .. } => "Fixed",
-                Constraint::Displacement { .. } => "Displacement",
-                Constraint::Frictionless { .. } => "Frictionless",
-                Constraint::Bolt { .. } => "Bolted",
-            };
+            let kind = c.kind_label();
             let title = constraint_name(c).clone().unwrap_or_else(|| kind.to_string());
             if theme::list_row(ui, self.selected == Some(item), &title, &info, C_CONSTRAINT).clicked() {
                 clicked = Some(item);
@@ -539,7 +410,7 @@ impl App {
         }
     }
 
-    fn item_editor(&mut self, ui: &mut egui::Ui, item: Item) {
+    pub(super) fn item_editor(&mut self, ui: &mut egui::Ui, item: Item) {
         ui.add_space(8.0);
         let mut delete = false;
         match item {
@@ -558,25 +429,32 @@ impl App {
                         self.dirty = true;
                     }
                 });
-                let on = match c {
-                    Constraint::Fixed { on, .. }
-                    | Constraint::Displacement { on, .. }
-                    | Constraint::Frictionless { on, .. }
-                    | Constraint::Bolt { on, .. } => on.clone(),
-                };
+                let on = c.selector().clone();
                 let nm = constraint_name(c).clone();
                 let mut kind = match c {
                     Constraint::Fixed { .. } => 0,
                     Constraint::Frictionless { .. } => 1,
                     Constraint::Displacement { .. } => 2,
                     Constraint::Bolt { .. } => 3,
+                    Constraint::Contact { .. } => 4,
                 };
                 theme::row(ui, "Type", |ui| {
-                    if theme::segmented(ui, &mut kind, &[(0, "Fixed"), (3, "Bolted"), (1, "Sliding"), (2, "Move")]) {
+                    if theme::segmented(
+                        ui,
+                        &mut kind,
+                        &[(0, "Fixed"), (3, "Bolt"), (4, "Rests on"), (1, "Sliding"), (2, "Move")],
+                    ) {
                         *c = match kind {
                             0 => Constraint::Fixed { name: nm.clone(), on: on.clone() },
                             1 => Constraint::Frictionless { name: nm.clone(), on: on.clone() },
-                            3 => Constraint::Bolt { name: nm.clone(), on: on.clone(), washer_diameter: None },
+                            3 => Constraint::Bolt {
+                                name: nm.clone(),
+                                on: on.clone(),
+                                washer_diameter: None,
+                                preload: None,
+                                grade: None,
+                            },
+                            4 => Constraint::Contact { name: nm.clone(), on: on.clone() },
                             _ => Constraint::Displacement {
                                 name: nm.clone(),
                                 on: on.clone(),
@@ -588,6 +466,38 @@ impl App {
                         self.dirty = true;
                     }
                 });
+                if let Constraint::Bolt { preload, grade, .. } = c {
+                    theme::row(ui, "Preload", |ui| {
+                        let mut on = preload.is_some();
+                        if ui
+                            .checkbox(&mut on, "")
+                            .on_hover_text("Model the tightening force; the joint can open")
+                            .changed()
+                        {
+                            *preload = on.then_some(10_000.0);
+                            self.dirty = true;
+                        }
+                        if let Some(p) = preload {
+                            self.dirty |=
+                                ui.add(egui::DragValue::new(p).range(0.0..=1e6).speed(50.0).suffix(" N")).changed();
+                        } else {
+                            ui.label(RichText::new("rigid").color(TEXT_FAINT));
+                        }
+                    });
+                    if preload.is_some() {
+                        theme::row(ui, "Grade", |ui| {
+                            let mut g = match grade.as_deref() {
+                                Some("10.9") => 1,
+                                Some("12.9") => 2,
+                                _ => 0,
+                            };
+                            if theme::segmented(ui, &mut g, &[(0, "8.8"), (1, "10.9"), (2, "12.9")]) {
+                                *grade = Some(["8.8", "10.9", "12.9"][g].into());
+                                self.dirty = true;
+                            }
+                        });
+                    }
+                }
                 if let Constraint::Bolt { washer_diameter, .. } = c {
                     theme::row(ui, "Washer Ø", |ui| {
                         let mut auto = washer_diameter.is_none();
@@ -625,8 +535,14 @@ impl App {
                     Constraint::Displacement { .. } => {
                         "Prescribed displacement components; unchecked components are free."
                     }
-                    Constraint::Bolt { .. } => {
+                    Constraint::Bolt { preload: None, .. } => {
                         "Bolted to a rigid support: select the hole. The hole wall and the washer rings around it at both ends are held, like a tightened bolt."
+                    }
+                    Constraint::Bolt { .. } => {
+                        "Preloaded bolt: an elastic bolt clamps the part onto its support with the preload. Under load the joint can open, and the bolt tension is checked against the grade's proof load."
+                    }
+                    Constraint::Contact { .. } => {
+                        "Rests against a rigid support: it pushes back but never pulls, so the faces can lift off. Add a fixed face or a bolt to stop sliding."
                     }
                 };
                 ui.label(RichText::new(hint).size(11.5).color(TEXT_DIM));
@@ -1177,6 +1093,7 @@ impl App {
         }
 
         // Picking.
+        let mut close_menu = false;
         if response.clicked()
             && let (Some(pos), Some(model)) = (response.interact_pointer_pos(), &self.model)
         {
@@ -1186,7 +1103,11 @@ impl App {
             ];
             let aspect = rect.width() as f64 / rect.height() as f64;
             let (o, d) = self.camera.ray(ndc, aspect, self.renderer.radius());
-            if let Some((tri, _, u, v)) = model.surface.pick(o, d) {
+            let hit = model.surface.pick(o, d);
+            if hit.is_none() && self.face_menu.is_some() {
+                close_menu = true;
+            }
+            if let Some((tri, _, u, v)) = hit {
                 let region = model.surface.region_names[model.surface.triangle_region[tri] as usize].clone();
                 if self.lt.picking.is_some() {
                     if let Some(i) = self.lt.load_faces.iter().position(|r| *r == region) {
@@ -1194,14 +1115,17 @@ impl App {
                     } else {
                         self.lt.load_faces.push(region);
                     }
-                    self.lt.fields = None;
-                    self.lt.levels.clear();
+                    self.lt.reset();
                     self.update_highlight();
                 } else if self.picking && self.selected.is_some() {
                     self.toggle_region(region);
                     if self.workspace == Workspace::LoadTest {
-                        self.lt.fields = None;
-                        self.lt.levels.clear();
+                        self.lt.reset();
+                    }
+                } else if !self.show_results {
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    if !(ui.input(|i| i.modifiers.shift) && self.face_menu_toggle(region.clone())) {
+                        self.open_face_menu(region, pos, frame);
                     }
                 } else {
                     let t = model.surface.triangles[tri];
@@ -1227,11 +1151,17 @@ impl App {
             }
         }
 
+        if close_menu {
+            self.face_menu = None;
+            self.selected = None;
+            self.update_highlight();
+        }
+
         // Animation.
         let auto = self.auto_deform();
         let mut deform = if self.show_results { auto * self.deform_mult } else { 0.0 };
         if self.workspace == Workspace::LoadTest {
-            deform = if self.lt.fields.is_some() { self.lt.deform_scale } else { 0.0 };
+            deform = if self.lt.live() { self.lt.deform_scale } else { 0.0 };
         }
         if self.animate && self.show_results {
             self.anim_phase = (self.anim_phase + ui.input(|i| i.stable_dt) as f64 / 1.6).fract();
@@ -1243,11 +1173,11 @@ impl App {
         if self.scene_results != Some(self.show_results) || self.scene_workspace != Some(self.workspace) {
             self.update_highlight();
         }
-        let lt_live = self.workspace == Workspace::LoadTest && self.lt.fields.is_some();
+        let lt_live = self.workspace == Workspace::LoadTest && self.lt.live();
         if lt_live {
             let dt = ui.input(|i| i.stable_dt) as f64;
             self.lt_frame(dt);
-            if self.lt.playing {
+            if self.lt.playing || self.lt.job.is_some() || (self.lt.show_kg - self.lt.last_kg_pub()).abs() > 1e-9 {
                 ui.ctx().request_repaint();
             }
         }
@@ -1261,7 +1191,7 @@ impl App {
         let params = ViewParams {
             camera: self.camera,
             deform_scale: deform,
-            color: if self.workspace == Workspace::LoadTest && self.lt.fields.is_some() {
+            color: if self.workspace == Workspace::LoadTest && self.lt.live() {
                 ColorMode::Contour { min: 0.0, max: 1.0, bands: 10 }
             } else if self.show_results && self.field_values.is_some() {
                 ColorMode::Contour { min: lo as f32, max: hi as f32, bands: self.bands }
@@ -1316,6 +1246,7 @@ impl App {
             self.legend(ui, rect, lo, hi);
         }
         self.view_tools(ui, rect);
+        self.face_menu_ui(ui, rect);
         if (self.picking && self.selected.is_some()) || self.lt.picking.is_some() {
             self.picking_banner(ui, rect);
         }
@@ -1325,7 +1256,11 @@ impl App {
         let hint = if self.picking || self.lt.picking.is_some() {
             "Click faces to add or remove · Esc to finish"
         } else {
-            "Drag to orbit · Right-drag to pan · Scroll to zoom · F to fit · Click to probe"
+            if self.show_results {
+                "Drag to orbit · Right-drag to pan · Scroll to zoom · F to fit · Click to probe"
+            } else {
+                "Click a face to set it up · Drag to orbit · Right-drag to pan · Scroll to zoom · F to fit"
+            }
         };
         ui.painter().text(
             rect.center_bottom() + Vec2::new(0.0, -10.0),
@@ -1486,12 +1421,7 @@ impl App {
 
     fn picking_banner(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let name = self.selected.map(|i| match i {
-            Item::Constraint(k) => self.study.constraints.get(k).and_then(|c| match c {
-                Constraint::Fixed { name, .. }
-                | Constraint::Displacement { name, .. }
-                | Constraint::Frictionless { name, .. }
-                | Constraint::Bolt { name, .. } => name.clone(),
-            }),
+            Item::Constraint(k) => self.study.constraints.get(k).and_then(|c| c.name().clone()),
             Item::Load(k) => self.study.loads.get(k).and_then(|l| match l {
                 Load::Force { name, .. }
                 | Load::Traction { name, .. }
@@ -1632,35 +1562,6 @@ impl App {
 }
 
 /// Workspace tab: text with an accent underline when active.
-fn workspace_tab(ui: &mut egui::Ui, text: &str, active: bool, enabled: bool) -> egui::Response {
-    let font = FontId::proportional(13.0);
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), TEXT);
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(galley.size().x + 26.0, 40.0),
-        if enabled { Sense::click() } else { Sense::hover() },
-    );
-    let color = if !enabled {
-        TEXT_FAINT
-    } else if active || resp.hovered() {
-        Color32::WHITE
-    } else {
-        TEXT_DIM
-    };
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, font, color);
-    if active {
-        ui.painter().rect_filled(
-            Rect::from_min_max(
-                Pos2::new(rect.left() + 8.0, rect.bottom() - 2.0),
-                Pos2::new(rect.right() - 8.0, rect.bottom()),
-            ),
-            CornerRadius::ZERO,
-            theme::ACCENT,
-        );
-    }
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, enabled, active, text));
-    resp
-}
-
 pub(super) fn turbo_pub(x: f32) -> Color32 {
     turbo(x)
 }
@@ -1749,16 +1650,17 @@ impl eframe::App for App {
             self.save(false);
         }
         let bar = |fill| egui::Frame::new().fill(fill).inner_margin(Margin::symmetric(10, 0));
-        egui::Panel::top("top_bar")
-            .exact_size(40.0)
-            .frame(bar(BG_BAR).stroke(Stroke::new(1.0, BORDER)))
-            .show(ui, |ui| self.top_bar(ui));
+        egui::Panel::top("top_bar").exact_size(38.0).frame(bar(BG_BAR)).show(ui, |ui| self.top_bar(ui));
+        egui::Panel::top("tab_bar")
+            .exact_size(32.0)
+            .frame(egui::Frame::new().fill(BG_BAR).stroke(Stroke::new(1.0, theme::BORDER_STRONG)))
+            .show(ui, |ui| self.tab_bar(ui));
         egui::Panel::bottom("status_bar").exact_size(24.0).frame(bar(BG_BAR)).show(ui, |ui| self.status_bar(ui));
         let side = egui::Frame::new()
             .fill(theme::BG_APP)
-            .inner_margin(Margin::symmetric(12, 0))
+            .inner_margin(Margin::symmetric(10, 0))
             .stroke(Stroke::new(1.0, BORDER));
-        egui::Panel::left("browser").resizable(true).default_size(290.0).size_range(240.0..=420.0).frame(side).show(
+        egui::Panel::left("browser").resizable(true).default_size(300.0).size_range(250.0..=440.0).frame(side).show(
             ui,
             |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1766,7 +1668,7 @@ impl eframe::App for App {
                 });
             },
         );
-        egui::Panel::right("inspector").resizable(true).default_size(300.0).size_range(250.0..=440.0).frame(side).show(
+        egui::Panel::right("inspector").resizable(true).default_size(310.0).size_range(260.0..=460.0).frame(side).show(
             ui,
             |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {

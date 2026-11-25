@@ -1,6 +1,8 @@
 //! Application state and logic. Layout and drawing live in `app/ui.rs`.
 
+mod facemenu;
 mod loadtest;
+mod material;
 mod ui;
 
 use crate::fields::Field;
@@ -9,7 +11,7 @@ use eframe::{egui_wgpu, wgpu};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use sv_core::study::{Analysis, Constraint, Geometry, Load, MaterialSpec, ProcessKind, Selector, Study};
+use sv_core::study::{Analysis, Constraint, Geometry, Load, Selector, Study};
 use sv_core::{ModalOutput, RunOutput, select_faces};
 use sv_mesh::Mesh;
 use sv_render::camera::Camera;
@@ -39,6 +41,23 @@ enum Item {
     Load(usize),
     /// Thermal boundary condition.
     Thermal(usize),
+}
+
+/// The popup opened by clicking a face: what was clicked and where.
+#[derive(Clone)]
+struct FaceMenu {
+    /// Faces it acts on (one face, or every face of a hole).
+    groups: Vec<String>,
+    /// Index into `Model::holes` when the face belongs to a round hole.
+    hole: Option<usize>,
+    /// Screen position of the click.
+    pos: egui::Pos2,
+    /// Item created from the menu, now edited in place.
+    editing: Option<Item>,
+    /// The load test's load was set here.
+    lt_load: bool,
+    /// Frame the menu opened (so the opening click does not close it).
+    opened: u64,
 }
 
 /// Top-level workspaces.
@@ -100,6 +119,9 @@ pub struct App {
     clip_flip: bool,
     cap_key: Option<(ClipAxis, u32, bool, Field, bool)>,
     probe: Option<String>,
+    material_query: String,
+    /// Action popup for a clicked face.
+    face_menu: Option<FaceMenu>,
     status: String,
     error: Option<String>,
     /// Grid environment (ground grid, gradient backdrop) vs free space.
@@ -177,6 +199,8 @@ impl App {
             clip_flip: false,
             cap_key: None,
             probe: None,
+            material_query: String::new(),
+            face_menu: None,
             status: "Ready".into(),
             error: None,
             show_grid: true,
@@ -538,7 +562,7 @@ impl App {
             }
         };
         let mut glyphs: Vec<sv_render::glyph::Glyph> = Vec::new();
-        let lt_live = self.workspace == Workspace::LoadTest && self.lt.fields.is_some();
+        let lt_live = self.workspace == Workspace::LoadTest && self.lt.live();
         if self.workspace == Workspace::LoadTest && !lt_live {
             for i in 0..self.study.constraints.len() {
                 if let Some(sel) = self.selector_of(Item::Constraint(i)) {
@@ -570,7 +594,7 @@ impl App {
                         true,
                     ));
                 }
-                if !faces.is_empty() && self.lt.fields.is_none() {
+                if !faces.is_empty() && !self.lt.live() {
                     let (mut c, mut area) = ([0.0; 3], 0.0);
                     for f in &faces {
                         let p = [0, 1, 2].map(|i| model.mesh.nodes[f.nodes[i] as usize]);
@@ -611,6 +635,9 @@ impl App {
                 tint(&sel, 1.0, &mut h);
             }
             glyphs.extend(self.load_arrows(model));
+        }
+        if !in_results && let Some(m) = self.face_menu.as_ref().filter(|m| m.editing.is_none() && !m.lt_load) {
+            tint(&Selector::Groups(m.groups.clone()), 1.0, &mut h);
         }
         let study_bolts = if self.workspace == Workspace::LoadTest {
             let mut s = self.study.clone();
@@ -684,12 +711,7 @@ impl App {
 
     fn selector_of(&self, item: Item) -> Option<&Selector> {
         match item {
-            Item::Constraint(i) => self.study.constraints.get(i).map(|c| match c {
-                Constraint::Fixed { on, .. }
-                | Constraint::Displacement { on, .. }
-                | Constraint::Frictionless { on, .. }
-                | Constraint::Bolt { on, .. } => on,
-            }),
+            Item::Constraint(i) => self.study.constraints.get(i).map(|c| c.selector()),
             Item::Load(i) => self.study.loads.get(i).and_then(|l| match l {
                 Load::Force { on, .. }
                 | Load::Traction { on, .. }
@@ -707,12 +729,7 @@ impl App {
 
     fn selector_of_mut(&mut self, item: Item) -> Option<&mut Selector> {
         match item {
-            Item::Constraint(i) => self.study.constraints.get_mut(i).map(|c| match c {
-                Constraint::Fixed { on, .. }
-                | Constraint::Displacement { on, .. }
-                | Constraint::Frictionless { on, .. }
-                | Constraint::Bolt { on, .. } => on,
-            }),
+            Item::Constraint(i) => self.study.constraints.get_mut(i).map(|c| c.selector_mut()),
             Item::Load(i) => self.study.loads.get_mut(i).and_then(|l| match l {
                 Load::Force { on, .. }
                 | Load::Traction { on, .. }

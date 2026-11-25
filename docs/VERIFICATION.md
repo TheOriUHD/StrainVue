@@ -74,6 +74,17 @@ Notes:
 | Hole detection on bracket.step | Ø8 and Ø10 holes | Both found |
 | Load test, steel cantilever 100×10×10 | Beam theory first yield 62.9 kg (root stress M·c/I) | First yield just below that (the 3D clamp adds stress); break / yield = UTS / yield exactly; buckling irrelevant |
 | Load test, bracket (`sv test`) | Earlier static solve: 1500 N, SF 1.175 → 179.7 kg | 179.7, 177.1 and 174.9 kg on 52k, 101k and 246k DOF |
+| Live ramp vs direct answer, steel cantilever | Linear: the stepped ramp must land on the one-solve failure load | Within 0.1 %, monotonic steps, one first-failure and one break event |
+
+### Contact and bolt preload
+
+| Test | Reference | Result |
+|---|---|---|
+| Block on a frictionless floor, pressed at one end and pulled at the other | Equilibrium; the pulled end must lift off | Partial contact, pulled end lifts, net reaction 75 N to 1e-3 |
+| Plate on the floor, pinned at one edge, pulled up at the other | Contact must only push | Under 20 % of the floor stays in contact; the floor force is never tensile |
+| Preloaded bolt joint (M8 8.8, 10 kN) in a plate on the floor | Joint diagram: tension = preload at rest; below separation the bolt sees only part of the load; well past it, tension ≥ the load | 10 000 N at rest (1e-6). Floor carries the clamp force (1e-3). With 4 kN, tension is between 10 and 14 kN. With 30 kN the joint opens and tension is 30–39 kN. Equilibrium 1e-6 throughout |
+| Bracket joint (`bracket-preload.svs.toml`) | M6 8.8 at 8 kN, wall contact | Tension 8.37 kN (69 % of proof), 29 % of the flange face in contact, equilibrium 9e-11, 11 s on 52k DOF |
+| Bracket joint load test | Rigid-bolt model: 179.7 kg | 173.1 kg (52k DOF), 172.0 kg (101k DOF): the elastic joint carries slightly less |
 
 ## 3. Accelerator consistency
 

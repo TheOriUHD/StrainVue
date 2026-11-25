@@ -108,8 +108,18 @@ infill_density = 0.2
 wall_thickness = 1.6
 
 [[constraint]]
-type = "fixed"               # fixed | frictionless | displacement (ux/uy/uz)
+type = "fixed"               # fixed | frictionless | displacement (ux/uy/uz) | contact | bolt
 where = { plane = { axis = "x", value = 0.0 } }
+
+[[constraint]]
+type = "contact"             # rests against a rigid support: pushes, never pulls (can lift off)
+where = { plane = { axis = "z", value = 0.0 } }
+
+[[constraint]]
+type = "bolt"                # bolt through a hole into a rigid support
+where = { cylinder = { point = [0, 15, 40], direction = [1, 0, 0], radius = 4 } }
+preload = 8000.0             # N; optional: models an elastic, tightened bolt (else rigid)
+grade = "8.8"                # 8.8 | 10.9 | 12.9: tension is checked against the proof load
 
 [[load]]
 type = "force"               # force (N) | traction (MPa) | pressure (MPa) | gravity (mm/s²)
@@ -174,15 +184,16 @@ The VTU files open in ParaView.
 
 Read these before trusting a number:
 
-- **Analysis types:** linear static, modal, linear buckling and steady thermal. Contact, plasticity, transient thermal, fatigue and explicit dynamics are on the roadmap in PLAN.md.
+- **Analysis types:** linear static (with frictionless compression-only contact against rigid supports and preloaded bolts), modal, linear buckling and steady thermal. Part-to-part contact, friction, plasticity, transient thermal, fatigue and explicit dynamics are on the roadmap in PLAN.md.
 - **Load test assumptions:**
-  - The model is linear elastic.
+  - The material is linear elastic. The load is raised in real solved steps; contact and bolt preload are solved at every step.
   - "Breaks" scales first yield by UTS/yield; ductile metals really carry more.
   - Buckling ignores the part's own weight.
 - **Supports:**
   - Supports are ideal.
-  - Frictionless supports are two-sided: they also stop the part lifting off.
-  - Bolts are modelled by their effect on the part (no contact or preload).
+  - Frictionless (sliding) supports are two-sided: they also stop the part lifting off. Use `contact` for a face that can lift off.
+  - Contact is a penalty method (stiffness 20× the local nodal stiffness): penetration is a few percent of the local deformation. It is frictionless; with contact only, add a fixed face or a bolt so the part cannot slide.
+  - A bolt without `preload` is rigid. With `preload` it is an axial spring (E·A_s/grip, ISO stress area of the largest coarse thread that fits the hole) with a light tangential restraint standing in for clamp friction; bearing in the hole and the clamped face are compression-only. Bolt bending is not modelled.
 - **FDM model:**
   - The infill homogenisation (stiffness and strength × ρ^1.5) and the default Z/XY ratios are documented estimates.
   - Printed-part safety factors depend on how well the mesh resolves the walls. Use `mesh.size` at or below the wall thickness and compare designs at the same mesh.
