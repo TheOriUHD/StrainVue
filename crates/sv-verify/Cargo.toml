@@ -11,3 +11,6 @@ sv-mesh.workspace = true
 sv-fem.workspace = true
 serde.workspace = true
 rayon.workspace = true
+
+[lints]
+workspace = true

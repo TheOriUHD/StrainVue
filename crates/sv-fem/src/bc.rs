@@ -163,3 +163,19 @@ pub fn add_pressure(mesh: &Mesh, faces: &[BoundaryFace], p: f64, rhs: &mut [f64]
         }
     }
 }
+
+/// Add a body force density `b` (force per volume, e.g. ρ·g) over all elements.
+pub fn add_body_force(mesh: &Mesh, b: Point, rhs: &mut [f64]) {
+    for e in 0..mesh.tets.len() {
+        let x = mesh.element_coords(e);
+        for (p, w) in crate::tet10::GAUSS4 {
+            let det = crate::tet10::gradients(&x, p).1;
+            let n = crate::tet10::shape(p);
+            for (a, &node) in mesh.tets[e].iter().enumerate() {
+                for c in 0..3 {
+                    rhs[3 * node as usize + c] += n[a] * b[c] * w * det;
+                }
+            }
+        }
+    }
+}

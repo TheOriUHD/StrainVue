@@ -1,14 +1,15 @@
 //! `sv`: the StrainVue command-line interface.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use sv_core::study::Study;
 use sv_io::vtu::{PointField, write_vtu};
-use sv_verify::{Cantilever, CaseReport};
+use sv_verify::{Cantilever, CaseOutput, CaseReport};
 
 #[derive(Parser)]
-#[command(name = "sv", version, about = "StrainVue: local structural simulation")]
+#[command(name = "sv", version, about = "StrainVue: local structural simulation", long_about = None)]
 struct Cli {
     /// Worker threads (default: all logical cores).
     #[arg(long, global = true)]
@@ -19,20 +20,56 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List compute devices available to StrainVue.
+    /// Solve a study file (.svs.toml) and write results.
+    Solve {
+        study: PathBuf,
+        /// Print the JSON summary to stdout instead of the table.
+        #[arg(long)]
+        json: bool,
+        /// Override the output directory.
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+        /// Exit with status 1 if the minimum safety factor is below this.
+        #[arg(long)]
+        min_safety_factor: Option<f64>,
+    },
+    /// Mesh a CAD/STL/MSH file and report mesh statistics (optionally export VTU).
+    Mesh {
+        input: PathBuf,
+        /// Maximum element size (mm); 0 = automatic.
+        #[arg(long, default_value_t = 0.0)]
+        size: f64,
+        /// Write the mesh as VTU for inspection.
+        #[arg(long)]
+        vtu: Option<PathBuf>,
+    },
+    /// Write a commented example study file.
+    Init {
+        #[arg(default_value = "example.svs.toml")]
+        path: PathBuf,
+    },
+    /// List the built-in material library.
+    Materials {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List compute devices and external tools available to StrainVue.
     Devices,
-    /// Run verification cases against analytical solutions.
+    /// Run verification cases against analytical and NAFEMS reference solutions.
     Verify {
         /// Output directory for VTU results and JSON reports.
         #[arg(long, default_value = "out")]
         out: PathBuf,
-        /// Cells along the cantilever length (cross-section uses length/10).
-        #[arg(long, default_value_t = 40)]
-        cells: usize,
-        /// Also run a mesh refinement study.
+        /// Run only this case (cantilever, lame_cylinder, kirsch_plate_hole, nafems_le1).
+        #[arg(long)]
+        case: Option<String>,
+        /// Also run a cantilever mesh refinement study.
         #[arg(long)]
         convergence: bool,
-        /// Print the JSON report to stdout instead of the table.
+        /// Multiply case mesh resolution by this factor.
+        #[arg(long, default_value_t = 1)]
+        refine: usize,
+        /// Print JSON reports to stdout instead of tables.
         #[arg(long)]
         json: bool,
     },
@@ -55,108 +92,302 @@ fn run() -> Result<bool> {
         rayon::ThreadPoolBuilder::new().num_threads(n).build_global().context("configuring thread pool")?;
     }
     match cli.command {
-        Command::Devices => {
-            println!("backend   device                          threads  fp64");
-            println!(
-                "cpu       {:<32}{:>7}  native",
-                format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
-                rayon::current_num_threads()
-            );
-            println!("\nGPU backends (Metal, CUDA, HIP, SYCL, Vulkan) arrive in Phase 4.");
-            Ok(true)
-        }
-        Command::Verify { out, cells, convergence, json } => verify(&out, cells, convergence, json),
+        Command::Solve { study, json, out, min_safety_factor } => solve(&study, json, out, min_safety_factor),
+        Command::Mesh { input, size, vtu } => mesh(&input, size, vtu.as_deref()),
+        Command::Init { path } => init(&path),
+        Command::Materials { json } => materials(json),
+        Command::Devices => devices(),
+        Command::Verify { out, case, convergence, refine, json } => verify(&out, case.as_deref(), convergence, refine, json),
     }
 }
 
-fn verify(out: &Path, cells: usize, convergence: bool, json: bool) -> Result<bool> {
-    std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    let section = (cells / 10).max(1);
-    let case = Cantilever { cells: [cells, section, section], ..Default::default() };
-    let (report, mesh, sol) = case.run();
+fn solve(path: &Path, json: bool, out: Option<PathBuf>, min_sf: Option<f64>) -> Result<bool> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let study = Study::from_toml(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let base = path.parent().unwrap_or(Path::new("."));
+    let run = sv_core::run_static(&study, base)?;
+    let out_dir = out.unwrap_or_else(|| base.join(&study.output.directory));
+    let mut written = Vec::new();
+    if study.output.vtu {
+        written = sv_core::write_outputs(&out_dir, &run)?;
+    }
+    std::fs::create_dir_all(&out_dir)?;
+    let summary_path = out_dir.join("summary.json");
+    std::fs::write(&summary_path, serde_json::to_string_pretty(&run.summary)?)?;
+    written.push(summary_path);
 
-    let vtu = out.join("cantilever.vtu");
+    let s = &run.summary;
+    let mut pass = s.pass;
+    if let (Some(limit), Some(sf)) = (min_sf, &s.results.min_safety_factor) {
+        pass &= sf.value >= limit;
+    } else if min_sf.is_some() {
+        bail!("--min-safety-factor needs a material yield strength");
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(s)?);
+        return Ok(pass);
+    }
+    let r = &s.results;
+    println!("StrainVue {}: {} ({})", s.strainvue_version, s.study, s.analysis);
+    println!("  material: {} (E = {} MPa, nu = {})", s.material.name, s.material.youngs, s.material.poisson);
+    println!("  mesh: {} nodes, {} {} elements, {} DOF", s.mesh.nodes, s.mesh.elements, s.mesh.element_type, s.mesh.dofs);
+    println!(
+        "  solver: {}, {} iterations, residual {:.1e}, {:.2} s on {} threads",
+        s.solver.method,
+        s.solver.iterations,
+        s.solver.rel_residual,
+        s.timings.total_s(),
+        s.threads
+    );
+    println!();
+    let loc = |p: [f64; 3]| format!("({:.3}, {:.3}, {:.3})", p[0], p[1], p[2]);
+    println!("  max von Mises      {:>12.4} MPa  at {}", r.max_von_mises.value, loc(r.max_von_mises.location));
+    println!("  max displacement   {:>12.6} mm   at {}", r.max_displacement.value, loc(r.max_displacement.location));
+    if let Some(sf) = &r.min_safety_factor {
+        println!("  min safety factor  {:>12.3}      at {}  (yield / von Mises)", sf.value, loc(sf.location));
+    }
+    println!("  error estimate     {:>11.2} %     (Zienkiewicz-Zhu, energy norm)", 100.0 * r.error_estimate);
+    println!("  equilibrium error  {:>12.2e}", r.equilibrium_error);
+    for f in &r.applied_loads {
+        println!("  load      {:<20} [{:>10.3}, {:>10.3}, {:>10.3}] N", f.name, f.force[0], f.force[1], f.force[2]);
+    }
+    for f in &r.reactions {
+        println!("  reaction  {:<20} [{:>10.3}, {:>10.3}, {:>10.3}] N", f.name, f.force[0], f.force[1], f.force[2]);
+    }
+    for w in &s.warnings {
+        println!("  warning: {w}");
+    }
+    println!();
+    for p in &written {
+        println!("  wrote {}", p.display());
+    }
+    if !pass {
+        println!("  result: FAIL");
+    }
+    Ok(pass)
+}
+
+fn mesh(input: &Path, size: f64, vtu: Option<&Path>) -> Result<bool> {
+    let t = std::time::Instant::now();
+    let m = sv_core::load_geometry(input, size)?;
+    let dt = t.elapsed().as_secs_f64();
+    let (lo, hi) = m.bbox();
+    let faces = m.boundary_faces();
+    println!("mesh: {} nodes, {} TET10 elements, {} boundary faces ({:.2} s)", m.nodes.len(), m.tets.len(), faces.len(), dt);
+    println!("bounding box: ({:.3}, {:.3}, {:.3}) to ({:.3}, {:.3}, {:.3})", lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
+    let mut bad = 0;
+    let mut vol = 0.0;
+    for t in &m.tets {
+        let p = [0, 1, 2, 3].map(|i| m.nodes[t[i] as usize]);
+        let v = sv_mesh::tet_volume6(p[0], p[1], p[2], p[3]) / 6.0;
+        if v <= 0.0 {
+            bad += 1;
+        }
+        vol += v;
+    }
+    println!("volume: {vol:.4} mm^3, inverted elements: {bad}");
+    println!("surface groups ({}):", m.groups.len());
+    for g in &m.groups {
+        println!("  {:<24} {} faces", g.name, g.faces.len());
+    }
+    if let Some(p) = vtu {
+        write_vtu(p, &m, &[])?;
+        println!("wrote {}", p.display());
+    }
+    Ok(bad == 0)
+}
+
+const EXAMPLE: &str = r#"# StrainVue study file. Units: mm, N, MPa, tonne/mm^3.
+# Run with:  sv solve example.svs.toml
+
+[study]
+name = "bracket"
+analysis = "static"
+
+[geometry]
+# A generated block. For real parts use:  type = "file", path = "part.step"
+type = "box"
+size = [120.0, 20.0, 10.0]
+cells = [48, 8, 4]
+
+[mesh]
+size = 0.0     # max element size for CAD meshing (0 = automatic)
+order = 2      # quadratic tetrahedra
+
+[material]
+name = "al-6061-t6"   # see `sv materials`; or set youngs/poisson/yield/density
+
+[[constraint]]
+name = "wall"
+type = "fixed"
+where = { plane = { axis = "x", value = 0.0 } }
+
+[[load]]
+name = "tip load"
+type = "force"
+where = { plane = { axis = "x", value = 120.0 } }
+vector = [0.0, 0.0, -250.0]
+
+[[load]]
+name = "self weight"
+type = "gravity"
+vector = [0.0, 0.0, -9810.0]
+
+[solver]
+method = "amg"
+tolerance = 1e-10
+
+[output]
+directory = "results"
+vtu = true
+"#;
+
+fn init(path: &Path) -> Result<bool> {
+    if path.exists() {
+        bail!("{} already exists", path.display());
+    }
+    std::fs::write(path, EXAMPLE)?;
+    println!("wrote {}; run it with: sv solve {}", path.display(), path.display());
+    Ok(true)
+}
+
+fn materials(json: bool) -> Result<bool> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(sv_core::materials::LIBRARY)?);
+        return Ok(true);
+    }
+    println!("{:<14} {:<40} {:>9} {:>6} {:>8} {:>8} {:>10}", "id", "name", "E (MPa)", "nu", "yield", "UTS", "density");
+    for m in sv_core::materials::LIBRARY {
+        println!(
+            "{:<14} {:<40} {:>9.0} {:>6.3} {:>8.0} {:>8.0} {:>10.2e}",
+            m.id, m.name, m.youngs, m.poisson, m.yield_strength, m.ultimate, m.density
+        );
+    }
+    Ok(true)
+}
+
+fn devices() -> Result<bool> {
+    println!("backend   device                          threads  fp64");
+    println!(
+        "cpu       {:<32}{:>7}  native",
+        format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        rayon::current_num_threads()
+    );
+    println!();
+    match sv_geom::find_gmsh() {
+        Some(p) => println!("geometry worker: gmsh {} ({})", sv_geom::gmsh_version().unwrap_or_default(), p.display()),
+        None => println!("geometry worker: gmsh NOT FOUND (CAD/STL import disabled)"),
+    }
+    Ok(true)
+}
+
+fn write_case_vtu(dir: &Path, out: &CaseOutput) -> Result<PathBuf> {
+    let sol = &out.solution;
+    let stress: Vec<f64> = sol.stress.iter().flatten().copied().collect();
+    let path = dir.join(format!("{}.vtu", out.report.case));
     write_vtu(
-        &vtu,
-        &mesh,
+        &path,
+        &out.mesh,
         &[
             PointField { name: "displacement", components: 3, component_names: &["ux", "uy", "uz"], data: &sol.displacement },
             PointField { name: "von_mises", components: 1, component_names: &[], data: &sol.von_mises },
-            PointField {
-                name: "stress",
-                components: 6,
-                component_names: &["sxx", "syy", "szz", "sxy", "syz", "szx"],
-                data: &sol.stress.iter().flatten().copied().collect::<Vec<_>>(),
-            },
+            PointField { name: "stress", components: 6, component_names: &["sxx", "syy", "szz", "sxy", "syz", "szx"], data: &stress },
         ],
     )
-    .with_context(|| format!("writing {}", vtu.display()))?;
-    let report_path = out.join("cantilever.json");
-    std::fs::write(&report_path, serde_json::to_string_pretty(&report)?)?;
+    .with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
+}
 
-    let mut pass = report.pass;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_report(&report);
-        println!("results: {}  report: {}", vtu.display(), report_path.display());
+fn verify(out: &Path, only: Option<&str>, convergence: bool, refine: usize, json: bool) -> Result<bool> {
+    std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
+    let cases = sv_verify::all_cases(refine);
+    let selected: Vec<_> = cases.iter().filter(|(name, _)| only.is_none_or(|o| o == *name)).collect();
+    if selected.is_empty() {
+        bail!("unknown case '{}'; available: {}", only.unwrap_or(""), cases.iter().map(|c| c.0).collect::<Vec<_>>().join(", "));
+    }
+    let mut pass = true;
+    let mut reports = Vec::new();
+    for (_, run) in selected {
+        let o = run();
+        write_case_vtu(out, &o)?;
+        std::fs::write(out.join(format!("{}.json", o.report.case)), serde_json::to_string_pretty(&o.report)?)?;
+        if !json {
+            print_report(&o.report);
+        }
+        pass &= o.report.pass;
+        reports.push(o.report);
     }
 
     if convergence {
+        let case = Cantilever::default();
         if !json {
-            println!("\nmesh refinement study (tip deflection, reference {:.6} mm)", case.reference_tip_deflection());
-            println!("{:>8} {:>10} {:>12} {:>10} {:>9}", "cells", "dofs", "uz (mm)", "error", "time (s)");
+            println!("mesh refinement study: cantilever tip deflection (reference {:.6} mm)", case.reference_tip_deflection());
+            println!("{:>10} {:>10} {:>12} {:>10} {:>9} {:>9}", "cells", "dofs", "uz (mm)", "error", "ZZ est.", "time (s)");
         }
         let mut rows = Vec::new();
         for n in [10, 20, 40, 80] {
             let s = (n / 10).max(1);
-            let (r, _, _) = Cantilever { cells: [n, s, s], ..case }.run();
+            let r = Cantilever { cells: [n, s, s], ..case }.run().report;
             let c = &r.checks[0];
             if !json {
-                println!("{:>8} {:>10} {:>12.6} {:>9.3}% {:>9.3}", format!("{n}x{s}x{s}"), r.mesh.dofs, c.computed, 100.0 * c.rel_error, r.timings.total_s());
+                println!(
+                    "{:>10} {:>10} {:>12.6} {:>9.3}% {:>8.2}% {:>9.3}",
+                    format!("{n}x{s}x{s}"),
+                    r.mesh.dofs,
+                    c.computed,
+                    100.0 * c.rel_error,
+                    100.0 * r.error_estimate,
+                    r.timings.total_s()
+                );
             }
             pass &= r.solver.converged;
             rows.push(r);
         }
         std::fs::write(out.join("cantilever_convergence.json"), serde_json::to_string_pretty(&rows)?)?;
+        if !json {
+            println!();
+        }
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+    } else {
+        let n_pass = reports.iter().filter(|r| r.pass).count();
+        println!("verification: {n_pass}/{} cases pass; results in {}", reports.len(), out.display());
     }
     Ok(pass)
 }
 
 fn print_report(r: &CaseReport) {
-    println!("StrainVue verification: {}", r.case);
+    println!("== {} ==", r.case);
     println!("  {}", r.description);
     println!("  reference: {}", r.reference);
     println!(
-        "  mesh: {} nodes, {} {} elements, {} DOF, {} nonzeros, {} colours",
-        r.mesh.nodes, r.mesh.elements, r.mesh.element_type, r.mesh.dofs, r.mesh.nonzeros, r.mesh.element_colors
-    );
-    println!(
-        "  solver: {}, {} iterations, relative residual {:.2e}, {}",
+        "  mesh: {} nodes, {} {} elements, {} DOF | {} | {} it, res {:.1e} | ZZ error {:.2}% | {:.3} s",
+        r.mesh.nodes,
+        r.mesh.elements,
+        r.mesh.element_type,
+        r.mesh.dofs,
         r.solver.method,
         r.solver.iterations,
         r.solver.rel_residual,
-        if r.solver.converged { "converged" } else { "NOT CONVERGED" }
+        100.0 * r.error_estimate,
+        r.timings.total_s()
     );
-    let t = &r.timings;
-    println!(
-        "  time ({} threads): setup {:.3}s, assembly {:.3}s, BCs {:.3}s, solve {:.3}s, post {:.3}s, total {:.3}s",
-        r.threads, t.setup_s, t.assembly_s, t.boundary_conditions_s, t.solve_s, t.post_s, t.total_s()
-    );
-    println!();
-    println!("  {:<42} {:>14} {:>14} {:>9} {:>7}  result", "check", "computed", "reference", "error", "tol");
     for c in &r.checks {
         println!(
-            "  {:<42} {:>10.6} {:<3} {:>10.6} {:<3} {:>8.4}% {:>6.2}%  {}",
+            "  {:<4} {:<52} {:>12.5} {:<3} ref {:>12.5}  err {:>7.3}%  (tol {})",
+            if c.pass { "PASS" } else { "FAIL" },
             c.name,
             c.computed,
             c.unit,
             c.reference,
-            c.unit,
             100.0 * c.rel_error,
-            100.0 * c.tolerance,
-            if c.pass { "PASS" } else { "FAIL" }
+            pct(c.tolerance)
         );
     }
-    println!("\n  overall: {}\n", if r.pass { "PASS" } else { "FAIL" });
+    println!();
+}
+
+fn pct(x: f64) -> String {
+    if x >= 1e-3 { format!("{}%", (1e5 * x).round() / 1e3) } else { format!("{:.0e}", x) }
 }

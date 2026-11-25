@@ -1,0 +1,219 @@
+//! Study file schema (`.svs.toml`). Units: mm, N, MPa, tonne/mm³, s.
+//!
+//! The desktop app saves exactly this format, so every study can also be
+//! run headless with `sv solve`.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Study {
+    #[serde(default)]
+    pub study: StudyInfo,
+    pub geometry: Geometry,
+    #[serde(default)]
+    pub mesh: MeshSettings,
+    pub material: MaterialSpec,
+    #[serde(default, rename = "constraint")]
+    pub constraints: Vec<Constraint>,
+    #[serde(default, rename = "load")]
+    pub loads: Vec<Load>,
+    #[serde(default)]
+    pub solver: SolverSettings,
+    #[serde(default)]
+    pub output: OutputSettings,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StudyInfo {
+    #[serde(default = "default_name")]
+    pub name: String,
+    #[serde(default)]
+    pub analysis: Analysis,
+}
+
+impl Default for StudyInfo {
+    fn default() -> Self {
+        Self { name: default_name(), analysis: Analysis::Static }
+    }
+}
+
+fn default_name() -> String {
+    "study".into()
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Analysis {
+    #[default]
+    Static,
+    Modal,
+    Buckling,
+    Thermal,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Geometry {
+    /// Axis-aligned box from the origin.
+    Box { size: [f64; 3], cells: [usize; 3] },
+    /// Hollow cylinder along z (full 360°) from z = 0.
+    Tube { inner_radius: f64, outer_radius: f64, length: f64, cells: [usize; 3] },
+    /// A mesh or CAD file: .msh (Gmsh), .step/.stp/.iges/.brep/.stl (meshed by sv-geom).
+    File { path: PathBuf },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshSettings {
+    /// Target element size (mm) for CAD meshing; 0 = automatic.
+    #[serde(default)]
+    pub size: f64,
+    /// Element order (only 2 is supported for solving).
+    #[serde(default = "two")]
+    pub order: u8,
+}
+
+impl Default for MeshSettings {
+    fn default() -> Self {
+        Self { size: 0.0, order: 2 }
+    }
+}
+
+fn two() -> u8 {
+    2
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterialSpec {
+    /// Library material id (see `sv materials`); explicit fields below override it.
+    #[serde(default)]
+    pub name: Option<String>,
+    pub youngs: Option<f64>,
+    pub poisson: Option<f64>,
+    #[serde(rename = "yield")]
+    pub yield_strength: Option<f64>,
+    pub ultimate: Option<f64>,
+    pub density: Option<f64>,
+}
+
+/// Which part of the boundary a constraint or load acts on.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub enum Selector {
+    /// Boundary faces lying in the plane `axis = value`.
+    Plane { axis: Axis, value: f64 },
+    /// Boundary faces entirely inside an axis-aligned box.
+    Box { min: [f64; 3], max: [f64; 3] },
+    /// Boundary faces on a cylinder (axis through `point` along `direction`).
+    Cylinder { point: [f64; 3], direction: [f64; 3], radius: f64 },
+    /// A named surface group from the mesh/CAD file.
+    Group(String),
+    /// The whole boundary.
+    All,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Axis {
+    X,
+    Y,
+    Z,
+}
+
+impl Axis {
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Constraint {
+    /// All displacement components zero.
+    Fixed { name: Option<String>, #[serde(rename = "where")] on: Selector },
+    /// Prescribed components; omitted components stay free.
+    Displacement {
+        name: Option<String>,
+        #[serde(rename = "where")]
+        on: Selector,
+        ux: Option<f64>,
+        uy: Option<f64>,
+        uz: Option<f64>,
+    },
+    /// No motion normal to a planar, axis-aligned face (symmetry plane / roller).
+    Frictionless { name: Option<String>, #[serde(rename = "where")] on: Selector },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Load {
+    /// Total force vector (N) spread uniformly over the selected area.
+    Force { name: Option<String>, #[serde(rename = "where")] on: Selector, vector: [f64; 3] },
+    /// Surface traction (MPa) vector.
+    Traction { name: Option<String>, #[serde(rename = "where")] on: Selector, vector: [f64; 3] },
+    /// Normal pressure (MPa); positive pushes into the surface.
+    Pressure { name: Option<String>, #[serde(rename = "where")] on: Selector, value: f64 },
+    /// Acceleration field (mm/s²) acting on the material density, e.g. [0, 0, -9810].
+    Gravity { name: Option<String>, vector: [f64; 3] },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolverSettings {
+    #[serde(default)]
+    pub method: sv_fem::Method,
+    #[serde(default = "default_tol")]
+    pub tolerance: f64,
+    #[serde(default = "default_iter")]
+    pub max_iterations: usize,
+}
+
+impl Default for SolverSettings {
+    fn default() -> Self {
+        Self { method: sv_fem::Method::Amg, tolerance: default_tol(), max_iterations: default_iter() }
+    }
+}
+
+fn default_tol() -> f64 {
+    1e-10
+}
+fn default_iter() -> usize {
+    20_000
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputSettings {
+    /// Output directory, relative to the study file.
+    #[serde(default = "default_out")]
+    pub directory: PathBuf,
+    #[serde(default = "yes")]
+    pub vtu: bool,
+}
+
+impl Default for OutputSettings {
+    fn default() -> Self {
+        Self { directory: default_out(), vtu: true }
+    }
+}
+
+fn default_out() -> PathBuf {
+    PathBuf::from("results")
+}
+fn yes() -> bool {
+    true
+}
+
+impl Study {
+    pub fn from_toml(text: &str) -> anyhow::Result<Study> {
+        Ok(toml::from_str(text)?)
+    }
+
+    pub fn to_toml(&self) -> anyhow::Result<String> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+}

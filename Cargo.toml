@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/sv-mesh", "crates/sv-fem", "crates/sv-io", "crates/sv-verify", "crates/sv-cli"]
+members = ["crates/sv-mesh", "crates/sv-fem", "crates/sv-io", "crates/sv-geom", "crates/sv-core", "crates/sv-verify", "crates/sv-cli"]
 
 [workspace.package]
 version = "0.0.1"
@@ -13,11 +13,20 @@ sv-mesh = { path = "crates/sv-mesh" }
 sv-fem = { path = "crates/sv-fem" }
 sv-io = { path = "crates/sv-io" }
 sv-verify = { path = "crates/sv-verify" }
+sv-core = { path = "crates/sv-core" }
+sv-geom = { path = "crates/sv-geom" }
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
+toml = "0.9"
+
+[workspace.lints.clippy]
+# Dense element kernels index several arrays in lockstep; explicit indices are clearer there.
+needless_range_loop = "allow"
+# `!(x > 0.0)` deliberately treats NaN as failure.
+neg_cmp_op_on_partial_ord = "allow"
 
 [profile.release]
 lto = "thin"

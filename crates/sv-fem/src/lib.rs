@@ -4,10 +4,13 @@
 //! parallel assembly on all CPU cores, Jacobi-PCG in FP64, nodal stress
 //! recovery and reaction forces.
 
+pub mod amg;
 pub mod assembly;
 pub mod bc;
+pub mod error;
 pub mod material;
 pub mod solver;
+pub mod sparse;
 pub mod tet10;
 
 use assembly::{Coloring, NodeGraph, SharedMut};
@@ -15,6 +18,24 @@ use bc::Dirichlet;
 use material::{DMatrix, Isotropic, von_mises};
 use serde::Serialize;
 use solver::{PcgOptions, SolveStats};
+
+/// Linear solver choice for the accurate (FP64) path.
+#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Method {
+    /// PCG preconditioned by smoothed-aggregation AMG (default).
+    #[default]
+    Amg,
+    /// PCG preconditioned by the diagonal; slow, kept as a reference.
+    Jacobi,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SolverOptions {
+    pub method: Method,
+    pub pcg: PcgOptions,
+    pub amg: amg::AmgOptions,
+}
 use std::time::Instant;
 use sv_mesh::Mesh;
 
@@ -24,6 +45,7 @@ pub use assembly::AssemblyError;
 pub struct Timings {
     pub setup_s: f64,
     pub assembly_s: f64,
+    pub preconditioner_s: f64,
     pub boundary_conditions_s: f64,
     pub solve_s: f64,
     pub post_s: f64,
@@ -31,7 +53,7 @@ pub struct Timings {
 
 impl Timings {
     pub fn total_s(&self) -> f64 {
-        self.setup_s + self.assembly_s + self.boundary_conditions_s + self.solve_s + self.post_s
+        self.setup_s + self.assembly_s + self.preconditioner_s + self.boundary_conditions_s + self.solve_s + self.post_s
     }
 }
 
@@ -45,6 +67,9 @@ pub struct StaticSolution {
     /// Internal minus external force per DOF; nonzero only at constrained DOFs.
     pub reaction: Vec<f64>,
     pub stats: SolveStats,
+    pub error: error::ErrorEstimate,
+    /// AMG hierarchy (unknowns and nonzeros per level); empty for Jacobi.
+    pub amg_levels: Vec<amg::LevelInfo>,
     pub timings: Timings,
     pub ndof: usize,
     pub nnz: usize,
@@ -57,7 +82,7 @@ pub fn solve_linear_static(
     material: &Isotropic,
     bc: &Dirichlet,
     load: &[f64],
-    opts: &PcgOptions,
+    opts: &SolverOptions,
 ) -> Result<StaticSolution, AssemblyError> {
     let ndof = 3 * mesh.nodes.len();
     assert_eq!(bc.value.len(), ndof);
@@ -80,15 +105,34 @@ pub fn solve_linear_static(
     let mut u: Vec<f64> = bc.value.iter().map(|v| v.unwrap_or(0.0)).collect();
     timings.boundary_conditions_s = t.elapsed().as_secs_f64();
 
-    let t = Instant::now();
-    let stats = solver::pcg_jacobi(&k, &rhs, &mut u, opts);
-    timings.solve_s = t.elapsed().as_secs_f64();
     let nnz = k.nnz();
+    let (stats, amg_levels) = match opts.method {
+        Method::Jacobi => {
+            let t = Instant::now();
+            let mut m = solver::Jacobi::new(&k);
+            let stats = solver::pcg(&k, &rhs, &mut u, &mut m, &opts.pcg);
+            timings.solve_s = t.elapsed().as_secs_f64();
+            (stats, Vec::new())
+        }
+        Method::Amg => {
+            let t = Instant::now();
+            let fixed = amg::identity_rows(&k);
+            let ns = amg::rigid_body_modes(&mesh.nodes, &fixed);
+            // The hierarchy keeps its own copy of the finest operator.
+            let mut m = amg::Amg::new(k.clone(), ns, 3, &opts.amg);
+            timings.preconditioner_s = t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            let stats = solver::pcg(&k, &rhs, &mut u, &mut m, &opts.pcg);
+            timings.solve_s = t.elapsed().as_secs_f64();
+            (stats, m.info.clone())
+        }
+    };
     drop(k);
 
     let t = Instant::now();
     let stress = nodal_stress(mesh, &d, &u, &coloring);
     let vm = stress.iter().map(von_mises).collect();
+    let error = error::zz_estimate(mesh, &d, &material.compliance(), &u, &stress);
     let mut reaction = internal_force(mesh, &d, &u, &coloring);
     for (i, r) in reaction.iter_mut().enumerate() {
         *r = if bc.value[i].is_some() { *r - load[i] } else { 0.0 };
@@ -101,6 +145,8 @@ pub fn solve_linear_static(
         von_mises: vm,
         reaction,
         stats,
+        error,
+        amg_levels,
         timings,
         ndof,
         nnz,
@@ -194,7 +240,8 @@ mod tests {
             }
         }
         let load = vec![0.0; 3 * mesh.nodes.len()];
-        let sol = solve_linear_static(&mesh, &mat, &bc, &load, &PcgOptions { rel_tol: 1e-13, max_iter: 10_000 }).unwrap();
+        let opts = SolverOptions { pcg: PcgOptions { rel_tol: 1e-13, max_iter: 10_000 }, ..Default::default() };
+        let sol = solve_linear_static(&mesh, &mat, &bc, &load, &opts).unwrap();
         assert!(sol.stats.converged);
         for (n, p) in mesh.nodes.iter().enumerate() {
             let exact = linear_field(*p);

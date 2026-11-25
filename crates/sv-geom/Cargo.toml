@@ -1,0 +1,14 @@
+[package]
+name = "sv-geom"
+description = "StrainVue geometry worker: CAD/STL import and volume meshing via an external Gmsh process"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sv-mesh.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true

@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+pub mod msh;
+
 pub type Point = [f64; 3];
 
 /// Corner pairs of the six TET10 mid-edge nodes, in VTK order.
@@ -36,6 +38,24 @@ pub struct Tet4Mesh {
 pub struct Mesh {
     pub nodes: Vec<Point>,
     pub tets: Vec<[u32; 10]>,
+    /// Named boundary surface groups (e.g. Gmsh physical surfaces or CAD faces).
+    pub groups: Vec<FaceGroup>,
+}
+
+/// A named set of boundary faces, keyed by their sorted corner node triple.
+#[derive(Clone, Debug, Default)]
+pub struct FaceGroup {
+    pub name: String,
+    pub faces: std::collections::HashSet<[u32; 3]>,
+}
+
+impl BoundaryFace {
+    /// Sorted corner triple, the key used by [`FaceGroup`].
+    pub fn key(&self) -> [u32; 3] {
+        let mut k = [self.nodes[0], self.nodes[1], self.nodes[2]];
+        k.sort_unstable();
+        k
+    }
 }
 
 /// A boundary face of a TET10 mesh as a 6-node triangle (TRI6):
@@ -135,7 +155,59 @@ pub fn to_tet10(m: &Tet4Mesh) -> Mesh {
         }
         tets.push(e);
     }
-    Mesh { nodes, tets }
+    Mesh { nodes, tets, groups: Vec::new() }
+}
+
+/// TET10 mesh of the image of the unit cube under `map`, with `n` cells per
+/// parametric axis (Kuhn split). Mid-edge nodes are mapped too, so curved
+/// boundaries (arcs, ellipses) are represented isoparametrically.
+///
+/// `map` must be injective and orientation-consistent; elements are flipped
+/// to positive orientation individually if the map reverses orientation.
+pub fn mapped_tet10(n: [usize; 3], map: impl Fn([f64; 3]) -> Point) -> Mesh {
+    let [nx, ny, nz] = n;
+    assert!(nx > 0 && ny > 0 && nz > 0);
+    // Every Kuhn TET10 node lies on the grid refined twice, and every point of that grid is used.
+    let (fx, fy, fz) = (2 * nx + 1, 2 * ny + 1, 2 * nz + 1);
+    let fidx = |i: usize, j: usize, k: usize| (i + fx * (j + fy * k)) as u32;
+    let mut nodes = Vec::with_capacity(fx * fy * fz);
+    for k in 0..fz {
+        for j in 0..fy {
+            for i in 0..fx {
+                nodes.push(map([i as f64 / (fx - 1) as f64, j as f64 / (fy - 1) as f64, k as f64 / (fz - 1) as f64]));
+            }
+        }
+    }
+    const PERMS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    let mut tets = Vec::with_capacity(6 * nx * ny * nz);
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                for perm in PERMS {
+                    let mut c = [2 * i, 2 * j, 2 * k];
+                    let mut corners = [c; 4];
+                    for (step, &axis) in perm.iter().enumerate() {
+                        c[axis] += 2;
+                        corners[step + 1] = c;
+                    }
+                    let p = corners.map(|q| nodes[fidx(q[0], q[1], q[2]) as usize]);
+                    if tet_volume6(p[0], p[1], p[2], p[3]) < 0.0 {
+                        corners.swap(1, 2);
+                    }
+                    let mut t = [0u32; 10];
+                    for a in 0..4 {
+                        t[a] = fidx(corners[a][0], corners[a][1], corners[a][2]);
+                    }
+                    for (e, &(a, b)) in TET10_EDGES.iter().enumerate() {
+                        let m = [0, 1, 2].map(|d| (corners[a][d] + corners[b][d]) / 2);
+                        t[4 + e] = fidx(m[0], m[1], m[2]);
+                    }
+                    tets.push(t);
+                }
+            }
+        }
+    }
+    Mesh { nodes, tets, groups: Vec::new() }
 }
 
 impl Mesh {
@@ -218,6 +290,20 @@ mod tests {
         // TET10 node count equals (2nx+1)(2ny+1)(2nz+1).
         let m = to_tet10(&box_tet4([1.0; 3], [3, 2, 2]));
         assert_eq!(m.nodes.len(), 7 * 5 * 5);
+    }
+
+    #[test]
+    fn mapped_identity_matches_box() {
+        let a = to_tet10(&box_tet4([2.0, 1.0, 1.0], [3, 2, 2]));
+        let b = mapped_tet10([3, 2, 2], |p| [2.0 * p[0], p[1], p[2]]);
+        assert_eq!(a.nodes.len(), b.nodes.len());
+        assert_eq!(a.tets.len(), b.tets.len());
+        // Same total volume and all positive.
+        let vol = |m: &Mesh| m.tets.iter().map(|t| tet_volume6(m.nodes[t[0] as usize], m.nodes[t[1] as usize], m.nodes[t[2] as usize], m.nodes[t[3] as usize]) / 6.0).sum::<f64>();
+        assert!((vol(&a) - 2.0).abs() < 1e-12 && (vol(&b) - 2.0).abs() < 1e-12);
+        // Reversed map still yields positive elements.
+        let c = mapped_tet10([2, 2, 2], |p| [-p[0], p[1], p[2]]);
+        assert!(c.tets.iter().all(|t| tet_volume6(c.nodes[t[0] as usize], c.nodes[t[1] as usize], c.nodes[t[2] as usize], c.nodes[t[3] as usize]) > 0.0));
     }
 
     #[test]

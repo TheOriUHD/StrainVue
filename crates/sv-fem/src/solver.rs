@@ -18,6 +18,31 @@ pub fn dot(a: &[f64], b: &[f64]) -> f64 {
     parts.iter().sum()
 }
 
+/// z ≈ A⁻¹ r. Must be symmetric positive definite for CG.
+pub trait Preconditioner {
+    fn apply(&mut self, r: &[f64], z: &mut [f64]);
+    fn name(&self) -> &'static str;
+}
+
+pub struct Jacobi {
+    inv_diag: Vec<f64>,
+}
+
+impl Jacobi {
+    pub fn new(a: &Csr) -> Self {
+        Self { inv_diag: a.diagonal().into_par_iter().map(|d| if d != 0.0 { 1.0 / d } else { 1.0 }).collect() }
+    }
+}
+
+impl Preconditioner for Jacobi {
+    fn apply(&mut self, r: &[f64], z: &mut [f64]) {
+        z.par_iter_mut().zip(r).zip(&self.inv_diag).for_each(|((zi, ri), di)| *zi = ri * di);
+    }
+    fn name(&self) -> &'static str {
+        "Jacobi"
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PcgOptions {
     /// Stop when ‖r‖ / ‖b‖ falls below this.
@@ -31,37 +56,35 @@ impl Default for PcgOptions {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SolveStats {
-    pub method: &'static str,
+    pub method: String,
     pub iterations: usize,
     pub rel_residual: f64,
     pub converged: bool,
+    /// Relative residual after each iteration.
+    pub history: Vec<f64>,
 }
 
-/// Jacobi-preconditioned conjugate gradients for SPD `a`. `x` holds the initial guess.
-pub fn pcg_jacobi(a: &Csr, b: &[f64], x: &mut [f64], opt: &PcgOptions) -> SolveStats {
+/// Preconditioned conjugate gradients for SPD `a`. `x` holds the initial guess.
+pub fn pcg(a: &Csr, b: &[f64], x: &mut [f64], m: &mut dyn Preconditioner, opt: &PcgOptions) -> SolveStats {
     let n = a.nrows;
     assert!(b.len() == n && x.len() == n);
-    let inv_diag: Vec<f64> = a.diagonal().into_par_iter().map(|d| if d != 0.0 { 1.0 / d } else { 1.0 }).collect();
+    let method = format!("PCG + {} (FP64)", m.name());
+    let mut history = Vec::new();
 
     let mut r = vec![0.0; n];
     a.spmv(x, &mut r);
     r.par_iter_mut().zip(b).for_each(|(ri, bi)| *ri = bi - *ri);
 
     let b_norm = dot(b, b).sqrt();
-    let stats = |iterations, res: f64, converged| SolveStats {
-        method: "PCG + Jacobi (FP64)",
-        iterations,
-        rel_residual: res,
-        converged,
-    };
     if b_norm == 0.0 {
         x.fill(0.0);
-        return stats(0, 0.0, true);
+        return SolveStats { method, iterations: 0, rel_residual: 0.0, converged: true, history };
     }
 
-    let mut z: Vec<f64> = r.par_iter().zip(&inv_diag).map(|(ri, di)| ri * di).collect();
+    let mut z = vec![0.0; n];
+    m.apply(&r, &mut z);
     let mut p = z.clone();
     let mut ap = vec![0.0; n];
     let mut rz = dot(&r, &z);
@@ -69,18 +92,20 @@ pub fn pcg_jacobi(a: &Csr, b: &[f64], x: &mut [f64], opt: &PcgOptions) -> SolveS
 
     for it in 0..opt.max_iter {
         if rel < opt.rel_tol {
-            return stats(it, rel, true);
+            return SolveStats { method, iterations: it, rel_residual: rel, converged: true, history };
         }
         a.spmv(&p, &mut ap);
         let alpha = rz / dot(&p, &ap);
         x.par_iter_mut().zip(&p).for_each(|(xi, pi)| *xi += alpha * pi);
         r.par_iter_mut().zip(&ap).for_each(|(ri, api)| *ri -= alpha * api);
         rel = dot(&r, &r).sqrt() / b_norm;
-        z.par_iter_mut().zip(&r).zip(&inv_diag).for_each(|((zi, ri), di)| *zi = ri * di);
+        history.push(rel);
+        m.apply(&r, &mut z);
         let rz_new = dot(&r, &z);
         let beta = rz_new / rz;
         rz = rz_new;
         p.par_iter_mut().zip(&z).for_each(|(pi, zi)| *pi = zi + beta * *pi);
     }
-    stats(opt.max_iter, rel, rel < opt.rel_tol)
+    let converged = rel < opt.rel_tol;
+    SolveStats { method, iterations: opt.max_iter, rel_residual: rel, converged, history }
 }

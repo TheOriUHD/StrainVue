@@ -14,6 +14,7 @@ use sv_mesh::Mesh;
 #[derive(Clone, Debug)]
 pub struct Csr {
     pub nrows: usize,
+    pub ncols: usize,
     pub row_ptr: Vec<usize>,
     pub cols: Vec<u32>,
     pub vals: Vec<f64>,
@@ -112,7 +113,7 @@ impl NodeGraph {
                 }
             }
         }
-        Csr { nrows: 3 * n, row_ptr, cols, vals: vec![0.0; nnz] }
+        Csr { nrows: 3 * n, ncols: 3 * n, row_ptr, cols, vals: vec![0.0; nnz] }
     }
 }
 

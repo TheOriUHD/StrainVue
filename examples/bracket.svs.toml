@@ -1,0 +1,31 @@
+# L-bracket (examples/bracket.step) bolted to a wall through its vertical
+# flange, with a 1.5 kN downward load carried by the bolt hole in the base.
+# Units: mm, N, MPa.
+
+[study]
+name = "l-bracket"
+analysis = "static"
+
+[geometry]
+type = "file"
+path = "bracket.step"
+
+[mesh]
+size = 3.0
+
+[material]
+name = "al-6061-t6"
+
+[[constraint]]
+name = "wall"
+type = "fixed"
+where = { plane = { axis = "x", value = 0.0 } }
+
+[[load]]
+name = "bolt load"
+type = "force"
+where = { cylinder = { point = [55.0, 15.0, 0.0], direction = [0.0, 0.0, 1.0], radius = 5.0 } }
+vector = [0.0, 0.0, -1500.0]
+
+[output]
+directory = "results/bracket"

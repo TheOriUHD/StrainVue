@@ -36,6 +36,19 @@ impl Isotropic {
         }
         d
     }
+
+    /// Compliance matrix S = D⁻¹ (Voigt, engineering shear).
+    pub fn compliance(&self) -> DMatrix {
+        let (e, nu) = (self.youngs, self.poisson);
+        let mut s = [[0.0; 6]; 6];
+        for i in 0..3 {
+            for j in 0..3 {
+                s[i][j] = if i == j { 1.0 / e } else { -nu / e };
+            }
+            s[i + 3][i + 3] = 1.0 / self.shear_modulus();
+        }
+        s
+    }
 }
 
 /// Von Mises equivalent stress from a Voigt stress vector.

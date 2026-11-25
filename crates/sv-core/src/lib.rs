@@ -1,0 +1,470 @@
+//! StrainVue study model: turns a study file into a mesh, boundary conditions
+//! and loads, runs the solver, and produces a machine-readable summary.
+
+pub mod materials;
+pub mod study;
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use study::{Constraint, Geometry, Load, MaterialSpec, Selector, Study};
+use sv_fem::bc::{self, Dirichlet};
+use sv_fem::material::Isotropic;
+use sv_fem::solver::{PcgOptions, SolveStats};
+use sv_fem::{SolverOptions, StaticSolution, Timings};
+use sv_mesh::{BoundaryFace, Mesh, Point, box_tet4, mapped_tet10, to_tet10};
+
+/// A material with every property resolved.
+#[derive(Clone, Debug, Serialize)]
+pub struct ResolvedMaterial {
+    pub name: String,
+    pub youngs: f64,
+    pub poisson: f64,
+    #[serde(rename = "yield")]
+    pub yield_strength: Option<f64>,
+    pub ultimate: Option<f64>,
+    pub density: Option<f64>,
+}
+
+pub fn resolve_material(spec: &MaterialSpec) -> Result<ResolvedMaterial> {
+    let base = match &spec.name {
+        Some(n) => Some(materials::find(n).with_context(|| format!("unknown material '{n}' (see `sv materials`)"))?),
+        None => None,
+    };
+    let youngs = spec.youngs.or(base.map(|m| m.youngs)).context("material needs `youngs` (MPa) or a library `name`")?;
+    let poisson = spec.poisson.or(base.map(|m| m.poisson)).context("material needs `poisson` or a library `name`")?;
+    if youngs <= 0.0 || !(-1.0..0.5).contains(&poisson) {
+        bail!("invalid material: youngs must be > 0 and poisson in (-1, 0.5)");
+    }
+    Ok(ResolvedMaterial {
+        name: base.map_or_else(|| "custom".to_string(), |m| m.name.to_string()),
+        youngs,
+        poisson,
+        yield_strength: spec.yield_strength.or(base.map(|m| m.yield_strength)),
+        ultimate: spec.ultimate.or(base.map(|m| m.ultimate)),
+        density: spec.density.or(base.map(|m| m.density)),
+    })
+}
+
+/// Build the analysis mesh for a study. `base` is the study file's directory.
+pub fn build_mesh(study: &Study, base: &Path) -> Result<Mesh> {
+    match &study.geometry {
+        Geometry::Box { size, cells } => {
+            if size.iter().any(|&s| s <= 0.0) || cells.contains(&0) {
+                bail!("box geometry needs positive size and at least one cell per axis");
+            }
+            Ok(to_tet10(&box_tet4(*size, *cells)))
+        }
+        Geometry::Tube { inner_radius, outer_radius, length, cells } => {
+            let (a, b, l) = (*inner_radius, *outer_radius, *length);
+            if !(a > 0.0 && b > a && l > 0.0) {
+                bail!("tube needs 0 < inner_radius < outer_radius and length > 0");
+            }
+            Ok(weld(mapped_tet10(*cells, |q| {
+                let r = a + (b - a) * q[0];
+                let th = std::f64::consts::TAU * q[1];
+                [r * th.cos(), r * th.sin(), l * q[2]]
+            })))
+        }
+        Geometry::File { path } => {
+            let p = if path.is_absolute() { path.clone() } else { base.join(path) };
+            load_geometry(&p, study.mesh.size).with_context(|| format!("loading geometry {}", p.display()))
+        }
+    }
+}
+
+/// Load a mesh file directly, or mesh a CAD/STL file with the sv-geom worker.
+pub fn load_geometry(path: &Path, size: f64) -> Result<Mesh> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "msh" => sv_mesh::msh::read(path).map_err(|e| anyhow::anyhow!("{e}")),
+        "step" | "stp" | "iges" | "igs" | "brep" | "stl" => sv_geom::mesh_file(path, &sv_geom::MeshOptions { size, ..Default::default() }),
+        _ => bail!("unsupported geometry file type '.{ext}' (use .step, .iges, .brep, .stl or .msh)"),
+    }
+}
+
+/// Merge coincident nodes (e.g. the seam of a closed mapped mesh).
+pub fn weld(mut mesh: Mesh) -> Mesh {
+    let (lo, hi) = mesh.bbox();
+    let diag = ((0..3).map(|a| (hi[a] - lo[a]).powi(2)).sum::<f64>()).sqrt();
+    let tol = 1e-9 * diag.max(1e-300);
+    let key = |p: &Point| p.map(|v| (v / tol).round() as i64);
+    let mut map = std::collections::HashMap::with_capacity(mesh.nodes.len());
+    let mut new_nodes = Vec::with_capacity(mesh.nodes.len());
+    let remap: Vec<u32> = mesh
+        .nodes
+        .iter()
+        .map(|p| {
+            *map.entry(key(p)).or_insert_with(|| {
+                new_nodes.push(*p);
+                (new_nodes.len() - 1) as u32
+            })
+        })
+        .collect();
+    for t in &mut mesh.tets {
+        for n in t.iter_mut() {
+            *n = remap[*n as usize];
+        }
+    }
+    mesh.nodes = new_nodes;
+    mesh
+}
+
+fn tolerance(mesh: &Mesh) -> f64 {
+    let (lo, hi) = mesh.bbox();
+    1e-6 * ((0..3).map(|a| (hi[a] - lo[a]).powi(2)).sum::<f64>()).sqrt()
+}
+
+/// Boundary faces matching a selector.
+pub fn select_faces(mesh: &Mesh, boundary: &[BoundaryFace], sel: &Selector) -> Result<Vec<BoundaryFace>> {
+    let tol = tolerance(mesh);
+    let inside = |f: &BoundaryFace, pred: &dyn Fn(Point) -> bool| f.nodes.iter().all(|&n| pred(mesh.nodes[n as usize]));
+    let faces: Vec<BoundaryFace> = match sel {
+        Selector::All => boundary.to_vec(),
+        Selector::Plane { axis, value } => {
+            let a = axis.index();
+            boundary.iter().filter(|f| inside(f, &|p| (p[a] - value).abs() <= tol)).copied().collect()
+        }
+        Selector::Box { min, max } => boundary
+            .iter()
+            .filter(|f| inside(f, &|p| (0..3).all(|a| p[a] >= min[a] - tol && p[a] <= max[a] + tol)))
+            .copied()
+            .collect(),
+        Selector::Cylinder { point, direction, radius } => {
+            let dn = (direction.iter().map(|v| v * v).sum::<f64>()).sqrt();
+            if dn == 0.0 {
+                bail!("cylinder selector needs a nonzero direction");
+            }
+            let d = direction.map(|v| v / dn);
+            let dist = |p: Point| {
+                let v = [p[0] - point[0], p[1] - point[1], p[2] - point[2]];
+                let t = v[0] * d[0] + v[1] * d[1] + v[2] * d[2];
+                ((0..3).map(|i| (v[i] - t * d[i]).powi(2)).sum::<f64>()).sqrt()
+            };
+            let rtol = tol.max(1e-4 * radius);
+            boundary.iter().filter(|f| inside(f, &|p| (dist(p) - radius).abs() <= rtol)).copied().collect()
+        }
+        Selector::Group(name) => {
+            let g = mesh
+                .groups
+                .iter()
+                .find(|g| &g.name == name)
+                .with_context(|| format!("no surface group '{name}' (available: {})", group_list(mesh)))?;
+            boundary.iter().filter(|f| g.faces.contains(&f.key())).copied().collect()
+        }
+    };
+    Ok(faces)
+}
+
+fn group_list(mesh: &Mesh) -> String {
+    if mesh.groups.is_empty() {
+        return "none".into();
+    }
+    mesh.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+fn face_nodes(faces: &[BoundaryFace]) -> Vec<usize> {
+    let mut v: Vec<usize> = faces.iter().flat_map(|f| f.nodes.iter().map(|&n| n as usize)).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Mesh, boundary conditions and load vector ready to solve.
+pub struct Prepared {
+    pub mesh: Mesh,
+    pub material: ResolvedMaterial,
+    pub dirichlet: Dirichlet,
+    pub load: Vec<f64>,
+    /// (name, constrained DOFs) per constraint, for reaction reporting.
+    pub constraint_dofs: Vec<(String, Vec<usize>)>,
+    /// (name, resultant force) per load.
+    pub applied: Vec<(String, [f64; 3])>,
+}
+
+pub fn prepare(study: &Study, mesh: Mesh) -> Result<Prepared> {
+    let material = resolve_material(&study.material)?;
+    let ndof = 3 * mesh.nodes.len();
+    let boundary = mesh.boundary_faces();
+    let mut dirichlet = Dirichlet::new(ndof);
+    let mut constraint_dofs = Vec::new();
+
+    for (i, c) in study.constraints.iter().enumerate() {
+        let (name, on) = match c {
+            Constraint::Fixed { name, on } | Constraint::Displacement { name, on, .. } | Constraint::Frictionless { name, on } => (name, on),
+        };
+        let label = name.clone().unwrap_or_else(|| format!("constraint {}", i + 1));
+        let faces = select_faces(&mesh, &boundary, on)?;
+        if faces.is_empty() {
+            bail!("{label}: selection matches no boundary faces");
+        }
+        let nodes = face_nodes(&faces);
+        let mut dofs = Vec::new();
+        let comps: Vec<(usize, f64)> = match c {
+            Constraint::Fixed { .. } => vec![(0, 0.0), (1, 0.0), (2, 0.0)],
+            Constraint::Displacement { ux, uy, uz, .. } => {
+                [ux, uy, uz].iter().enumerate().filter_map(|(k, v)| v.map(|v| (k, v))).collect()
+            }
+            Constraint::Frictionless { .. } => vec![(frictionless_axis(&mesh, &faces).with_context(|| label.clone())?, 0.0)],
+        };
+        if comps.is_empty() {
+            bail!("{label}: displacement constraint sets no components (ux, uy, uz)");
+        }
+        for &n in &nodes {
+            for &(k, v) in &comps {
+                dirichlet.value[3 * n + k] = Some(v);
+                dofs.push(3 * n + k);
+            }
+        }
+        constraint_dofs.push((label, dofs));
+    }
+    if dirichlet.count() == 0 {
+        bail!("the study has no constraints; add at least one so the part cannot float away");
+    }
+
+    let mut load = vec![0.0; ndof];
+    let mut applied = Vec::new();
+    for (i, l) in study.loads.iter().enumerate() {
+        let mut f = vec![0.0; ndof];
+        let label = match l {
+            Load::Force { name, .. } | Load::Traction { name, .. } | Load::Pressure { name, .. } | Load::Gravity { name, .. } => name.clone(),
+        }
+        .unwrap_or_else(|| format!("load {}", i + 1));
+        let faces_for = |on: &Selector| -> Result<Vec<BoundaryFace>> {
+            let faces = select_faces(&mesh, &boundary, on)?;
+            if faces.is_empty() {
+                bail!("{label}: selection matches no boundary faces");
+            }
+            Ok(faces)
+        };
+        match l {
+            Load::Force { on, vector, .. } => bc::add_total_force(&mesh, &faces_for(on)?, *vector, &mut f),
+            Load::Traction { on, vector, .. } => bc::add_traction(&mesh, &faces_for(on)?, *vector, &mut f),
+            Load::Pressure { on, value, .. } => bc::add_pressure(&mesh, &faces_for(on)?, *value, &mut f),
+            Load::Gravity { vector, .. } => {
+                let rho = material.density.with_context(|| format!("{label}: gravity needs a material density"))?;
+                bc::add_body_force(&mesh, vector.map(|g| rho * g), &mut f);
+            }
+        }
+        let mut r = [0.0; 3];
+        for (d, v) in f.iter().enumerate() {
+            r[d % 3] += v;
+        }
+        load.iter_mut().zip(&f).for_each(|(a, b)| *a += b);
+        applied.push((label, r));
+    }
+    Ok(Prepared { mesh, material, dirichlet, load, constraint_dofs, applied })
+}
+
+fn frictionless_axis(mesh: &Mesh, faces: &[BoundaryFace]) -> Result<usize> {
+    let mut axis = None;
+    for f in faces {
+        let p = [0, 1, 2].map(|i| mesh.nodes[f.nodes[i] as usize]);
+        let u = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
+        let v = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
+        let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        let a = (0..3).max_by(|&i, &j| n[i].abs().total_cmp(&n[j].abs())).unwrap();
+        if n[a].abs() < 0.9999 * len {
+            bail!("frictionless supports currently need planar faces normal to x, y or z");
+        }
+        if *axis.get_or_insert(a) != a {
+            bail!("frictionless selection spans faces with different normals; split it into one constraint per plane");
+        }
+    }
+    Ok(axis.unwrap())
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Extremum {
+    pub value: f64,
+    pub node: usize,
+    pub location: Point,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NamedVector {
+    pub name: String,
+    pub force: [f64; 3],
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MeshSummary {
+    pub element_type: &'static str,
+    pub nodes: usize,
+    pub elements: usize,
+    pub dofs: usize,
+    pub nonzeros: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StaticResults {
+    pub max_von_mises: Extremum,
+    pub max_displacement: Extremum,
+    /// yield / von Mises at the most critical node; `None` without a yield strength.
+    pub min_safety_factor: Option<Extremum>,
+    /// Zienkiewicz–Zhu relative energy-norm error estimate.
+    pub error_estimate: f64,
+    pub reactions: Vec<NamedVector>,
+    pub applied_loads: Vec<NamedVector>,
+    /// |Σ reactions + Σ loads| / |Σ loads|.
+    pub equilibrium_error: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Summary {
+    pub strainvue_version: &'static str,
+    pub study: String,
+    pub analysis: &'static str,
+    pub units: Units,
+    pub material: ResolvedMaterial,
+    pub mesh: MeshSummary,
+    pub results: StaticResults,
+    pub solver: SolveStats,
+    pub timings: Timings,
+    pub threads: usize,
+    pub warnings: Vec<String>,
+    pub pass: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Units {
+    pub length: &'static str,
+    pub force: &'static str,
+    pub stress: &'static str,
+    pub density: &'static str,
+}
+
+const UNITS: Units = Units { length: "mm", force: "N", stress: "MPa", density: "tonne/mm^3" };
+
+pub struct RunOutput {
+    pub summary: Summary,
+    pub prepared: Prepared,
+    pub solution: StaticSolution,
+}
+
+fn argmax(v: impl Iterator<Item = f64>) -> (usize, f64) {
+    v.enumerate().fold((0, f64::NEG_INFINITY), |acc, (i, x)| if x > acc.1 { (i, x) } else { acc })
+}
+
+/// Run a linear static study end to end.
+pub fn run_static(study: &Study, base: &Path) -> Result<RunOutput> {
+    if study.study.analysis != study::Analysis::Static {
+        bail!("analysis '{:?}' is not available in `run_static`", study.study.analysis);
+    }
+    if study.mesh.order != 2 {
+        bail!("only quadratic (order = 2) elements are supported for solving");
+    }
+    let mesh = build_mesh(study, base)?;
+    let prepared = prepare(study, mesh)?;
+    let mat = Isotropic::new(prepared.material.youngs, prepared.material.poisson);
+    let opts = SolverOptions {
+        method: study.solver.method,
+        pcg: PcgOptions { rel_tol: study.solver.tolerance, max_iter: study.solver.max_iterations },
+        ..Default::default()
+    };
+    let sol = sv_fem::solve_linear_static(&prepared.mesh, &mat, &prepared.dirichlet, &prepared.load, &opts)?;
+    let summary = summarize(study, &prepared, &sol);
+    Ok(RunOutput { summary, prepared, solution: sol })
+}
+
+pub fn summarize(study: &Study, p: &Prepared, sol: &StaticSolution) -> Summary {
+    let mesh = &p.mesh;
+    let ext = |(node, value): (usize, f64)| Extremum { value, node, location: mesh.nodes[node] };
+    let max_vm = ext(argmax(sol.von_mises.iter().copied()));
+    let max_u = ext(argmax(sol.displacement.chunks(3).map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())));
+    let min_sf = p.material.yield_strength.map(|y| {
+        let mut e = ext(argmax(sol.von_mises.iter().copied()));
+        e.value = if e.value > 0.0 { y / e.value } else { f64::INFINITY };
+        e
+    });
+    let reactions: Vec<NamedVector> = p
+        .constraint_dofs
+        .iter()
+        .map(|(name, dofs)| {
+            let mut f = [0.0; 3];
+            for &d in dofs {
+                f[d % 3] += sol.reaction[d];
+            }
+            NamedVector { name: name.clone(), force: f }
+        })
+        .collect();
+    let applied: Vec<NamedVector> = p.applied.iter().map(|(n, f)| NamedVector { name: n.clone(), force: *f }).collect();
+    // Equilibrium from the full reaction vector (constraints may share nodes).
+    let mut total_r = [0.0; 3];
+    for (d, r) in sol.reaction.iter().enumerate() {
+        total_r[d % 3] += r;
+    }
+    let total_f = [0, 1, 2].map(|k| p.load.iter().skip(k).step_by(3).sum::<f64>());
+    let norm = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let imbalance = norm([0, 1, 2].map(|k| total_r[k] + total_f[k]));
+    let equilibrium_error = if norm(total_f) > 0.0 { imbalance / norm(total_f) } else { imbalance };
+
+    let mut warnings = Vec::new();
+    if !sol.stats.converged {
+        warnings.push(format!("solver did not converge (relative residual {:.2e}); results are unreliable", sol.stats.rel_residual));
+    }
+    if sol.error.relative > 0.10 {
+        warnings.push(format!(
+            "estimated discretisation error {:.1}% is high; refine the mesh (smaller mesh.size) for accurate stresses",
+            100.0 * sol.error.relative
+        ));
+    }
+    if p.dirichlet.value[3 * max_vm.node..3 * max_vm.node + 3].iter().any(|v| v.is_some()) {
+        warnings.push(
+            "peak von Mises stress is on a constrained node: likely a support singularity, not a real stress. \
+             Judge strength away from supports or model the support more realistically."
+                .into(),
+        );
+    }
+    if p.applied.is_empty() {
+        warnings.push("study has no loads; all results are zero".into());
+    }
+
+    Summary {
+        strainvue_version: env!("CARGO_PKG_VERSION"),
+        study: study.study.name.clone(),
+        analysis: "linear static",
+        units: UNITS,
+        material: p.material.clone(),
+        mesh: MeshSummary { element_type: "TET10", nodes: mesh.nodes.len(), elements: mesh.tets.len(), dofs: sol.ndof, nonzeros: sol.nnz },
+        results: StaticResults {
+            max_von_mises: max_vm,
+            max_displacement: max_u,
+            min_safety_factor: min_sf,
+            error_estimate: sol.error.relative,
+            reactions,
+            applied_loads: applied,
+            equilibrium_error,
+        },
+        solver: sol.stats.clone(),
+        timings: sol.timings,
+        threads: rayon::current_num_threads(),
+        pass: sol.stats.converged,
+        warnings,
+    }
+}
+
+/// Write VTU results next to the summary. Returns the written paths.
+pub fn write_outputs(out_dir: &Path, run: &RunOutput) -> Result<Vec<PathBuf>> {
+    use sv_io::vtu::{PointField, write_vtu};
+    std::fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
+    let sol = &run.solution;
+    let stress: Vec<f64> = sol.stress.iter().flatten().copied().collect();
+    let sf: Option<Vec<f64>> = run
+        .summary
+        .material
+        .yield_strength
+        .map(|y| sol.von_mises.iter().map(|&v| if v > 0.0 { (y / v).min(1e3) } else { 1e3 }).collect());
+    let mut fields = vec![
+        PointField { name: "displacement", components: 3, component_names: &["ux", "uy", "uz"], data: &sol.displacement },
+        PointField { name: "von_mises", components: 1, component_names: &[], data: &sol.von_mises },
+        PointField { name: "stress", components: 6, component_names: &["sxx", "syy", "szz", "sxy", "syz", "szx"], data: &stress },
+    ];
+    if let Some(sf) = &sf {
+        fields.push(PointField { name: "safety_factor", components: 1, component_names: &[], data: sf });
+    }
+    let vtu = out_dir.join("result.vtu");
+    write_vtu(&vtu, &run.prepared.mesh, &fields).with_context(|| format!("writing {}", vtu.display()))?;
+    Ok(vec![vtu])
+}

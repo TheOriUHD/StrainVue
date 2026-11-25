@@ -15,8 +15,13 @@ sv-mesh.workspace = true
 sv-fem.workspace = true
 sv-io.workspace = true
 sv-verify.workspace = true
+sv-core.workspace = true
+sv-geom.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true
 anyhow.workspace = true
+
+[lints]
+workspace = true

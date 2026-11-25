@@ -1,0 +1,43 @@
+# StrainVue study file. Units: mm, N, MPa, tonne/mm^3.
+# Run with:  sv solve example.svs.toml
+
+[study]
+name = "bracket"
+analysis = "static"
+
+[geometry]
+# A generated block. For real parts use:  type = "file", path = "part.step"
+type = "box"
+size = [120.0, 20.0, 10.0]
+cells = [48, 8, 4]
+
+[mesh]
+size = 0.0     # max element size for CAD meshing (0 = automatic)
+order = 2      # quadratic tetrahedra
+
+[material]
+name = "al-6061-t6"   # see `sv materials`; or set youngs/poisson/yield/density
+
+[[constraint]]
+name = "wall"
+type = "fixed"
+where = { plane = { axis = "x", value = 0.0 } }
+
+[[load]]
+name = "tip load"
+type = "force"
+where = { plane = { axis = "x", value = 120.0 } }
+vector = [0.0, 0.0, -250.0]
+
+[[load]]
+name = "self weight"
+type = "gravity"
+vector = [0.0, 0.0, -9810.0]
+
+[solver]
+method = "amg"
+tolerance = 1e-10
+
+[output]
+directory = "results"
+vtu = true
