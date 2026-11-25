@@ -32,6 +32,7 @@ fn box_study_runs_and_balances() {
     // Euler-Bernoulli tip deflection PL^3/3EI = 50 * 1e6 / (3 * 2e5 * 833.33) = 0.1 mm (plus shear).
     assert!((r.max_displacement.value - 0.1).abs() < 0.01 * 0.1 + 0.002);
     assert!(r.min_safety_factor.as_ref().unwrap().value > 1.0);
+    assert_eq!(r.load_capacity_factor, Some(r.min_safety_factor.as_ref().unwrap().value));
 }
 
 #[test]

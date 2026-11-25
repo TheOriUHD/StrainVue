@@ -2,6 +2,7 @@
 //! and loads, runs the solver, and produces a machine-readable summary.
 
 pub mod materials;
+pub mod orient;
 pub mod process;
 pub mod study;
 
@@ -332,6 +333,9 @@ pub struct StaticResults {
     pub min_safety_factor: Option<Extremum>,
     /// FDM only: minimum safety against layer separation.
     pub min_interlayer_safety: Option<Extremum>,
+    /// Factor by which all loads can be multiplied before the first failure criterion
+    /// reaches 1 (exact for this linear model: the minimum of the safety factors).
+    pub load_capacity_factor: Option<f64>,
     /// Zienkiewicz–Zhu relative energy-norm error estimate.
     pub error_estimate: f64,
     pub reactions: Vec<NamedVector>,
@@ -593,6 +597,11 @@ pub fn summarize(
         results: StaticResults {
             max_von_mises: max_vm,
             max_displacement: max_u,
+            load_capacity_factor: match (&min_sf, &min_interlayer) {
+                (Some(a), Some(b)) => Some(a.value.min(b.value)),
+                (Some(a), None) => Some(a.value),
+                _ => None,
+            },
             min_safety_factor: min_sf,
             min_interlayer_safety: min_interlayer,
             error_estimate: sol.error.relative,

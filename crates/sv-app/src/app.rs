@@ -62,6 +62,8 @@ pub struct App {
     field: Field,
     field_values: Option<Vec<f64>>,
     deform_mult: f32,
+    /// Live load multiplier (linear analysis: results scale exactly).
+    load_scale: f64,
     animate: bool,
     anim_phase: f64,
     bands: u32,
@@ -125,6 +127,7 @@ impl App {
             field: Field::VonMises,
             field_values: None,
             deform_mult: 1.0,
+            load_scale: 1.0,
             animate: false,
             anim_phase: 0.0,
             bands: 12,
@@ -255,7 +258,13 @@ impl App {
         if self.field.values(run).is_none() {
             self.field = Field::VonMises;
         }
-        let values = self.field.values(run).unwrap_or_default();
+        let mut values = self.field.values(run).unwrap_or_default();
+        // Linear analysis: stresses and displacements scale with the loads, safety factors inversely.
+        let k = self.load_scale;
+        if k != 1.0 {
+            let inverse = matches!(self.field, Field::SafetyFactor | Field::Interlayer);
+            values.iter_mut().for_each(|v| *v = if inverse { (*v / k).min(10.0) } else { *v * k });
+        }
         let gathered: Vec<f32> = model.surface.gather(&values).iter().map(|&v| v as f32).collect();
         self.renderer.set_scalar(&gathered);
         self.field_values = Some(values);
@@ -936,17 +945,29 @@ impl App {
             ui.label("Deformation");
             ui.add(egui::Slider::new(&mut self.deform_mult, 0.0..=5.0).text("× auto"));
         });
+        ui.horizontal(|ui| {
+            ui.label("Load scale");
+            changed |= ui.add(egui::Slider::new(&mut self.load_scale, 0.05..=10.0).logarithmic(true).text("× loads")).changed();
+        });
+        if let Some(cap) = r.load_capacity_factor {
+            ui.label(format!("First failure at {:.2} × the defined loads", cap));
+            if ui.small_button("Scale to failure").clicked() {
+                self.load_scale = cap;
+                changed = true;
+            }
+        }
         ui.checkbox(&mut self.animate, "Animate load");
         ui.checkbox(&mut self.show_edges, "Feature edges");
         ui.separator();
         egui::Grid::new("summary").num_columns(2).striped(true).show(ui, |ui| {
+            let k = self.load_scale;
             ui.label("Max von Mises");
-            ui.label(format!("{:.3} MPa", r.max_von_mises.value));
+            ui.label(format!("{:.3} MPa", k * r.max_von_mises.value));
             ui.end_row();
             ui.label("Max displacement");
-            ui.label(format!("{:.5} mm", r.max_displacement.value));
+            ui.label(format!("{:.5} mm", k * r.max_displacement.value));
             ui.end_row();
-            if let Some(sf) = &r.min_safety_factor {
+            if let Some(sf) = r.min_safety_factor.as_ref().map(|e| sv_core::Extremum { value: e.value / k, ..e.clone() }) {
                 ui.label("Min safety factor");
                 let color = if sf.value < 1.0 {
                     Color32::from_rgb(230, 60, 50)
@@ -958,7 +979,7 @@ impl App {
                 ui.colored_label(color, format!("{:.2}", sf.value));
                 ui.end_row();
             }
-            if let Some(il) = &r.min_interlayer_safety {
+            if let Some(il) = r.min_interlayer_safety.as_ref().map(|e| sv_core::Extremum { value: e.value / k, ..e.clone() }) {
                 ui.label("Min interlayer safety");
                 let color = if il.value < 1.0 { Color32::from_rgb(230, 60, 50) } else if il.value < 2.0 { Color32::from_rgb(240, 170, 40) } else { Color32::from_rgb(60, 170, 90) };
                 ui.colored_label(color, format!("{:.2}", il.value));

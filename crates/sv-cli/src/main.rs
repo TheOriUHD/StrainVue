@@ -42,6 +42,12 @@ enum Command {
         #[arg(long)]
         device: Option<String>,
     },
+    /// Find the strongest FDM print orientation for a study.
+    Orient {
+        study: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Benchmark CPU and GPU solvers on a generated cantilever.
     Bench {
         /// Cells along the length (cross-section uses length/10); 160 ≈ 1M DOF.
@@ -112,6 +118,7 @@ fn run() -> Result<bool> {
     match cli.command {
         Command::Solve { study, json, out, min_safety_factor, png, png_size, device } => solve(&study, json, out, min_safety_factor, png.as_deref(), &png_size, device),
         Command::Bench { cells, devices } => bench(cells, &devices),
+        Command::Orient { study, json } => orient(&study, json),
         Command::Mesh { input, size, vtu } => mesh(&input, size, vtu.as_deref()),
         Command::Init { path } => init(&path),
         Command::Materials { json } => materials(json),
@@ -204,6 +211,9 @@ fn solve(path: &Path, json: bool, out: Option<PathBuf>, min_sf: Option<f64>, png
     }
     if let Some(il) = &r.min_interlayer_safety {
         println!("  interlayer safety  {:>12.3}      at {}  (layer separation)", il.value, loc(il.location));
+    }
+    if let Some(f) = r.load_capacity_factor {
+        println!("  load capacity      {:>12.3} ×    current loads before first failure (linear estimate)", f);
     }
     println!("  error estimate     {:>11.2} %     (Zienkiewicz-Zhu, energy norm)", 100.0 * r.error_estimate);
     println!("  equilibrium error  {:>12.2e}", r.equilibrium_error);
@@ -323,6 +333,40 @@ fn solve_modal(study: &Study, base: &Path, json: bool, out: Option<PathBuf>, png
         println!("  wrote {}", p.display());
     }
     Ok(s.pass)
+}
+
+fn orient(path: &Path, json: bool) -> Result<bool> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let study = Study::from_toml(&text)?;
+    let base = path.parent().unwrap_or(Path::new("."));
+    let mesh = sv_core::build_mesh(&study, base)?;
+    let t = std::time::Instant::now();
+    let ranked = sv_core::orient::search(&study, &mesh)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&ranked)?);
+        return Ok(true);
+    }
+    println!("print orientation search: {} ({} candidates, {:.1} s)", study.study.name, ranked.len(), t.elapsed().as_secs_f64());
+    println!("{:>4} {:<8} {:>10} {:>10} {:>11} {:>14} {:>12}", "rank", "build", "governing", "strength", "interlayer", "overhang mm²", "max |u| mm");
+    for (i, c) in ranked.iter().enumerate() {
+        println!(
+            "{:>4} {:<8} {:>10.3} {:>10.3} {:>11.3} {:>14.1} {:>12.4}",
+            i + 1,
+            c.label,
+            c.governing_safety,
+            c.strength_safety,
+            c.interlayer_safety,
+            c.overhang_area,
+            c.max_displacement
+        );
+    }
+    let best = &ranked[0];
+    println!("\nnote: compare orientations at the same mesh; confirm the chosen one with a fine mesh (mesh.size ≈ wall thickness).");
+    println!(
+        "\nbest: build direction {:?} ({}) — set [process] build_direction = [{:.3}, {:.3}, {:.3}]",
+        best.build_direction, best.label, best.build_direction[0], best.build_direction[1], best.build_direction[2]
+    );
+    Ok(true)
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32)> {
