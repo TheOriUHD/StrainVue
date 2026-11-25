@@ -384,9 +384,111 @@ pub fn run_static_with_mesh(study: &Study, mesh: Mesh) -> Result<RunOutput> {
         pcg: PcgOptions { rel_tol: study.solver.tolerance, max_iter: study.solver.max_iterations },
         ..Default::default()
     };
-    let sol = sv_fem::solve_linear_static(&prepared.mesh, &mat, &prepared.dirichlet, &prepared.load, &opts)?;
-    let summary = summarize(study, &prepared, &sol);
+    let device = resolve_device(&study.solver.device, 3 * prepared.mesh.nodes.len(), study.solver.method)?;
+    let coords = prepared.mesh.nodes.clone();
+    let mut device_error: Option<anyhow::Error> = None;
+    let sol = sv_fem::solve_linear_static_with(&prepared.mesh, &mat, &prepared.dirichlet, &prepared.load, &mut |k, rhs, u| {
+        let start: Vec<f64> = u.to_vec();
+        let attempt = match &device {
+            Device::Cpu => None,
+            Device::Gpu(index, mode) => Some(sv_gpu::gpu_linear_solve(*index, *mode, k, rhs, u, &coords, &opts)),
+            Device::Plugin(name, index) => Some(plugin_linear_solve(name, *index, k, rhs, u, &coords, &opts)),
+        };
+        match attempt {
+            Some(Ok(r)) if r.stats.converged => return r,
+            Some(Ok(r)) => device_error = Some(anyhow::anyhow!("accelerated solve stalled at relative residual {:.2e}", r.stats.rel_residual)),
+            Some(Err(e)) => device_error = Some(e),
+            None => {}
+        }
+        // Fall back to the FP64 CPU solver (PLAN.md §4.3 escalation).
+        u.copy_from_slice(&start);
+        sv_fem::cpu_linear_solve(k, rhs, u, &coords, &opts)
+    })?;
+    let mut summary = summarize(study, &prepared, &sol);
+    if let Some(e) = device_error {
+        summary.warnings.push(format!("accelerator {} failed, used the CPU instead: {e:#}", study.solver.device));
+    }
     Ok(RunOutput { summary, prepared, solution: sol })
+}
+
+/// Models below this many unknowns solve faster on the CPU (GPU setup dominates).
+pub const GPU_AUTO_MIN_DOFS: usize = 300_000;
+
+/// Where the linear solve runs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Device {
+    Cpu,
+    /// wgpu GPU index (see `sv devices`) and how it is used.
+    Gpu(usize, sv_gpu::GpuMode),
+    /// Native backend plugin name and device index.
+    Plugin(String, u32),
+}
+
+/// Parse a device string: `cpu`, `auto`, `gpu`, `gpu:<i>`, `gpu-resident`, `gpu:<i>-resident`,
+/// or `plugin:<name>[:<i>]`.
+pub fn resolve_device(spec: &str, dofs: usize, method: sv_fem::Method) -> Result<Device> {
+    let spec = spec.trim().to_ascii_lowercase();
+    let (spec, mode) = match spec.strip_suffix("-resident") {
+        Some(s) => (s.to_string(), sv_gpu::GpuMode::Resident),
+        None => (spec.clone(), sv_gpu::GpuMode::Preconditioner),
+    };
+    if method != sv_fem::Method::Amg && spec != "cpu" && spec != "auto" {
+        bail!("accelerators need solver.method = \"amg\"");
+    }
+    let gpu_count = || sv_gpu::devices().len();
+    match spec.as_str() {
+        "cpu" => Ok(Device::Cpu),
+        "auto" => Ok(if method == sv_fem::Method::Amg && dofs >= GPU_AUTO_MIN_DOFS && gpu_count() > 0 { Device::Gpu(0, mode) } else { Device::Cpu }),
+        "gpu" => {
+            if gpu_count() == 0 {
+                bail!("no GPU available (see `sv devices`)");
+            }
+            Ok(Device::Gpu(0, mode))
+        }
+        s if s.starts_with("gpu:") => {
+            let i: usize = s[4..].parse().with_context(|| format!("bad device '{s}'"))?;
+            if i >= gpu_count() {
+                bail!("no GPU with index {i} (see `sv devices`)");
+            }
+            Ok(Device::Gpu(i, mode))
+        }
+        s if s.starts_with("plugin:") => {
+            let rest = &s[7..];
+            let (name, index) = match rest.split_once(':') {
+                Some((n, i)) => (n.to_string(), i.parse().with_context(|| format!("bad device '{s}'"))?),
+                None => (rest.to_string(), 0),
+            };
+            Ok(Device::Plugin(name, index))
+        }
+        _ => bail!("device must be cpu, auto, gpu, gpu:<index>, gpu-resident or plugin:<name>[:<index>] (got '{spec}')"),
+    }
+}
+
+fn plugin_linear_solve(
+    name: &str,
+    index: u32,
+    k: &sv_fem::assembly::Csr,
+    rhs: &[f64],
+    u: &mut [f64],
+    coords: &[[f64; 3]],
+    opts: &SolverOptions,
+) -> Result<sv_fem::LinearSolveReport> {
+    let (plugins, errors) = sv_plugin::discover();
+    let plugin = plugins.iter().find(|p| p.name == name).with_context(|| {
+        format!("no backend plugin '{name}' found in {:?}{}", sv_plugin::search_dirs(), if errors.is_empty() { String::new() } else { format!(" ({})", errors.join("; ")) })
+    })?;
+    let t = std::time::Instant::now();
+    let amg = sv_fem::amg::build_elasticity_amg(k, coords, &opts.amg);
+    let mut m = sv_plugin::PluginVcycle::new(plugin, index, &amg)?;
+    let preconditioner_s = t.elapsed().as_secs_f64();
+    let t = std::time::Instant::now();
+    let mut stats = sv_fem::solver::pcg_flexible(k, rhs, u, &mut m, &opts.pcg);
+    if let Some(e) = m.error.take() {
+        bail!(e);
+    }
+    let dev = plugin.devices().into_iter().find(|d| d.index == index).map(|d| d.name).unwrap_or_default();
+    stats.method = format!("PCG (FP64, CPU) + {name} plugin FP32 SA-AMG ({dev})");
+    Ok(sv_fem::LinearSolveReport { stats, amg_levels: amg.info.clone(), preconditioner_s, solve_s: t.elapsed().as_secs_f64() })
 }
 
 pub fn summarize(study: &Study, p: &Prepared, sol: &StaticSolution) -> Summary {

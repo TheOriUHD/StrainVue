@@ -80,3 +80,24 @@ fn step_file_meshes_when_gmsh_is_available() {
     assert!(m.tets.len() > 500);
     assert!(m.groups.iter().any(|g| g.name == "face:1"));
 }
+
+#[test]
+fn gpu_matches_cpu_when_available() {
+    if sv_gpu::devices().is_empty() {
+        eprintln!("no GPU; skipping");
+        return;
+    }
+    let solve = |device: &str| {
+        let mut s = Study::from_toml(BEAM).unwrap();
+        s.solver.device = device.into();
+        sv_core::run_static(&s, Path::new(".")).unwrap()
+    };
+    let cpu = solve("cpu");
+    for mode in ["gpu", "gpu-resident"] {
+        let gpu = solve(mode);
+        assert!(gpu.summary.solver.method.contains("GPU"), "{mode} did not use the GPU: {}", gpu.summary.solver.method);
+        let max_diff = cpu.solution.displacement.iter().zip(&gpu.solution.displacement).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        let scale = cpu.summary.results.max_displacement.value;
+        assert!(max_diff < 1e-7 * scale, "{mode}: max difference {max_diff} vs scale {scale}");
+    }
+}

@@ -38,6 +38,18 @@ enum Command {
         /// Image size for --png, WIDTHxHEIGHT.
         #[arg(long, default_value = "1600x1000")]
         png_size: String,
+        /// Override the solver device: cpu, gpu, gpu:<index> or auto.
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Benchmark CPU and GPU solvers on a generated cantilever.
+    Bench {
+        /// Cells along the length (cross-section uses length/10); 160 ≈ 1M DOF.
+        #[arg(long, default_value_t = 80)]
+        cells: usize,
+        /// Devices to compare, e.g. "cpu,gpu".
+        #[arg(long, default_value = "cpu,gpu")]
+        devices: String,
     },
     /// Mesh a CAD/STL/MSH file and report mesh statistics (optionally export VTU).
     Mesh {
@@ -98,7 +110,8 @@ fn run() -> Result<bool> {
         rayon::ThreadPoolBuilder::new().num_threads(n).build_global().context("configuring thread pool")?;
     }
     match cli.command {
-        Command::Solve { study, json, out, min_safety_factor, png, png_size } => solve(&study, json, out, min_safety_factor, png.as_deref(), &png_size),
+        Command::Solve { study, json, out, min_safety_factor, png, png_size, device } => solve(&study, json, out, min_safety_factor, png.as_deref(), &png_size, device),
+        Command::Bench { cells, devices } => bench(cells, &devices),
         Command::Mesh { input, size, vtu } => mesh(&input, size, vtu.as_deref()),
         Command::Init { path } => init(&path),
         Command::Materials { json } => materials(json),
@@ -107,9 +120,12 @@ fn run() -> Result<bool> {
     }
 }
 
-fn solve(path: &Path, json: bool, out: Option<PathBuf>, min_sf: Option<f64>, png: Option<&Path>, png_size: &str) -> Result<bool> {
+fn solve(path: &Path, json: bool, out: Option<PathBuf>, min_sf: Option<f64>, png: Option<&Path>, png_size: &str, device: Option<String>) -> Result<bool> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let study = Study::from_toml(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let mut study = Study::from_toml(&text).with_context(|| format!("parsing {}", path.display()))?;
+    if let Some(d) = device {
+        study.solver.device = d;
+    }
     let base = path.parent().unwrap_or(Path::new("."));
     let run = sv_core::run_static(&study, base)?;
     let out_dir = out.unwrap_or_else(|| base.join(&study.output.directory));
@@ -190,6 +206,48 @@ fn solve(path: &Path, json: bool, out: Option<PathBuf>, min_sf: Option<f64>, png
         println!("  result: FAIL");
     }
     Ok(pass)
+}
+
+fn bench(cells: usize, devices: &str) -> Result<bool> {
+    let s = (cells / 10).max(1);
+    let base = format!(
+        "[geometry]\ntype = \"box\"\nsize = [100.0, 10.0, 10.0]\ncells = [{cells}, {s}, {s}]\n[material]\nname = \"steel-1018\"\n\
+         [[constraint]]\ntype = \"fixed\"\nwhere = {{ plane = {{ axis = \"x\", value = 0.0 }} }}\n\
+         [[load]]\ntype = \"force\"\nwhere = {{ plane = {{ axis = \"x\", value = 100.0 }} }}\nvector = [0.0, 0.0, -100.0]\n"
+    );
+    println!("cantilever {cells}x{s}x{s} cells (TET10), {} threads", rayon::current_num_threads());
+    println!("{:<10} {:>10} {:>10} {:>10} {:>10} {:>12} {:>14}  method", "device", "dofs", "assembly", "precond", "solve", "total (s)", "max |u| (mm)");
+    let mut reference: Option<f64> = None;
+    let mut ok = true;
+    for d in devices.split(',').map(str::trim).filter(|d| !d.is_empty()) {
+        let mut study = Study::from_toml(&base)?;
+        study.solver.device = d.to_string();
+        let run = sv_core::run_static(&study, Path::new("."))?;
+        let t = &run.summary.timings;
+        let u = run.summary.results.max_displacement.value;
+        println!(
+            "{:<10} {:>10} {:>10.3} {:>10.3} {:>10.3} {:>12.3} {:>14.9}  {}",
+            d,
+            run.summary.mesh.dofs,
+            t.assembly_s,
+            t.preconditioner_s,
+            t.solve_s,
+            t.total_s(),
+            u,
+            run.summary.solver.method
+        );
+        for w in &run.summary.warnings {
+            println!("           warning: {w}");
+        }
+        if let Some(r) = reference {
+            let rel = (u - r).abs() / r;
+            println!("           difference vs first device: {rel:.2e}");
+            ok &= rel < 1e-6;
+        }
+        reference.get_or_insert(u);
+        ok &= run.summary.pass;
+    }
+    Ok(ok)
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32)> {
@@ -303,7 +361,32 @@ fn devices() -> Result<bool> {
         format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
         rayon::current_num_threads()
     );
+    for g in sv_gpu::devices() {
+        println!(
+            "{:<9} {:<32}{:>7}  {}",
+            format!("gpu:{}", g.index),
+            format!("{} ({})", g.name, g.backend),
+            "-",
+            if g.shader_f64 { "native (solver uses FP32 + FP64 refinement)" } else { "none -> FP32 + FP64 refinement on CPU" }
+        );
+    }
+    let (plugins, errors) = sv_plugin::discover();
+    for p in &plugins {
+        for d in p.devices() {
+            println!(
+                "{:<9} {:<32}{:>7}  {}",
+                format!("plugin:{}:{}", p.name, d.index),
+                format!("{} ({})", d.name, d.api),
+                "-",
+                ["none", "slow", "full rate"][d.fp64.min(2) as usize]
+            );
+        }
+    }
+    for e in errors {
+        println!("plugin error: {e}");
+    }
     println!();
+    println!("backend search path: {}", sv_plugin::search_dirs().iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "));
     match sv_geom::find_gmsh() {
         Some(p) => println!("geometry worker: gmsh {} ({})", sv_geom::gmsh_version().unwrap_or_default(), p.display()),
         None => println!("geometry worker: gmsh NOT FOUND (CAD/STL import disabled)"),

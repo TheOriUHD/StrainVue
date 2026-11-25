@@ -109,3 +109,45 @@ pub fn pcg(a: &Csr, b: &[f64], x: &mut [f64], m: &mut dyn Preconditioner, opt: &
     let converged = rel < opt.rel_tol;
     SolveStats { method, iterations: opt.max_iter, rel_residual: rel, converged, history }
 }
+
+/// Flexible PCG (Polak–Ribière β) for preconditioners that are only approximately
+/// fixed and symmetric, e.g. an FP32 V-cycle on a GPU.
+pub fn pcg_flexible(a: &Csr, b: &[f64], x: &mut [f64], m: &mut dyn Preconditioner, opt: &PcgOptions) -> SolveStats {
+    let n = a.nrows;
+    let method = format!("flexible PCG + {} (FP64)", m.name());
+    let mut history = Vec::new();
+    let mut r = vec![0.0; n];
+    a.spmv(x, &mut r);
+    r.par_iter_mut().zip(b).for_each(|(ri, bi)| *ri = bi - *ri);
+    let b_norm = dot(b, b).sqrt();
+    if b_norm == 0.0 {
+        x.fill(0.0);
+        return SolveStats { method, iterations: 0, rel_residual: 0.0, converged: true, history };
+    }
+    let mut z = vec![0.0; n];
+    m.apply(&r, &mut z);
+    let mut p = z.clone();
+    let mut ap = vec![0.0; n];
+    let mut r_old = r.clone();
+    let mut rz = dot(&r, &z);
+    let mut rel = dot(&r, &r).sqrt() / b_norm;
+    for it in 0..opt.max_iter {
+        if rel < opt.rel_tol {
+            return SolveStats { method, iterations: it, rel_residual: rel, converged: true, history };
+        }
+        a.spmv(&p, &mut ap);
+        let alpha = rz / dot(&p, &ap);
+        x.par_iter_mut().zip(&p).for_each(|(xi, pi)| *xi += alpha * pi);
+        r_old.copy_from_slice(&r);
+        r.par_iter_mut().zip(&ap).for_each(|(ri, api)| *ri -= alpha * api);
+        rel = dot(&r, &r).sqrt() / b_norm;
+        history.push(rel);
+        m.apply(&r, &mut z);
+        let rz_new = dot(&r, &z);
+        let beta = ((rz_new - dot(&r_old, &z)) / rz).max(0.0);
+        rz = rz_new;
+        p.par_iter_mut().zip(&z).for_each(|(pi, zi)| *pi = zi + beta * *pi);
+    }
+    let converged = rel < opt.rel_tol;
+    SolveStats { method, iterations: opt.max_iter, rel_residual: rel, converged, history }
+}

@@ -173,11 +173,18 @@ pub struct SolverSettings {
     pub tolerance: f64,
     #[serde(default = "default_iter")]
     pub max_iterations: usize,
+    /// "cpu", "gpu" (first GPU), "gpu:<index>" (see `sv devices`), or "auto".
+    #[serde(default = "default_device")]
+    pub device: String,
+}
+
+fn default_device() -> String {
+    "auto".into()
 }
 
 impl Default for SolverSettings {
     fn default() -> Self {
-        Self { method: sv_fem::Method::Amg, tolerance: default_tol(), max_iterations: default_iter() }
+        Self { method: sv_fem::Method::Amg, tolerance: default_tol(), max_iterations: default_iter(), device: default_device() }
     }
 }
 

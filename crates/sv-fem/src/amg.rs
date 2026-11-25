@@ -469,3 +469,72 @@ impl DenseCholesky {
         }
     }
 }
+
+/// Read-only view of one AMG level, for device backends that apply the cycle themselves.
+pub struct LevelView<'a> {
+    pub a: &'a Csr,
+    pub inv_diag: &'a [f64],
+    pub lambda_max: f64,
+    /// Prolongation from the next coarser level (None on the coarsest level).
+    pub p: Option<&'a Csr>,
+    pub r: Option<&'a Csr>,
+}
+
+impl Amg {
+    pub fn levels(&self) -> Vec<LevelView<'_>> {
+        self.levels
+            .iter()
+            .map(|l| LevelView { a: &l.a, inv_diag: &l.inv_diag, lambda_max: l.lambda_max, p: l.p.as_ref(), r: l.r.as_ref() })
+            .collect()
+    }
+
+    pub fn smoother_degree(&self) -> usize {
+        self.degree
+    }
+
+    /// Dense inverse of the coarsest operator (row-major), for device-side coarse solves.
+    pub fn coarse_inverse(&self) -> (usize, Vec<f64>) {
+        let n = self.coarse.n;
+        let mut inv = vec![0.0; n * n];
+        let cols: Vec<Vec<f64>> = (0..n)
+            .into_par_iter()
+            .map(|j| {
+                let mut e = vec![0.0; n];
+                e[j] = 1.0;
+                self.coarse.solve(&mut e);
+                e
+            })
+            .collect();
+        for (j, c) in cols.iter().enumerate() {
+            for i in 0..n {
+                inv[i * n + j] = c[i];
+            }
+        }
+        (n, inv)
+    }
+}
+
+/// Chebyshev coefficients used by [`Amg`] smoothing on a level: (1/θ, then (c1, c2) per later step).
+pub fn chebyshev_coefficients(lambda_max: f64, degree: usize) -> (f64, Vec<(f64, f64)>) {
+    let hi = lambda_max;
+    let lo = hi / 30.0;
+    let theta = 0.5 * (hi + lo);
+    let delta = 0.5 * (hi - lo);
+    let sigma = theta / delta;
+    let mut rho = 1.0 / sigma;
+    let mut steps = Vec::new();
+    for _ in 1..degree {
+        let rho_new = 1.0 / (2.0 * sigma - rho);
+        steps.push((rho_new * rho, 2.0 * rho_new / delta));
+        rho = rho_new;
+    }
+    (1.0 / theta, steps)
+}
+
+/// Build the AMG preconditioner for an assembled elasticity operator with eliminated
+/// Dirichlet rows, using rigid-body modes at `coords`.
+pub fn build_elasticity_amg(k: &Csr, coords: &[[f64; 3]], opt: &AmgOptions) -> Amg {
+    let fixed = identity_rows(k);
+    let ns = rigid_body_modes(coords, &fixed);
+    Amg::new(k.clone(), ns, 3, opt)
+}

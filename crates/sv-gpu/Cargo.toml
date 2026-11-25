@@ -1,0 +1,19 @@
+[package]
+name = "sv-gpu"
+description = "StrainVue portable GPU solver backend (wgpu compute: Metal, Vulkan, DX12)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sv-fem.workspace = true
+wgpu = "30"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1"
+anyhow.workspace = true
+serde.workspace = true
+rayon.workspace = true
+
+[lints]
+workspace = true

@@ -76,13 +76,56 @@ pub struct StaticSolution {
     pub colors: usize,
 }
 
-/// Solve K u = f with prescribed displacements.
+/// Callback that solves K u = rhs for [`solve_linear_static_with`].
+pub type LinearSolveFn<'a> = dyn FnMut(&assembly::Csr, &[f64], &mut [f64]) -> LinearSolveReport + 'a;
+
+/// Outcome of the linear solve inside [`solve_linear_static_with`].
+pub struct LinearSolveReport {
+    pub stats: SolveStats,
+    pub amg_levels: Vec<amg::LevelInfo>,
+    pub preconditioner_s: f64,
+    pub solve_s: f64,
+}
+
+/// The default CPU linear solve: PCG with AMG or Jacobi in FP64.
+pub fn cpu_linear_solve(k: &assembly::Csr, rhs: &[f64], u: &mut [f64], coords: &[[f64; 3]], opts: &SolverOptions) -> LinearSolveReport {
+    match opts.method {
+        Method::Jacobi => {
+            let t = Instant::now();
+            let mut m = solver::Jacobi::new(k);
+            let stats = solver::pcg(k, rhs, u, &mut m, &opts.pcg);
+            LinearSolveReport { stats, amg_levels: Vec::new(), preconditioner_s: 0.0, solve_s: t.elapsed().as_secs_f64() }
+        }
+        Method::Amg => {
+            let t = Instant::now();
+            let mut m = amg::build_elasticity_amg(k, coords, &opts.amg);
+            let preconditioner_s = t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            let stats = solver::pcg(k, rhs, u, &mut m, &opts.pcg);
+            LinearSolveReport { stats, amg_levels: m.info.clone(), preconditioner_s, solve_s: t.elapsed().as_secs_f64() }
+        }
+    }
+}
+
+/// Solve K u = f with prescribed displacements on the CPU.
 pub fn solve_linear_static(
     mesh: &Mesh,
     material: &Isotropic,
     bc: &Dirichlet,
     load: &[f64],
     opts: &SolverOptions,
+) -> Result<StaticSolution, AssemblyError> {
+    solve_linear_static_with(mesh, material, bc, load, &mut |k, rhs, u| cpu_linear_solve(k, rhs, u, &mesh.nodes, opts))
+}
+
+/// Solve K u = f with a caller-supplied linear solver (e.g. a GPU backend).
+/// `u` arrives holding the prescribed values and zeros elsewhere.
+pub fn solve_linear_static_with(
+    mesh: &Mesh,
+    material: &Isotropic,
+    bc: &Dirichlet,
+    load: &[f64],
+    linear_solve: &mut LinearSolveFn<'_>,
 ) -> Result<StaticSolution, AssemblyError> {
     let ndof = 3 * mesh.nodes.len();
     assert_eq!(bc.value.len(), ndof);
@@ -106,27 +149,10 @@ pub fn solve_linear_static(
     timings.boundary_conditions_s = t.elapsed().as_secs_f64();
 
     let nnz = k.nnz();
-    let (stats, amg_levels) = match opts.method {
-        Method::Jacobi => {
-            let t = Instant::now();
-            let mut m = solver::Jacobi::new(&k);
-            let stats = solver::pcg(&k, &rhs, &mut u, &mut m, &opts.pcg);
-            timings.solve_s = t.elapsed().as_secs_f64();
-            (stats, Vec::new())
-        }
-        Method::Amg => {
-            let t = Instant::now();
-            let fixed = amg::identity_rows(&k);
-            let ns = amg::rigid_body_modes(&mesh.nodes, &fixed);
-            // The hierarchy keeps its own copy of the finest operator.
-            let mut m = amg::Amg::new(k.clone(), ns, 3, &opts.amg);
-            timings.preconditioner_s = t.elapsed().as_secs_f64();
-            let t = Instant::now();
-            let stats = solver::pcg(&k, &rhs, &mut u, &mut m, &opts.pcg);
-            timings.solve_s = t.elapsed().as_secs_f64();
-            (stats, m.info.clone())
-        }
-    };
+    let report = linear_solve(&k, &rhs, &mut u);
+    timings.preconditioner_s = report.preconditioner_s;
+    timings.solve_s = report.solve_s;
+    let (stats, amg_levels) = (report.stats, report.amg_levels);
     drop(k);
 
     let t = Instant::now();
