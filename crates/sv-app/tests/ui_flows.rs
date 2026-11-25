@@ -1,0 +1,212 @@
+//! End-to-end UI tests: the real app, driven by clicks on buttons and on the 3D part.
+//! Screenshots go to $STRAINVUE_SHOTS (if set) for review.
+
+use eframe::egui::{Event, Modifiers, PointerButton, Pos2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use std::path::{Path, PathBuf};
+use sv_app::app::{App, Display};
+use sv_core::study::{Constraint, Load};
+
+fn examples() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples")
+}
+
+fn app_with(path: &Path) -> Harness<'static, App> {
+    let path = path.to_path_buf();
+    let mut h = Harness::builder()
+        .with_size([1400.0, 900.0])
+        .with_max_steps(10_000)
+        .wgpu()
+        .build_eframe(move |cc| App::new(cc, Some(path)));
+    settle(&mut h);
+    h
+}
+
+/// Step until no background work is running (meshing, solving, breaking test).
+fn settle(h: &mut Harness<'static, App>) {
+    for _ in 0..4000 {
+        h.step();
+        if h.state().idle() {
+            for _ in 0..4 {
+                h.step();
+            }
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("app did not settle");
+}
+
+fn click_at(h: &mut Harness<'static, App>, p: Pos2, modifiers: Modifiers) {
+    h.event(Event::PointerMoved(p));
+    h.step();
+    h.event_modifiers(
+        Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers },
+        modifiers,
+    );
+    h.step();
+    h.event_modifiers(
+        Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers },
+        modifiers,
+    );
+    h.step();
+    h.step();
+}
+
+/// Click a face region of the part in the viewport.
+fn click_region(h: &mut Harness<'static, App>, region: &str) {
+    let p = h.state().screen_point_of(region).unwrap_or_else(|| panic!("{region} not visible"));
+    click_at(h, p, Modifiers::NONE);
+}
+
+fn click_label(h: &mut Harness<'static, App>, label: &str) {
+    h.get_all_by_label(label).next().unwrap_or_else(|| panic!("no '{label}' on screen")).click();
+    h.step();
+    h.step();
+}
+
+fn shot(h: &mut Harness<'static, App>, name: &str) {
+    if let Some(dir) = std::env::var_os("STRAINVUE_SHOTS") {
+        h.step();
+        let img = h.render().expect("render");
+        img.save(Path::new(&dir).join(format!("{name}.png"))).unwrap();
+    }
+}
+
+/// Bracket: screw the wall hole, hang a weight on the base hole, solve, change the
+/// material, run the breaking test.
+#[test]
+fn bracket_screw_weight_solve_and_break() {
+    let mut h = app_with(&examples().join("bracket.step"));
+    assert!(h.state().has_model(), "{:?}", h.state().error());
+    shot(&mut h, "01_opened");
+    let holes = h.state().holes();
+    let wall = holes.iter().find(|x| x.1[0].abs() > 0.9).expect("wall hole along x").0.clone();
+    let base = holes.iter().find(|x| x.1[2].abs() > 0.9).expect("base hole along z").0.clone();
+
+    // Click the wall hole: choices appear; pick Screw.
+    click_region(&mut h, &wall[0]);
+    shot(&mut h, "02_hole_clicked");
+    click_label(&mut h, "Screw");
+    assert!(
+        matches!(h.state().study().constraints.as_slice(), [Constraint::Bolt { .. }]),
+        "{:?}",
+        h.state().study().constraints
+    );
+
+    // Click the base hole and hang a weight on it.
+    click_region(&mut h, &base[0]);
+    click_label(&mut h, "Weight");
+    let w = h.state().study().loads.iter().find(|l| matches!(l, Load::Weight { .. })).cloned().expect("weight added");
+    let Load::Weight { via_bolt, direction, .. } = w else { unreachable!() };
+    assert!(via_bolt, "a weight on a hole hangs on a bolt");
+    assert_eq!(direction, [0.0, 0.0, -1.0]);
+    shot(&mut h, "03_weight_added");
+
+    // Changing the direction applies at once.
+    click_label(&mut h, "+X");
+    let Some(Load::Weight { direction, .. }) = h.state().study().loads.first().cloned() else { panic!() };
+    assert_eq!(direction, [1.0, 0.0, 0.0]);
+    click_label(&mut h, "Down −Z");
+    shot(&mut h, "04_direction_back_down");
+
+    // Solve: a verdict with the safety factor.
+    click_label(&mut h, "Solve");
+    settle(&mut h);
+    assert_eq!(h.state().display(), Display::Results);
+    let sf_al = h.state().safety_factor().expect("safety factor");
+    assert!(h.query_by_label_contains("of its strength").is_some(), "verdict shown");
+    shot(&mut h, "05_results_aluminium");
+
+    // Switch to steel: a different answer (stronger material, same stress).
+    click_label(&mut h, "Setup");
+    h.get_all_by_label_contains("Material:").next().unwrap().click();
+    h.step();
+    click_label(&mut h, "Steel AISI 4140, quenched & tempered");
+    click_label(&mut h, "Solve");
+    settle(&mut h);
+    let sf_steel = h.state().safety_factor().expect("safety factor");
+    let ratio = sf_steel / sf_al;
+    assert!((ratio - 655.0 / 276.0).abs() < 0.05 * 655.0 / 276.0, "steel/al safety ratio {ratio}");
+    shot(&mut h, "06_results_steel");
+
+    // Breaking test: live steps, first damage matching the linear safety factor.
+    click_label(&mut h, "Breaking test");
+    for _ in 0..20 {
+        h.step();
+    }
+    shot(&mut h, "07_breaking_live");
+    settle(&mut h);
+    let (steps, first) = h.state().breaking_result().expect("breaking test finished");
+    let first = first.expect("fails at some load");
+    assert!(steps > 10, "{steps} steps");
+    assert!((first - sf_steel).abs() < 0.02 * sf_steel, "breaking factor {first} vs safety factor {sf_steel}");
+    shot(&mut h, "08_breaking_done");
+}
+
+/// A load on the same face as a support is flagged, not reported as "unbreakable".
+#[test]
+fn load_on_held_face_is_flagged() {
+    let mut h = app_with(&examples().join("bracket.step"));
+    let face = h.state().region_extreme(0, false).expect("wall face"); // the x = 0 face
+    click_region(&mut h, &face);
+    click_label(&mut h, "Fixed");
+    // Clicking a used face selects its support; pick the face again with the selection cleared.
+    click_at(&mut h, Pos2::new(700.0, 120.0), Modifiers::NONE); // empty space
+    click_region(&mut h, &face);
+    click_label(&mut h, "Delete");
+    click_region(&mut h, &face);
+    click_label(&mut h, "Fixed");
+    // Add a force on the same face through + Add (then pick the face).
+    h.get_all_by_label("+ Add").nth(1).expect("loads + Add").click();
+    h.step();
+    h.step();
+    shot(&mut h, "09a_add_menu");
+    click_label(&mut h, "Force");
+    click_region(&mut h, &face);
+    click_label(&mut h, "Done");
+    click_label(&mut h, "Solve");
+    settle(&mut h);
+    let w = h.state().result_warnings();
+    assert!(w.iter().any(|w| w.contains("held face")), "{w:?}");
+    shot(&mut h, "09_load_on_held_face");
+}
+
+/// Advanced mode: a printed part (layer lines), a force on a flat face, a stress solve,
+/// then a vibration analysis.
+#[test]
+fn advanced_print_force_and_vibration() {
+    let mut h = app_with(&examples().join("bracket.step"));
+    click_label(&mut h, "Advanced");
+    assert_eq!(h.state().mode(), sv_app::app::Mode::Advanced);
+    // Printed in PLA.
+    h.get_all_by_label_contains("Material:").next().unwrap().click();
+    h.step();
+    click_label(&mut h, "FDM print");
+    shot(&mut h, "10_advanced_fdm");
+    // Hold the wall face, push down on the top of the base.
+    let wall = h.state().region_extreme(0, false).unwrap();
+    let end = h.state().region_facing([0.0, 0.0, 1.0], false).expect("base top face");
+    click_region(&mut h, &wall);
+    click_label(&mut h, "Fixed");
+    click_at(&mut h, Pos2::new(700.0, 120.0), Modifiers::NONE);
+    click_region(&mut h, &end);
+    click_label(&mut h, "Force");
+    assert!(matches!(h.state().study().loads.as_slice(), [Load::Force { .. }]));
+    shot(&mut h, "11_force_on_face");
+    click_label(&mut h, "Solve");
+    settle(&mut h);
+    let sf = h.state().safety_factor().expect("safety factor");
+    assert!(sf.is_finite() && sf > 0.0, "{sf}");
+    assert!(h.state().result_warnings().iter().all(|w| !w.contains("held face")));
+    shot(&mut h, "12_advanced_results");
+    // Vibration modes.
+    click_label(&mut h, "Setup");
+    click_label(&mut h, "Vibration");
+    click_label(&mut h, "Solve Modes");
+    settle(&mut h);
+    assert_eq!(h.state().display(), Display::Results);
+    assert!(!h.state().strength_scale_active(), "mode shapes use their own colour range");
+    shot(&mut h, "13_modes");
+}

@@ -108,6 +108,7 @@ impl App {
                         let on = current.as_deref() == Some(m.id);
                         if material_row(ui, m, on).clicked() && !on {
                             self.study.material = spec_for(m);
+                            self.material_open = false;
                             if !q.is_empty() {
                                 self.study.process.get_or_insert_with(Default::default).kind = process_of(m);
                             }

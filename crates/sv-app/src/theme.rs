@@ -319,16 +319,6 @@ pub fn list_row(ui: &mut egui::Ui, selected: bool, title: &str, detail: &str, ta
     resp
 }
 
-/// Text-only action ("+ Add load").
-pub fn link_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let resp =
-        ui.add(egui::Label::new(egui::RichText::new(text).color(ACCENT_HOVER).size(13.0)).sense(egui::Sense::click()));
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
 /// Frame for floating viewport overlays (legend, view tools): square, hairline border.
 pub fn overlay_frame() -> egui::Frame {
     egui::Frame::new()
@@ -336,49 +326,4 @@ pub fn overlay_frame() -> egui::Frame {
         .stroke(Stroke::new(1.0, BORDER_STRONG))
         .corner_radius(CornerRadius::same(RADIUS))
         .inner_margin(Margin::symmetric(8, 6))
-}
-
-/// Document-style tab strip: the active tab is filled with the panel colour and open at
-/// the bottom, so it joins the content below; inactive tabs sit flat on the bar.
-/// Returns the index clicked.
-pub fn tab_strip(ui: &mut egui::Ui, tabs: &[(&str, bool)], active: usize) -> Option<usize> {
-    let font = FontId::proportional(13.5);
-    let h = ui.available_height();
-    let bottom = ui.max_rect().bottom();
-    let mut clicked = None;
-    for (i, (label, enabled)) in tabs.iter().enumerate() {
-        let w = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), TEXT).size().x + 32.0;
-        let sense = if *enabled { egui::Sense::click() } else { egui::Sense::hover() };
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w.max(96.0), h), sense);
-        let rect =
-            egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top() + 5.0), egui::pos2(rect.right(), bottom));
-        let on = i == active;
-        let p = ui.painter();
-        if on {
-            p.rect_filled(rect, CornerRadius::ZERO, BG_APP);
-            let s = Stroke::new(1.0, BORDER_STRONG);
-            p.vline(rect.left(), rect.y_range(), s);
-            p.vline(rect.right(), rect.y_range(), s);
-            p.hline(rect.x_range(), rect.top(), s);
-            p.hline(rect.left()..=rect.right(), rect.top(), Stroke::new(2.0, ACCENT));
-        } else if resp.hovered() && *enabled {
-            p.rect_filled(rect.shrink2(Vec2::new(1.0, 0.0)), CornerRadius::ZERO, BG_HOVER);
-        }
-        let color = if !enabled {
-            TEXT_FAINT
-        } else if on {
-            Color32::WHITE
-        } else if resp.hovered() {
-            TEXT
-        } else {
-            TEXT_DIM
-        };
-        p.text(rect.center(), egui::Align2::CENTER_CENTER, *label, font.clone(), color);
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, *enabled, on, *label));
-        if resp.clicked() && *enabled && !on {
-            clicked = Some(i);
-        }
-        ui.add_space(1.0);
-    }
-    clicked
 }

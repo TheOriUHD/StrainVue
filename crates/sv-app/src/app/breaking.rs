@@ -1,0 +1,472 @@
+//! Breaking-point test: all loads (except own weight) rise together, step by step, each
+//! step a real solve, until the part fails. Steps stream to the view while solving.
+
+use super::*;
+use crate::theme::{self, DANGER, OK, TEXT, TEXT_DIM, TEXT_FAINT, WARN};
+use eframe::egui::{Align2, CornerRadius, FontId, Margin, RichText};
+use std::sync::atomic::{AtomicBool, Ordering};
+use sv_core::loadtest::{Governing, Step, StepEvent, TestResult};
+use sv_core::process::FailureMode;
+
+pub(super) enum RampMsg {
+    Step(Box<Step>),
+    Done(Result<Box<TestResult>, String>),
+    Buckling(Option<f64>),
+}
+
+#[derive(Default)]
+pub(super) struct RampState {
+    pub steps: Vec<Step>,
+    pub result: Option<TestResult>,
+    pub job: Option<Receiver<RampMsg>>,
+    pub cancel: Arc<AtomicBool>,
+    /// Load factor shown (follows the newest step while solving).
+    pub show: f64,
+    pub playing: bool,
+    pub scrubbing: bool,
+    pub deform_scale: f32,
+    pub uploaded: Option<(usize, u32)>,
+    pub error: Option<String>,
+    /// Buckling factor (computed after the ramp).
+    pub buckling: Option<f64>,
+    pub buckling_done: bool,
+}
+
+impl RampState {
+    pub fn reset(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        *self = RampState::default();
+    }
+    pub fn last(&self) -> f64 {
+        self.steps.last().map_or(0.0, |s| s.kg)
+    }
+    pub fn running(&self) -> bool {
+        self.job.is_some()
+    }
+    fn step_at(&self, m: f64) -> Option<&Step> {
+        let i = self.steps.partition_point(|s| s.kg <= m).saturating_sub(1);
+        self.steps.get(i.min(self.steps.len().saturating_sub(1)))
+    }
+    fn failure(&self) -> Option<&Step> {
+        self.steps.iter().find(|s| s.event != StepEvent::Holding)
+    }
+    fn broken(&self) -> Option<&Step> {
+        self.steps.iter().find(|s| s.event == StepEvent::Break)
+    }
+}
+
+/// "2.4×" or, with a single weight in the study, "2.4× (120 kg)".
+pub(super) fn fmt_factor(study: &Study, f: f64) -> String {
+    let weights: Vec<f64> =
+        study.loads.iter().filter_map(|l| if let Load::Weight { mass, .. } = l { Some(*mass) } else { None }).collect();
+    let others = study.loads.iter().filter(|l| !matches!(l, Load::Weight { .. } | Load::Gravity { .. })).count();
+    let x = if f >= 100.0 { format!("{f:.0}×") } else { format!("{f:.2}×") };
+    if weights.len() == 1 && others == 0 { format!("{} ({x})", fmt_kg(weights[0] * f)) } else { x }
+}
+
+pub(super) fn fmt_kg(kg: f64) -> String {
+    if kg >= 1000.0 {
+        format!("{:.2} t", kg / 1000.0)
+    } else if kg >= 100.0 {
+        format!("{kg:.0} kg")
+    } else if kg >= 1.0 {
+        format!("{kg:.1} kg")
+    } else {
+        format!("{:.0} g", kg * 1000.0)
+    }
+}
+
+impl App {
+    /// Start the breaking-point test on the current study and mesh.
+    pub(super) fn ramp_run(&mut self, ctx: &egui::Context) {
+        let Some(model) = &self.model else { return };
+        if self.study.constraints.is_empty() || self.study.loads.iter().all(|l| matches!(l, Load::Gravity { .. })) {
+            self.ramp.error = Some("Add a support and a load first.".into());
+            return;
+        }
+        self.ramp.reset();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ramp.cancel = cancel.clone();
+        let study = self.study.clone();
+        let mesh = (*model.mesh).clone();
+        let size = self.study.mesh.size;
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let send = |m: RampMsg| {
+                let _ = tx.send(m);
+                ctx.request_repaint();
+            };
+            let r = sv_core::loadtest::ramp_loads(
+                &study,
+                mesh,
+                size,
+                3.0,
+                &mut |step| {
+                    send(RampMsg::Step(Box::new(step)));
+                    !cancel.load(Ordering::Relaxed)
+                },
+                true,
+            );
+            match r {
+                Ok((r, fields)) => {
+                    send(RampMsg::Done(Ok(Box::new(r))));
+                    if !cancel.load(Ordering::Relaxed) {
+                        send(RampMsg::Buckling(sv_core::loadtest::buckling_factor(&study, &fields).ok().flatten()));
+                    }
+                }
+                Err(e) => send(RampMsg::Done(Err(format!("{e:#}")))),
+            }
+        });
+        self.ramp.job = Some(rx);
+        self.display = Display::Breaking;
+        self.scene_key = 0;
+    }
+
+    pub(super) fn ramp_poll(&mut self) {
+        let Some(rx) = &self.ramp.job else { return };
+        let mut msgs = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            msgs.push(m);
+        }
+        for m in msgs {
+            match m {
+                RampMsg::Step(step) => {
+                    if self.ramp.deform_scale == 0.0
+                        && step.kg > 0.0
+                        && let Some(model) = &self.model
+                    {
+                        // Early steps are ~1/18 of the failure load: show that deflection at 5 % of the part.
+                        let peak: Vec<f64> = step.u.iter().map(|v| *v as f64 * 18.0).collect();
+                        self.ramp.deform_scale = sv_render::auto_deform_scale(&peak, model.surface.radius(), 0.05);
+                    }
+                    self.status = format!(
+                        "Breaking test: step {} at {} of your loads",
+                        self.ramp.steps.len() + 1,
+                        fmt_factor(&self.study, step.kg)
+                    );
+                    self.ramp.steps.push(*step);
+                }
+                RampMsg::Done(Ok(r)) => {
+                    self.status = format!("Breaking test: {} steps in {:.1} s", r.steps, r.seconds);
+                    self.ramp.result = Some(*r);
+                }
+                RampMsg::Done(Err(e)) => {
+                    self.ramp.error = Some(e);
+                    self.ramp.job = None;
+                }
+                RampMsg::Buckling(b) => {
+                    self.ramp.buckling = b;
+                    self.ramp.buckling_done = true;
+                    self.ramp.job = None;
+                }
+            }
+        }
+        if self.ramp.result.is_some() && self.ramp.cancel.load(Ordering::Relaxed) {
+            self.ramp.job = None;
+        }
+    }
+
+    /// Per frame while showing the breaking test: move the shown factor and upload the
+    /// interpolated state.
+    pub(super) fn ramp_frame(&mut self, dt: f64) {
+        if self.ramp.steps.is_empty() {
+            return;
+        }
+        let Some(model) = &self.model else { return };
+        if model.mesh.nodes.len() * 3 != self.ramp.steps[0].u.len() {
+            return;
+        }
+        let dt = dt.min(0.05);
+        let last = self.ramp.last();
+        if self.ramp.playing {
+            self.ramp.show += last / 4.0 * dt;
+            if self.ramp.show >= last {
+                self.ramp.show = last;
+                self.ramp.playing = false;
+            }
+        } else if !self.ramp.scrubbing {
+            let gap = last - self.ramp.show;
+            self.ramp.show += gap * (1.0 - (-dt * 6.0).exp());
+            if gap.abs() < 1e-6 * last.max(1e-9) {
+                self.ramp.show = last;
+            }
+        }
+        let m = self.ramp.show.clamp(0.0, last);
+        let steps = &self.ramp.steps;
+        let i = steps.partition_point(|s| s.kg <= m).saturating_sub(1).min(steps.len() - 1);
+        let j = (i + 1).min(steps.len() - 1);
+        let t = if j > i && steps[j].kg > steps[i].kg {
+            ((m - steps[i].kg) / (steps[j].kg - steps[i].kg)) as f32
+        } else {
+            0.0
+        };
+        let key = (i, (t * 4096.0) as u32);
+        if self.ramp.uploaded == Some(key) {
+            return;
+        }
+        self.ramp.uploaded = Some(key);
+        let (a, b) = (&steps[i], &steps[j]);
+        let disp: Vec<[f32; 3]> = model
+            .surface
+            .node
+            .iter()
+            .map(|&n| {
+                let n = 3 * n as usize;
+                [0, 1, 2].map(|c| a.u[n + c] + t * (b.u[n + c] - a.u[n + c]))
+            })
+            .collect();
+        self.renderer.set_displacement(Some(&disp));
+        let util: Vec<f32> = model
+            .surface
+            .node
+            .iter()
+            .map(|&n| {
+                let n = n as usize;
+                a.utilisation[n] + t * (b.utilisation[n] - a.utilisation[n])
+            })
+            .collect();
+        self.renderer.set_scalar(&util);
+    }
+
+    /// Right panel while the breaking test is shown.
+    pub(super) fn ramp_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Breaking test").strong().size(15.0).color(Color32::WHITE));
+            if self.ramp.running() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::tool_button(ui, "Stop", false).clicked() {
+                        self.ramp.cancel.store(true, Ordering::Relaxed);
+                    }
+                    ui.spinner();
+                });
+            }
+        });
+        ui.label(
+            RichText::new("Your loads rise together until the part fails. Own weight stays as it is.")
+                .size(12.5)
+                .color(TEXT_DIM),
+        );
+        ui.add_space(6.0);
+        if let Some(e) = &self.ramp.error {
+            ui.label(RichText::new(e).color(DANGER));
+            return;
+        }
+        if self.ramp.steps.is_empty() {
+            ui.label(RichText::new("Setting up the solver…").color(TEXT_DIM));
+            return;
+        }
+        let study = self.study.clone();
+        match &self.ramp.result {
+            None => {
+                let last = self.ramp.steps.last().unwrap();
+                let head = match self.ramp.failure() {
+                    Some(f) => format!("Damage from {}", fmt_factor(&study, f.kg)),
+                    None => format!("Holding {}", fmt_factor(&study, last.kg)),
+                };
+                verdict(ui, WARN, "TESTING", &head, &format!("{:.0} % of strength used", 100.0 * last.peak));
+            }
+            Some(r) if r.unloaded_utilisation.is_some() => {
+                let u = r.unloaded_utilisation.unwrap_or(1.0);
+                let tightened =
+                    study.constraints.iter().any(|c| matches!(c, Constraint::Bolt { preload: Some(_), .. }));
+                let why = if tightened {
+                    format!(
+                        "Tightening the screws already uses {:.0} % of the strength. Set them to Snug or lower the clamp force.",
+                        100.0 * u
+                    )
+                } else {
+                    format!("Its own weight already uses {:.0} % of the strength.", 100.0 * u)
+                };
+                verdict(ui, DANGER, "FAILS WITH NO LOAD", "Overloaded before any load is added", &why);
+            }
+            Some(r) => match r.capacity_kg {
+                Some(cap) => {
+                    let (word, color) = if cap >= 2.0 {
+                        ("HOLDS", OK)
+                    } else if cap >= 1.0 {
+                        ("HOLDS, LOW MARGIN", WARN)
+                    } else {
+                        ("FAILS", DANGER)
+                    };
+                    let why = match r.governing {
+                        Some(Governing::Delamination) => "first damage: the printed layers separate",
+                        Some(Governing::Buckling) => "first damage: it buckles",
+                        _ => "first damage: the material yields",
+                    };
+                    let brk =
+                        r.break_kg.map_or(String::new(), |b| format!(", breaks at about {}", fmt_factor(&study, b)));
+                    verdict(
+                        ui,
+                        color,
+                        word,
+                        &format!("First damage at {} your loads", fmt_factor(&study, cap)),
+                        &format!("{why}{brk}"),
+                    );
+                }
+                None => verdict(
+                    ui,
+                    OK,
+                    "DOES NOT FAIL",
+                    "Holds well past 3× your loads",
+                    "The loads barely stress the part. Check that they are not on held faces.",
+                ),
+            },
+        }
+        if let Some(r) = &self.ramp.result {
+            for w in &r.warnings {
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("⚠ {w}")).size(12.5).color(WARN));
+            }
+            theme::section(ui, "Failure loads");
+            let f = |v: Option<f64>| v.map_or("—".to_string(), |x| fmt_factor(&study, x));
+            theme::row(ui, "First damage", |ui| ui.label(theme::value_text(f(r.first_failure_kg))));
+            theme::row(ui, "Breaks (est.)", |ui| ui.label(theme::value_text(f(r.break_kg))));
+            theme::row(ui, "Buckles", |ui| {
+                if self.ramp.buckling_done {
+                    ui.label(theme::value_text(f(self.ramp.buckling)))
+                } else {
+                    ui.label(RichText::new("checking…").color(TEXT_DIM))
+                }
+            });
+        }
+        theme::section(ui, "Replay");
+        let last = self.ramp.last();
+        theme::row(ui, "Load shown", |ui| {
+            ui.label(RichText::new(fmt_factor(&study, self.ramp.show)).monospace().strong().color(Color32::WHITE))
+        });
+        let mut m = self.ramp.show;
+        let resp = ui
+            .add_sized([ui.available_width(), 18.0], egui::Slider::new(&mut m, 0.0..=last.max(1e-9)).show_value(false));
+        if resp.changed() {
+            self.ramp.show = m;
+            self.ramp.scrubbing = true;
+            self.ramp.playing = false;
+        }
+        ui.horizontal(|ui| {
+            let label = if self.ramp.playing { "Pause" } else { "Play" };
+            if ui.add_enabled(!self.ramp.running(), egui::Button::new(label)).clicked() {
+                if !self.ramp.playing && self.ramp.show >= last * 0.999 {
+                    self.ramp.show = 0.0;
+                }
+                self.ramp.playing = !self.ramp.playing;
+                self.ramp.scrubbing = false;
+            }
+            ui.label(RichText::new(format!("{} solved steps", self.ramp.steps.len())).size(12.5).color(TEXT_DIM));
+        });
+        if let Some(st) = self.ramp.step_at(self.ramp.show) {
+            if let Some(c) = st.contact {
+                theme::row(ui, "In contact", |ui| ui.label(theme::value_text(format!("{:.0} %", 100.0 * c))));
+            }
+            for (name, t, proof) in &st.bolts {
+                theme::row(ui, name, |ui| {
+                    let col = if t > proof { DANGER } else { TEXT };
+                    ui.label(
+                        RichText::new(format!("{:.2} kN ({:.0} % proof)", t / 1000.0, 100.0 * t / proof))
+                            .monospace()
+                            .color(col),
+                    )
+                });
+            }
+        }
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("Elastic material, typical data. Metals carry more after first yield; plastics creep. Aim for 2× or more.")
+                .size(12.0)
+                .color(TEXT_FAINT),
+        );
+    }
+
+    /// Viewport readout and failure marker during the breaking test.
+    pub(super) fn ramp_overlay(&self, ui: &egui::Ui, rect: Rect) {
+        if self.ramp.steps.is_empty() {
+            return;
+        }
+        let m = self.ramp.show;
+        let first = self.ramp.failure();
+        let failed = first.is_some_and(|f| m >= f.kg * 0.9999);
+        let broken = self.ramp.broken().is_some_and(|f| m >= f.kg * 0.9999);
+        let Some(st) = self.ramp.step_at(m) else { return };
+        egui::Area::new(egui::Id::unique("ramp_hud"))
+            .fixed_pos(rect.left_top() + Vec2::new(10.0, 46.0))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                theme::overlay_frame().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("LOAD").size(11.0).color(TEXT_DIM).strong());
+                        if self.ramp.running() {
+                            ui.label(RichText::new("● LIVE").size(11.0).color(DANGER).strong());
+                        }
+                    });
+                    ui.label(RichText::new(fmt_factor(&self.study, m)).size(24.0).strong().color(if failed {
+                        DANGER
+                    } else {
+                        Color32::WHITE
+                    }));
+                    let state = if broken {
+                        "BREAKS"
+                    } else if failed {
+                        match first.map(|f| f.mode) {
+                            Some(FailureMode::Delamination) => "LAYERS SEPARATE",
+                            _ => "YIELDS",
+                        }
+                    } else {
+                        "HOLDING"
+                    };
+                    ui.label(RichText::new(state).size(12.5).strong().color(if failed { DANGER } else { OK }));
+                    ui.add_space(4.0);
+                    let (bar, _) = ui.allocate_exact_size(Vec2::new(170.0, 9.0), Sense::hover());
+                    for k in 0..34 {
+                        let t0 = k as f32 / 34.0;
+                        let seg = Rect::from_min_max(
+                            Pos2::new(bar.left() + t0 * bar.width(), bar.top()),
+                            Pos2::new(bar.left() + (t0 + 1.0 / 34.0) * bar.width(), bar.bottom()),
+                        );
+                        ui.painter().rect_filled(seg, 0.0, super::ui::turbo_pub(t0));
+                    }
+                    let x = bar.left() + (st.peak.min(1.0) as f32) * bar.width();
+                    ui.painter().vline(x, bar.top() - 3.0..=bar.bottom() + 3.0, Stroke::new(2.0, Color32::WHITE));
+                    ui.label(
+                        RichText::new(format!("{:.0} % of strength used", 100.0 * st.peak)).size(12.0).color(TEXT_DIM),
+                    );
+                });
+            });
+        if failed
+            && let Some(f) = first
+            && let Some(model) = &self.model
+            && f.peak_node < model.mesh.nodes.len()
+        {
+            let n = f.peak_node;
+            let s = self.ramp.deform_scale as f64;
+            let p = [0, 1, 2].map(|c| model.mesh.nodes[n][c] + s * st.u[3 * n + c] as f64);
+            if let Some(sp) = self.to_screen(rect, p) {
+                let painter = ui.painter();
+                let pulse = (ui.input(|i| i.time) * 4.0).sin() as f32 * 3.0;
+                painter.circle_stroke(sp, 14.0 + pulse, Stroke::new(2.0, DANGER));
+                painter.circle_filled(sp, 3.0, DANGER);
+                painter.text(
+                    sp + Vec2::new(20.0, -18.0),
+                    Align2::LEFT_BOTTOM,
+                    if broken { "breaks here" } else { "fails here" },
+                    FontId::proportional(13.0),
+                    DANGER,
+                );
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+}
+
+pub(super) fn verdict(ui: &mut egui::Ui, color: Color32, word: &str, headline: &str, why: &str) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.14))
+        .stroke(Stroke::new(1.0, color))
+        .corner_radius(CornerRadius::same(theme::RADIUS))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(word).strong().size(13.0).color(color));
+            ui.add(egui::Label::new(RichText::new(headline).size(19.0).strong().color(Color32::WHITE)).wrap());
+            ui.add(egui::Label::new(RichText::new(why).size(12.5).color(TEXT)).wrap());
+        });
+}

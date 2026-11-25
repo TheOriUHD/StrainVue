@@ -1,8 +1,6 @@
 //! StrainVue desktop application.
 
-mod app;
-mod fields;
-mod theme;
+use sv_app::app;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {

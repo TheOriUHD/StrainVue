@@ -223,6 +223,8 @@ pub struct Prepared {
     pub applied: Vec<(String, [f64; 3])>,
     /// Bolts found in constraints and loads (for display and reporting).
     pub bolts: Vec<BoltInfo>,
+    /// Setup problems worth telling the user (e.g. a load on a held face).
+    pub warnings: Vec<String>,
 }
 
 /// A bolt placed in a hole, for display: head side, washer size, and whether it is a support.
@@ -312,16 +314,19 @@ pub fn prepare(study: &Study, mesh: Mesh) -> Result<Prepared> {
 
     let mut load = vec![0.0; ndof];
     let mut applied = Vec::new();
+    let mut warnings = Vec::new();
     for (i, l) in study.loads.iter().enumerate() {
         let mut f = vec![0.0; ndof];
-        let label = match l {
-            Load::Force { name, .. }
-            | Load::Traction { name, .. }
-            | Load::Pressure { name, .. }
-            | Load::Gravity { name, .. }
-            | Load::Bolt { name, .. } => name.clone(),
-        }
-        .unwrap_or_else(|| format!("load {}", i + 1));
+        let kind = match l {
+            Load::Weight { mass, .. } => format!("weight {mass} kg"),
+            Load::Force { .. } => "force".into(),
+            Load::Traction { .. } => "traction".into(),
+            Load::Pressure { .. } => "pressure".into(),
+            Load::Gravity { .. } => "own weight".into(),
+            Load::Bolt { .. } => "bolt force".into(),
+        };
+        let l = &l.resolved();
+        let label = l.name().clone().unwrap_or_else(|| format!("{kind} (load {})", i + 1));
         let faces_for = |on: &Selector| -> Result<Vec<BoundaryFace>> {
             let faces = select_faces(&mesh, &boundary, on)?;
             if faces.is_empty() {
@@ -337,6 +342,7 @@ pub fn prepare(study: &Study, mesh: Mesh) -> Result<Prepared> {
                 let rho = material.density.with_context(|| format!("{label}: gravity needs a material density"))?;
                 bc::add_body_force(&mesh, vector.map(|g| rho * g), &mut f);
             }
+            Load::Weight { .. } => unreachable!("resolved above"),
             Load::Bolt { on, vector, washer_diameter, .. } => {
                 let faces = faces_for(on)?;
                 let hole = bolts::fit_hole(&mesh, &faces).with_context(|| label.clone())?;
@@ -356,10 +362,20 @@ pub fn prepare(study: &Study, mesh: Mesh) -> Result<Prepared> {
         for (d, v) in f.iter().enumerate() {
             r[d % 3] += v;
         }
+        // A load put on held faces goes straight into the support: the part feels nothing.
+        let total: f64 = f.iter().map(|v| v.abs()).sum();
+        let absorbed: f64 =
+            f.iter().enumerate().filter(|(d, _)| dirichlet.value[*d].is_some()).map(|(_, v)| v.abs()).sum();
+        if total > 0.0 && absorbed > 0.5 * total {
+            warnings.push(format!(
+                "{label}: {:.0} % of it sits on a held face, so it goes straight into the support and the part barely feels it",
+                100.0 * absorbed / total
+            ));
+        }
         load.iter_mut().zip(&f).for_each(|(a, b)| *a += b);
         applied.push((label, r));
     }
-    Ok(Prepared { mesh, material, dirichlet, load, constraint_dofs, applied, bolts: bolt_list })
+    Ok(Prepared { mesh, material, dirichlet, load, constraint_dofs, applied, bolts: bolt_list, warnings })
 }
 
 fn frictionless_axis(mesh: &Mesh, faces: &[BoundaryFace]) -> Result<usize> {
@@ -727,6 +743,7 @@ pub fn summarize(
     if p.applied.is_empty() {
         warnings.push("study has no loads; all results are zero".into());
     }
+    warnings.extend(p.warnings.iter().cloned());
 
     Summary {
         strainvue_version: env!("CARGO_PKG_VERSION"),
@@ -972,7 +989,7 @@ pub fn bolt_geometry(study: &Study, mesh: &Mesh) -> Vec<BoltInfo> {
         }
     }
     for (i, l) in study.loads.iter().enumerate() {
-        if let Load::Bolt { name, on, vector, washer_diameter } = l
+        if let Load::Bolt { name, on, vector, washer_diameter } = &l.resolved()
             && let Some(hole) = fit(on)
         {
             let wd = washer_diameter.unwrap_or_else(|| bolts::default_washer(&hole));

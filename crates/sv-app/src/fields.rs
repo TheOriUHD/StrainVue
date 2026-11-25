@@ -6,6 +6,8 @@ use sv_core::RunOutput;
 pub enum Field {
     /// Thermal analysis temperature (values come from the thermal solution).
     Temperature,
+    /// Share of the material strength used (%, 100 = first failure), worst criterion.
+    StrengthUsed,
     VonMises,
     Displacement,
     Interlayer,
@@ -24,7 +26,8 @@ pub enum Field {
 }
 
 impl Field {
-    pub const ALL: [Field; 15] = [
+    pub const ALL: [Field; 16] = [
+        Field::StrengthUsed,
         Field::VonMises,
         Field::SafetyFactor,
         Field::Interlayer,
@@ -45,6 +48,7 @@ impl Field {
     pub fn label(self) -> &'static str {
         match self {
             Field::Temperature => "Temperature",
+            Field::StrengthUsed => "Strength used",
             Field::VonMises => "Von Mises stress",
             Field::Displacement => "Displacement |u|",
             Field::Ux => "Displacement ux",
@@ -67,6 +71,7 @@ impl Field {
         match self {
             Field::Displacement | Field::Ux | Field::Uy | Field::Uz => "mm",
             Field::SafetyFactor | Field::Interlayer => "",
+            Field::StrengthUsed => "%",
             Field::Temperature => "°C",
             _ => "MPa",
         }
@@ -78,6 +83,17 @@ impl Field {
         let u = &sol.displacement;
         Some(match self {
             Field::Temperature => return None,
+            Field::StrengthUsed => {
+                run.summary.results.min_safety_factor.as_ref()?;
+                run.safety
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &s)| {
+                        let il = run.interlayer.as_ref().map_or(f64::INFINITY, |v| v[i]);
+                        (100.0 / s.min(il)).min(1000.0)
+                    })
+                    .collect()
+            }
             Field::VonMises => sol.von_mises.clone(),
             Field::Displacement => u.chunks(3).map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()).collect(),
             Field::Ux => u.chunks(3).map(|v| v[0]).collect(),

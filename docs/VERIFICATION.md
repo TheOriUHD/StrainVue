@@ -86,6 +86,18 @@ Notes:
 | Bracket joint (`bracket-preload.svs.toml`) | M6 8.8 at 8 kN, wall contact | Tension 8.37 kN (69 % of proof), 29 % of the flange face in contact, equilibrium 9e-11, 11 s on 52k DOF |
 | Bracket joint load test | Rigid-bolt model: 179.7 kg | 173.1 kg (52k DOF), 172.0 kg (101k DOF): the elastic joint carries slightly less |
 
+### Desktop app (end-to-end UI tests)
+
+`cargo test -p sv-app --test ui_flows` drives the real app (wgpu rendering included) with clicks on buttons and on the 3D part:
+
+| Flow | Checked |
+|---|---|
+| Click the wall hole → Screw; click the base hole → Weight | A bolt support and a weight hanging on a bolt are created; direction buttons change the load at once |
+| Solve with aluminium, then steel 4140 | Verdict shown; safety factors in the ratio of the yield strengths (655 / 276) |
+| Breaking test | Live steps; first damage equals the solve's safety factor within 2 % |
+| Force on a held face | Flagged as going straight into the support (no "unbreakable" result) |
+| Advanced: printed PLA, force on the base, vibration | Layer lines and build plate drawn; finite safety factor; modes solved with their own colour range |
+
 ## 3. Accelerator consistency
 
 Every accelerated path must reproduce the FP64 CPU solution:

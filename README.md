@@ -45,6 +45,13 @@ cargo build --release
 ./target/release/strainvue examples/printed-bracket.svs.toml
 ```
 
+### Using the desktop app
+
+- **One workspace, two modes.** Simple shows the everyday choices; Advanced adds the analysis type (vibration, buckling, thermal), mesh and solver settings, more support and load kinds, and the full results tools. Switch at the top.
+- **Click a face** on the part. Choices appear next to it and on the right: hold it (Fixed, Screw for holes, Rests on) or load it (Weight in kg, Force, Pressure). Shift-click selects more faces. Everything you set applies at once, with labels and arrows on the part.
+- **Solve** answers with a verdict: how much of the strength is used, and at how many times your loads the first damage happens. **Breaking test** raises all loads together, live, until the part fails.
+- The UI is covered by end-to-end tests that click the real app (`cargo test -p sv-app --test ui_flows`); set `STRAINVUE_SHOTS=<dir>` to save screenshots of each step.
+
 ### Requirements
 
 - Rust 1.95 or newer (`rustup`).
@@ -122,7 +129,7 @@ preload = 8000.0             # N; optional: models an elastic, tightened bolt (e
 grade = "8.8"                # 8.8 | 10.9 | 12.9: tension is checked against the proof load
 
 [[load]]
-type = "force"               # force (N) | traction (MPa) | pressure (MPa) | gravity (mm/s²)
+type = "force"               # force (N) | weight (mass kg, direction) | traction (MPa) | pressure (MPa) | gravity (mm/s²)
 where = { cylinder = { point = [55, 15, 0], direction = [0, 0, 1], radius = 5 } }
 vector = [0, 0, -75]
 

@@ -403,6 +403,81 @@ pub enum Load {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         washer_diameter: Option<f64>,
     },
+    /// A mass (kg) hanging on the selected faces: m·g newtons along `direction`
+    /// (default down, −Z). With `via_bolt` the faces are a hole and the weight hangs on
+    /// a bolt through it.
+    Weight {
+        name: Option<String>,
+        #[serde(rename = "where")]
+        on: Selector,
+        mass: f64,
+        #[serde(default = "down")]
+        direction: [f64; 3],
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        via_bolt: bool,
+    },
+}
+
+/// Standard gravity (m/s²): 1 kg weighs this many newtons.
+pub const STANDARD_GRAVITY: f64 = 9.80665;
+
+impl Load {
+    pub fn name(&self) -> &Option<String> {
+        match self {
+            Load::Force { name, .. }
+            | Load::Traction { name, .. }
+            | Load::Pressure { name, .. }
+            | Load::Gravity { name, .. }
+            | Load::Bolt { name, .. }
+            | Load::Weight { name, .. } => name,
+        }
+    }
+    pub fn name_mut(&mut self) -> &mut Option<String> {
+        match self {
+            Load::Force { name, .. }
+            | Load::Traction { name, .. }
+            | Load::Pressure { name, .. }
+            | Load::Gravity { name, .. }
+            | Load::Bolt { name, .. }
+            | Load::Weight { name, .. } => name,
+        }
+    }
+    /// Faces the load acts on (`None` for gravity, which acts on the whole part).
+    pub fn selector(&self) -> Option<&Selector> {
+        match self {
+            Load::Force { on, .. }
+            | Load::Traction { on, .. }
+            | Load::Pressure { on, .. }
+            | Load::Bolt { on, .. }
+            | Load::Weight { on, .. } => Some(on),
+            Load::Gravity { .. } => None,
+        }
+    }
+    pub fn selector_mut(&mut self) -> Option<&mut Selector> {
+        match self {
+            Load::Force { on, .. }
+            | Load::Traction { on, .. }
+            | Load::Pressure { on, .. }
+            | Load::Bolt { on, .. }
+            | Load::Weight { on, .. } => Some(on),
+            Load::Gravity { .. } => None,
+        }
+    }
+    /// A weight as the equivalent force (or bolt force); other loads unchanged.
+    pub fn resolved(&self) -> Load {
+        match self {
+            Load::Weight { name, on, mass, direction, via_bolt } => {
+                let l = (direction[0].powi(2) + direction[1].powi(2) + direction[2].powi(2)).sqrt().max(1e-300);
+                let vector = direction.map(|d| d / l * mass * STANDARD_GRAVITY);
+                if *via_bolt {
+                    Load::Bolt { name: name.clone(), on: on.clone(), vector, washer_diameter: None }
+                } else {
+                    Load::Force { name: name.clone(), on: on.clone(), vector }
+                }
+            }
+            l => l.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -584,5 +659,20 @@ impl Study {
 
     pub fn to_toml(&self) -> anyhow::Result<String> {
         Ok(toml::to_string_pretty(self)?)
+    }
+}
+
+#[cfg(test)]
+mod weight_tests {
+    use super::*;
+
+    #[test]
+    fn weight_resolves_to_force() {
+        let w =
+            Load::Weight { name: None, on: Selector::All, mass: 10.0, direction: [0.0, 0.0, -2.0], via_bolt: false };
+        let Load::Force { vector, .. } = w.resolved() else { panic!() };
+        assert!((vector[2] + 98.0665).abs() < 1e-9 && vector[0] == 0.0);
+        let b = Load::Weight { name: None, on: Selector::All, mass: 1.0, direction: [1.0, 0.0, 0.0], via_bolt: true };
+        assert!(matches!(b.resolved(), Load::Bolt { .. }));
     }
 }

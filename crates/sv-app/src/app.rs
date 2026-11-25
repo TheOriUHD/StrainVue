@@ -1,9 +1,10 @@
 //! Application state and logic. Layout and drawing live in `app/ui.rs`.
 
-mod facemenu;
-mod loadtest;
+mod breaking;
 mod material;
+mod setup;
 mod ui;
+mod widgets;
 
 use crate::fields::Field;
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
@@ -43,32 +44,19 @@ enum Item {
     Thermal(usize),
 }
 
-/// The popup opened by clicking a face: what was clicked and where.
-#[derive(Clone)]
-struct FaceMenu {
-    /// Faces it acts on (one face, or every face of a hole).
-    groups: Vec<String>,
-    /// Index into `Model::holes` when the face belongs to a round hole.
-    hole: Option<usize>,
-    /// Screen position of the click.
-    pos: egui::Pos2,
-    /// Item created from the menu, now edited in place.
-    editing: Option<Item>,
-    /// The load test's load was set here.
-    lt_load: bool,
-    /// Frame the menu opened (so the opening click does not close it).
-    opened: u64,
+/// Simple shows the everyday choices; Advanced shows everything.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Simple,
+    Advanced,
 }
 
-/// Top-level workspaces.
+/// What the viewport shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Workspace {
-    /// Guided: supports, a load in kg, live failure test.
-    LoadTest,
-    /// Full study setup (all analyses, loads and supports).
-    Simulate,
-    /// Results of the last Simulate solve.
+pub enum Display {
+    Setup,
     Results,
+    Breaking,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,20 +112,53 @@ pub struct App {
     hover: Option<String>,
     /// Words on the model: (text, colour, anchor point).
     labels: Vec<(String, egui::Color32, [f64; 3])>,
-    /// Action popup for a clicked face.
-    face_menu: Option<FaceMenu>,
+    /// Faces clicked but not yet used (a hole counts as all its faces).
+    face_sel: Vec<String>,
+    face_sel_pos: Option<Pos2>,
+    material_open: bool,
     status: String,
     error: Option<String>,
     /// Grid environment (ground grid, gradient backdrop) vs free space.
     show_grid: bool,
     /// Bolt display mode.
     hardware: sv_render::HardwareMode,
-    workspace: Workspace,
-    lt: loadtest::LoadTestState,
+    mode: Mode,
+    display: Display,
+    ramp: breaking::RampState,
     recent: Vec<PathBuf>,
-    /// Whether scene annotations were last built for results (true) or setup.
-    scene_results: Option<bool>,
-    scene_workspace: Option<Workspace>,
+    /// Fingerprint of everything the scene annotations depend on.
+    scene_key: u64,
+    /// Where the viewport was last drawn.
+    view_rect: Option<Rect>,
+}
+
+/// Stable key of an item for fingerprints.
+fn item_key(i: Item) -> (u8, usize) {
+    match i {
+        Item::Constraint(k) => (0, k),
+        Item::Load(k) => (1, k),
+        Item::Thermal(k) => (2, k),
+    }
+}
+
+/// Area-weighted centre and outward normal (unit) of the faces a selector picks.
+fn face_centroid(model: &Model, sel: &Selector) -> Option<([f64; 3], [f64; 3])> {
+    let faces = select_faces(&model.mesh, &model.surface.faces, sel).ok()?;
+    let (mut c, mut n, mut area) = ([0.0; 3], [0.0; 3], 0.0);
+    for f in &faces {
+        let p = [0, 1, 2].map(|i| model.mesh.nodes[f.nodes[i] as usize]);
+        let u = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
+        let v = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
+        let a = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let ar = 0.5 * (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        for k in 0..3 {
+            c[k] += ar * (p[0][k] + p[1][k] + p[2][k]) / 3.0;
+            n[k] += 0.5 * a[k];
+        }
+        area += ar;
+    }
+    let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    (area > 0.0).then(|| (c.map(|v| v / area), if nl > 0.0 { n.map(|v| v / nl) } else { [0.0; 3] }))
 }
 
 fn demo_study() -> Study {
@@ -189,7 +210,7 @@ impl App {
             selected: None,
             picking: false,
             show_results: false,
-            field: Field::VonMises,
+            field: Field::StrengthUsed,
             field_values: None,
             deform_mult: 1.0,
             load_scale: 1.0,
@@ -206,16 +227,19 @@ impl App {
             material_query: String::new(),
             hover: None,
             labels: Vec::new(),
-            face_menu: None,
+            face_sel: Vec::new(),
+            face_sel_pos: None,
+            material_open: false,
             status: "Ready".into(),
             error: None,
             show_grid: true,
             hardware: sv_render::HardwareMode::Solid,
-            workspace: Workspace::LoadTest,
-            lt: Default::default(),
+            mode: Mode::Simple,
+            display: Display::Setup,
+            ramp: Default::default(),
             recent: load_recent(),
-            scene_results: None,
-            scene_workspace: None,
+            scene_key: 0,
+            view_rect: None,
         };
         crate::theme::apply(&cc.egui_ctx);
         match initial {
@@ -317,9 +341,6 @@ impl App {
                     format!("Mesh: {} nodes, {} TET10 elements ({dt:.2} s)", mesh.nodes.len(), mesh.tets.len());
                 let holes = sv_core::bolts::find_holes(&mesh);
                 self.model = Some(Model { mesh: Arc::new(mesh), surface, holes });
-                if self.lt.load_faces.is_empty() {
-                    self.lt_from_study();
-                }
                 self.cap_key = None;
                 self.update_highlight();
             }
@@ -339,7 +360,8 @@ impl App {
                 self.thermal = None;
                 self.buckling = None;
                 self.buckling_view = None;
-                self.workspace = Workspace::Results;
+                self.display = Display::Results;
+                self.ramp.reset();
                 self.show_results = true;
                 self.picking = false;
                 self.upload_results();
@@ -354,7 +376,8 @@ impl App {
                 self.results = None;
                 self.thermal = None;
                 self.buckling = None;
-                self.workspace = Workspace::Results;
+                self.display = Display::Results;
+                self.ramp.reset();
                 self.mode_index = 0;
                 self.show_results = true;
                 self.animate = true;
@@ -373,7 +396,8 @@ impl App {
                 self.buckling = None;
                 self.buckling_view = None;
                 self.field = Field::Temperature;
-                self.workspace = Workspace::Results;
+                self.display = Display::Results;
+                self.ramp.reset();
                 self.show_results = true;
                 self.picking = false;
                 self.upload_results();
@@ -389,7 +413,8 @@ impl App {
                 self.results = Some(run.static_run);
                 self.modal = None;
                 self.thermal = None;
-                self.workspace = Workspace::Results;
+                self.display = Display::Results;
+                self.ramp.reset();
                 self.show_results = true;
                 self.picking = false;
                 self.upload_results();
@@ -474,10 +499,23 @@ impl App {
         self.cap_key = None;
     }
 
+    /// Showing "strength used" of a static result (not modes, temperatures or buckling).
+    pub(super) fn strength_view(&self) -> bool {
+        self.field == Field::StrengthUsed
+            && self.display == Display::Results
+            && self.modal.is_none()
+            && self.buckling_view.is_none()
+            && self.results.is_some()
+    }
+
     fn field_range(&self) -> (f64, f64) {
         let Some(v) = &self.field_values else {
             return (0.0, 1.0);
         };
+        // Strength used: fixed 0–100 % so red always means "at the limit".
+        if self.strength_view() {
+            return (0.0, 100.0);
+        }
         let (lo, hi) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
         if hi > lo { (lo, hi) } else { (lo, lo + 1.0) }
     }
@@ -546,87 +584,53 @@ impl App {
         self.cap_key = Some(key);
     }
 
-    /// Scene annotations for the current study: tint supports (blue), loads (amber) and
-    /// the selected item (orange); place bolt models and load arrows.
-    fn update_highlight(&mut self) {
+    /// Fingerprint of everything the scene annotations depend on; the scene is rebuilt
+    /// whenever it changes, so every edit shows at once.
+    pub(super) fn scene_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        serde_json::to_string(&self.study).unwrap_or_default().hash(&mut h);
+        format!(
+            "{:?}{:?}{:?}{:?}{:?}{}",
+            self.selected.map(item_key),
+            self.face_sel,
+            self.hover,
+            self.display,
+            self.mode,
+            self.picking
+        )
+        .hash(&mut h);
+        self.model.as_ref().map(|m| m.mesh.nodes.len()).hash(&mut h);
+        h.finish() | 1
+    }
+
+    /// Scene annotations: tint supports (blue), loads (amber), heat (red) and what is
+    /// selected or under the pointer (white lift); place screws, load arrows, labels and
+    /// (for prints) the build plate.
+    pub(super) fn update_highlight(&mut self) {
         let Some(model) = &self.model else { return };
         let mut h = vec![0f32; model.surface.node.len()];
-        let in_results = self.show_results;
+        let setup = self.display == Display::Setup;
         let tint = |sel: &Selector, value: f32, h: &mut Vec<f32>| {
             if let Ok(faces) = select_faces(&model.mesh, &model.surface.faces, sel) {
                 let keys: std::collections::HashSet<[u32; 3]> = faces.iter().map(|f| f.key()).collect();
                 for (t, &f) in model.surface.triangles.iter().zip(&model.surface.triangle_face) {
                     if keys.contains(&model.surface.faces[f as usize].key()) {
                         for &v in t {
-                            h[v as usize] = h[v as usize].max(value).min(if value == 1.0 { 1.0 } else { 4.0 });
-                            if value == 1.0 {
-                                h[v as usize] = 1.0;
-                            }
+                            h[v as usize] = if value == 1.0 { 1.0 } else { h[v as usize].max(value) };
                         }
                     }
                 }
             }
         };
         let mut glyphs: Vec<sv_render::glyph::Glyph> = Vec::new();
-        let lt_live = self.workspace == Workspace::LoadTest && self.lt.live();
-        if self.workspace == Workspace::LoadTest && !lt_live {
-            for i in 0..self.study.constraints.len() {
-                if let Some(sel) = self.selector_of(Item::Constraint(i)) {
-                    tint(sel, 2.0, &mut h);
-                }
+        let mut labels = Vec::new();
+        if setup {
+            for c in &self.study.constraints {
+                tint(c.selector(), 2.0, &mut h);
             }
-            let lt_sel = Selector::Groups(self.lt.load_faces.clone());
-            if !self.lt.load_faces.is_empty() {
-                tint(&lt_sel, 3.0, &mut h);
-            }
-            if let Some(sel) = self.selected.and_then(|i| self.selector_of(i).cloned()) {
-                tint(&sel, 1.0, &mut h);
-            }
-            if let Ok(faces) = select_faces(&model.mesh, &model.surface.faces, &lt_sel) {
-                if self.lt.through_bolt
-                    && faces.len() >= 4
-                    && let Ok(hole) = sv_core::bolts::fit_hole(&model.mesh, &faces)
-                {
-                    let d = self.lt.direction;
-                    let v = d.vector();
-                    let fa = v[0] * hole.axis[0] + v[1] * hole.axis[1] + v[2] * hole.axis[2];
-                    glyphs.extend(sv_render::glyph::bolt(
-                        hole.start,
-                        hole.axis,
-                        hole.length,
-                        hole.radius,
-                        sv_core::bolts::default_washer(&hole),
-                        fa <= 0.0,
-                        true,
-                    ));
-                }
-                if !faces.is_empty() && !self.lt.live() {
-                    let (mut c, mut area) = ([0.0; 3], 0.0);
-                    for f in &faces {
-                        let p = [0, 1, 2].map(|i| model.mesh.nodes[f.nodes[i] as usize]);
-                        let ar = sv_fem::bc::face_area(&model.mesh, f);
-                        for k in 0..3 {
-                            c[k] += ar * (p[0][k] + p[1][k] + p[2][k]) / 3.0;
-                        }
-                        area += ar;
-                    }
-                    let c = c.map(|v| v / area);
-                    glyphs.push(sv_render::glyph::arrow(
-                        c,
-                        self.lt.direction.vector(),
-                        0.3 * model.surface.radius(),
-                        [0.98, 0.66, 0.22, 1.0],
-                    ));
-                }
-            }
-        } else if !in_results && !lt_live {
-            for i in 0..self.study.constraints.len() {
-                if let Some(sel) = self.selector_of(Item::Constraint(i)) {
-                    tint(sel, 2.0, &mut h);
-                }
-            }
-            for i in 0..self.study.loads.len() {
-                if let Some(sel) = self.selector_of(Item::Load(i)) {
+            for l in &self.study.loads {
+                if let Some(sel) = l.selector() {
                     tint(sel, 3.0, &mut h);
                 }
             }
@@ -640,168 +644,136 @@ impl App {
             if let Some(sel) = self.selected.and_then(|i| self.selector_of(i).cloned()) {
                 tint(&sel, 1.0, &mut h);
             }
+            if !self.face_sel.is_empty() {
+                tint(&Selector::Groups(self.face_sel.clone()), 1.0, &mut h);
+            }
+            if let Some(r) = &self.hover {
+                let groups = model
+                    .holes
+                    .iter()
+                    .find(|hl| hl.groups.contains(r))
+                    .map_or_else(|| vec![r.clone()], |hl| hl.groups.clone());
+                tint(&Selector::Groups(groups), 1.0, &mut h);
+            }
             glyphs.extend(self.load_arrows(model));
-        }
-        if !in_results && let Some(m) = self.face_menu.as_ref().filter(|m| m.editing.is_none() && !m.lt_load) {
-            tint(&Selector::Groups(m.groups.clone()), 1.0, &mut h);
-        }
-        // What a click would act on (a whole hole, or one face).
-        if !in_results
-            && !lt_live
-            && let Some(r) = &self.hover
-        {
-            let groups = model
-                .holes
-                .iter()
-                .find(|hl| hl.groups.contains(r))
-                .map_or_else(|| vec![r.clone()], |hl| hl.groups.clone());
-            tint(&Selector::Groups(groups), 1.0, &mut h);
-        }
-        // Labels on the model: what each support and load is, in words.
-        let mut labels = Vec::new();
-        if !in_results {
-            let centre = |sel: &Selector| -> Option<[f64; 3]> {
-                let faces = select_faces(&model.mesh, &model.surface.faces, sel).ok()?;
-                let (mut c, mut area) = ([0.0; 3], 0.0);
-                for f in &faces {
-                    let ar = sv_fem::bc::face_area(&model.mesh, f);
-                    for k in 0..3 {
-                        c[k] += ar * (0..3).map(|i| model.mesh.nodes[f.nodes[i] as usize][k]).sum::<f64>() / 3.0;
-                    }
-                    area += ar;
-                }
-                (area > 0.0).then(|| c.map(|v| v / area))
-            };
-            for c in &self.study.constraints {
-                if let Some(p) = centre(c.selector()) {
-                    let name = if self.workspace == Workspace::LoadTest {
-                        loadtest::mount_name(c, Some(model))
-                    } else {
-                        c.name().clone().unwrap_or_else(|| c.kind_label().to_string())
-                    };
-                    labels.push((name, loadtest::MOUNT, p));
+            // Labels: every support and load in words.
+            let items: Vec<Item> = (0..self.study.constraints.len())
+                .map(Item::Constraint)
+                .chain(
+                    (0..self.study.loads.len())
+                        .filter(|&i| !matches!(self.study.loads[i], Load::Gravity { .. }))
+                        .map(Item::Load),
+                )
+                .collect();
+            for item in items {
+                if let Some(sel) = self.selector_of(item)
+                    && let Some((c, _)) = face_centroid(model, sel)
+                {
+                    let (title, _, color) = self.item_summary(item);
+                    labels.push((title, color, c));
                 }
             }
-            if self.workspace == Workspace::LoadTest {
-                if !self.lt.load_faces.is_empty()
-                    && let Some(p) = centre(&Selector::Groups(self.lt.load_faces.clone()))
-                {
-                    let arrow = match self.lt.direction {
-                        loadtest::Dir::Down => "↓",
-                        loadtest::Dir::Up => "↑",
-                        _ => "→",
-                    };
-                    labels.push((format!("{} {arrow}", loadtest::fmt_kg_pub(self.lt.target_kg)), loadtest::LOAD, p));
-                }
-            } else {
-                for (i, l) in self.study.loads.iter().enumerate() {
-                    let text = match l {
-                        Load::Force { vector, .. } | Load::Bolt { vector, .. } => {
-                            format!("{:.0} N", (vector[0].powi(2) + vector[1].powi(2) + vector[2].powi(2)).sqrt())
-                        }
-                        Load::Traction { .. } => "Traction".into(),
-                        Load::Pressure { value, .. } => format!("{value} MPa"),
-                        Load::Gravity { .. } => continue,
-                    };
-                    if let Some(sel) = self.selector_of(Item::Load(i))
-                        && let Some(p) = centre(sel)
-                    {
-                        labels.push((text, loadtest::LOAD, p));
-                    }
-                }
+            for b in sv_core::bolt_geometry(&self.study, &model.mesh) {
+                glyphs.extend(sv_render::glyph::bolt(
+                    b.hole.start,
+                    b.hole.axis,
+                    b.hole.length,
+                    b.hole.radius,
+                    b.washer_diameter,
+                    b.head_at_end,
+                    !b.support,
+                ));
+            }
+            // FDM: the build plate under the part, so the print orientation is obvious.
+            if let Some(pr) = self.study.process.as_ref().filter(|p| p.kind == ProcessKind::Fdm) {
+                let d = pr.build_direction;
+                let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-12);
+                let d = d.map(|v| v / l);
+                let lowest = model
+                    .mesh
+                    .nodes
+                    .iter()
+                    .map(|p| p[0] * d[0] + p[1] * d[1] + p[2] * d[2])
+                    .fold(f64::INFINITY, f64::min);
+                let c = model.surface.center();
+                let cd = c[0] * d[0] + c[1] * d[1] + c[2] * d[2];
+                let base = [0, 1, 2].map(|k| c[k] + (lowest - cd) * d[k]);
+                let r = 1.15 * model.surface.radius();
+                let thick = 0.02 * r;
+                let mut plate = sv_render::glyph::Glyph::new([0.16, 0.17, 0.19, 1.0], false);
+                plate.prism(
+                    [0, 1, 2].map(|k| base[k] - (thick + 0.002 * r) * d[k]),
+                    d,
+                    thick,
+                    r,
+                    r,
+                    4,
+                    std::f64::consts::FRAC_PI_4,
+                );
+                glyphs.push(plate);
             }
         }
         self.labels = labels;
-        // FDM: the build plate under the part, so the print orientation is obvious.
-        if !in_results && let Some(pr) = self.study.process.as_ref().filter(|p| p.kind == ProcessKind::Fdm) {
-            let d = pr.build_direction;
-            let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-12);
-            let d = d.map(|v| v / l);
-            let lowest =
-                model.mesh.nodes.iter().map(|p| p[0] * d[0] + p[1] * d[1] + p[2] * d[2]).fold(f64::INFINITY, f64::min);
-            let c = model.surface.center();
-            let cd = c[0] * d[0] + c[1] * d[1] + c[2] * d[2];
-            let base = [0, 1, 2].map(|k| c[k] + (lowest - cd) * d[k]);
-            let r = 1.15 * model.surface.radius();
-            let thick = 0.02 * r;
-            let mut plate = sv_render::glyph::Glyph::new([0.16, 0.17, 0.19, 1.0], false);
-            plate.prism(
-                [0, 1, 2].map(|k| base[k] - (thick + 0.002 * r) * d[k]),
-                d,
-                thick,
-                r,
-                r,
-                4,
-                std::f64::consts::FRAC_PI_4,
-            );
-            glyphs.push(plate);
-        }
-        let study_bolts = if self.workspace == Workspace::LoadTest {
-            let mut s = self.study.clone();
-            s.loads.clear();
-            sv_core::bolt_geometry(&s, &model.mesh)
-        } else {
-            sv_core::bolt_geometry(&self.study, &model.mesh)
-        };
-        for b in study_bolts {
-            glyphs.extend(sv_render::glyph::bolt(
-                b.hole.start,
-                b.hole.axis,
-                b.hole.length,
-                b.hole.radius,
-                b.washer_diameter,
-                b.head_at_end,
-                !b.support,
-            ));
-        }
         self.renderer.set_highlight(&h);
         self.renderer.set_glyphs(&glyphs);
-        self.scene_results = Some(in_results);
-        self.scene_workspace = Some(self.workspace);
     }
 
-    /// Arrows showing load directions, sized to the part.
+    /// One arrow per load, sized to the part, placed outside it: a push ends on the face,
+    /// a pull or a hanging weight starts at the face and points away.
     fn load_arrows(&self, model: &Model) -> Vec<sv_render::glyph::Glyph> {
         let r = model.surface.radius();
-        let len = 0.28 * r;
-        let amber = [0.98, 0.66, 0.22, 1.0];
+        let len = 0.3 * r;
+        let amber = [0.98, 0.62, 0.18, 1.0];
         let mut out = Vec::new();
-        let centroid = |sel: &Selector| -> Option<([f64; 3], [f64; 3])> {
-            let faces = select_faces(&model.mesh, &model.surface.faces, sel).ok()?;
-            let (mut c, mut n, mut area) = ([0.0; 3], [0.0; 3], 0.0);
-            for f in &faces {
-                let p = [0, 1, 2].map(|i| model.mesh.nodes[f.nodes[i] as usize]);
-                let u = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
-                let v = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
-                let a = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-                let ar = 0.5 * (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
-                for k in 0..3 {
-                    c[k] += ar * (p[0][k] + p[1][k] + p[2][k]) / 3.0;
-                    n[k] += 0.5 * a[k];
-                }
-                area += ar;
-            }
-            (area > 0.0).then(|| (c.map(|v| v / area), n))
-        };
         for l in &self.study.loads {
-            match l {
-                Load::Force { on, vector, .. } | Load::Traction { on, vector, .. } | Load::Bolt { on, vector, .. } => {
-                    if let Some((c, _)) = centroid(on)
-                        && vector.iter().any(|v| *v != 0.0)
-                    {
-                        out.push(sv_render::glyph::arrow(c, *vector, len, amber));
-                    }
-                }
+            let l = l.resolved();
+            let (sel, dir, hang) = match &l {
+                Load::Force { on, vector, .. } | Load::Traction { on, vector, .. } => (on, *vector, false),
+                Load::Bolt { on, vector, .. } => (on, *vector, true),
                 Load::Pressure { on, value, .. } => {
-                    if let Some((c, n)) = centroid(on) {
-                        let dir = if *value >= 0.0 { n.map(|v| -v) } else { n };
-                        out.push(sv_render::glyph::arrow(c, dir, len, amber));
-                    }
+                    let Some((_, n)) = face_centroid(model, on) else { continue };
+                    (on, if *value >= 0.0 { n.map(|v| -v) } else { n }, false)
                 }
-                Load::Gravity { vector, .. } => {
-                    out.push(sv_render::glyph::arrow(model.surface.center(), *vector, len, [0.72, 0.55, 0.95, 1.0]));
-                }
+                _ => continue,
+            };
+            let dl = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+            if dl == 0.0 {
+                continue;
             }
+            let d = dir.map(|v| v / dl);
+            let Some((c, n)) = face_centroid(model, sel) else { continue };
+            let pulls = !hang && (n[0] * d[0] + n[1] * d[1] + n[2] * d[2]) > 0.2;
+            // Through a bolt: the arrow presses on the bolt head, from outside the part.
+            let start = if hang {
+                let back = select_faces(&model.mesh, &model.surface.faces, sel)
+                    .ok()
+                    .map(|fs| {
+                        fs.iter()
+                            .flat_map(|f| f.nodes.iter().map(|&k| model.mesh.nodes[k as usize]))
+                            .map(|p| (p[0] - c[0]) * d[0] + (p[1] - c[1]) * d[1] + (p[2] - c[2]) * d[2])
+                            .fold(0.0f64, f64::min)
+                    })
+                    .unwrap_or(0.0);
+                // Clear of the bolt head (about 0.9 × hole diameter tall with its washer).
+                let head = self.hole_of(sel).map_or(0.05 * r, |h| 1.8 * h.radius);
+                [0, 1, 2].map(|k| c[k] + (back - head) * d[k])
+            } else if pulls {
+                // Start where the faces end along the direction (a hole: its far mouth).
+                let ext = select_faces(&model.mesh, &model.surface.faces, sel)
+                    .ok()
+                    .map(|fs| {
+                        fs.iter()
+                            .flat_map(|f| f.nodes.iter().map(|&k| model.mesh.nodes[k as usize]))
+                            .map(|p| (p[0] - c[0]) * d[0] + (p[1] - c[1]) * d[1] + (p[2] - c[2]) * d[2])
+                            .fold(0.0f64, f64::max)
+                    })
+                    .unwrap_or(0.0);
+                let tail = [0, 1, 2].map(|k| c[k] + (ext + 0.02 * r) * d[k]);
+                [0, 1, 2].map(|k| tail[k] + len * d[k])
+            } else {
+                c
+            };
+            out.push(sv_render::glyph::arrow(start, d, len, amber));
         }
         out
     }
@@ -809,13 +781,7 @@ impl App {
     fn selector_of(&self, item: Item) -> Option<&Selector> {
         match item {
             Item::Constraint(i) => self.study.constraints.get(i).map(|c| c.selector()),
-            Item::Load(i) => self.study.loads.get(i).and_then(|l| match l {
-                Load::Force { on, .. }
-                | Load::Traction { on, .. }
-                | Load::Pressure { on, .. }
-                | Load::Bolt { on, .. } => Some(on),
-                Load::Gravity { .. } => None,
-            }),
+            Item::Load(i) => self.study.loads.get(i).and_then(|l| l.selector()),
             Item::Thermal(i) => self.study.thermal_bcs.get(i).map(|b| match b {
                 sv_core::study::ThermalBcSpec::Temperature { on, .. }
                 | sv_core::study::ThermalBcSpec::Heat { on, .. }
@@ -827,13 +793,7 @@ impl App {
     fn selector_of_mut(&mut self, item: Item) -> Option<&mut Selector> {
         match item {
             Item::Constraint(i) => self.study.constraints.get_mut(i).map(|c| c.selector_mut()),
-            Item::Load(i) => self.study.loads.get_mut(i).and_then(|l| match l {
-                Load::Force { on, .. }
-                | Load::Traction { on, .. }
-                | Load::Pressure { on, .. }
-                | Load::Bolt { on, .. } => Some(on),
-                Load::Gravity { .. } => None,
-            }),
+            Item::Load(i) => self.study.loads.get_mut(i).and_then(|l| l.selector_mut()),
             Item::Thermal(i) => self.study.thermal_bcs.get_mut(i).map(|b| match b {
                 sv_core::study::ThermalBcSpec::Temperature { on, .. }
                 | sv_core::study::ThermalBcSpec::Heat { on, .. }
@@ -860,20 +820,162 @@ impl App {
         }
         *sel = Selector::Groups(names);
         self.dirty = true;
-        self.update_highlight();
+        self.on_study_changed();
+    }
+
+    // ---------- automation (UI tests) ----------
+
+    pub fn study(&self) -> &Study {
+        &self.study
+    }
+    /// No meshing, solving or breaking test running.
+    pub fn idle(&self) -> bool {
+        self.job.is_none() && !self.ramp.running()
+    }
+    pub fn has_model(&self) -> bool {
+        self.model.is_some()
+    }
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+    pub fn display(&self) -> Display {
+        self.display
+    }
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+    /// Safety factor of the last static solve.
+    pub fn safety_factor(&self) -> Option<f64> {
+        self.results.as_ref()?.summary.results.min_safety_factor.as_ref().map(|e| e.value)
+    }
+    pub fn result_warnings(&self) -> Vec<String> {
+        self.results.as_ref().map(|r| r.summary.warnings.clone()).unwrap_or_default()
+    }
+    /// Breaking test: (steps, first damage factor) once finished.
+    pub fn breaking_result(&self) -> Option<(usize, Option<f64>)> {
+        self.ramp.result.as_ref().map(|r| (self.ramp.steps.len(), r.first_failure_kg))
+    }
+    /// The part's round holes: (face groups, axis, diameter).
+    pub fn holes(&self) -> Vec<(Vec<String>, [f64; 3], f64)> {
+        self.model
+            .as_ref()
+            .map(|m| m.holes.iter().map(|h| (h.groups.clone(), h.hole.axis, 2.0 * h.hole.radius)).collect())
+            .unwrap_or_default()
+    }
+    /// A screen point in the last drawn viewport where `region` is visible (the centre of
+    /// its largest triangle that a ray actually hits), or `None`.
+    pub fn screen_point_of(&self, region: &str) -> Option<Pos2> {
+        let m = self.model.as_ref()?;
+        let rect = self.view_rect?;
+        let ri = m.surface.region_names.iter().position(|r| r == region)? as u32;
+        let mut tris: Vec<usize> =
+            (0..m.surface.triangles.len()).filter(|&t| m.surface.triangle_region[t] == ri).collect();
+        let area = |t: usize| {
+            let p = m.surface.triangles[t].map(|v| m.mesh.nodes[m.surface.node[v as usize] as usize]);
+            let u = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
+            let w = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
+            let c = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+            c[0] * c[0] + c[1] * c[1] + c[2] * c[2]
+        };
+        tris.sort_by(|a, b| area(*b).total_cmp(&area(*a)));
+        for t in tris.into_iter().take(200) {
+            let p = m.surface.triangles[t].map(|v| m.mesh.nodes[m.surface.node[v as usize] as usize]);
+            let c = [0, 1, 2].map(|k| (p[0][k] + p[1][k] + p[2][k]) / 3.0);
+            if let Some(sp) = self.to_screen(rect, c)
+                && rect.shrink(4.0).contains(sp)
+                && self.pick_region(rect, sp).is_some_and(|(r, _)| r == region)
+            {
+                return Some(sp);
+            }
+        }
+        None
+    }
+    /// Face region names of the part.
+    pub fn regions(&self) -> Vec<String> {
+        self.model.as_ref().map(|m| m.surface.region_names.clone()).unwrap_or_default()
+    }
+    /// The region whose faces' centre is lowest/highest along an axis (for picking a
+    /// specific face in tests): `axis` 0..2, `max` true for the highest.
+    pub fn region_extreme(&self, axis: usize, max: bool) -> Option<String> {
+        let m = self.model.as_ref()?;
+        let mut best: Option<(f64, String)> = None;
+        for (ri, name) in m.surface.region_names.iter().enumerate() {
+            let pts: Vec<f64> = (0..m.surface.triangles.len())
+                .filter(|&t| m.surface.triangle_region[t] == ri as u32)
+                .flat_map(|t| m.surface.triangles[t].map(|v| m.mesh.nodes[m.surface.node[v as usize] as usize][axis]))
+                .collect();
+            if pts.is_empty() {
+                continue;
+            }
+            let c = pts.iter().sum::<f64>() / pts.len() as f64;
+            let flat = pts.iter().all(|p| (p - c).abs() < 1e-6);
+            if !flat {
+                continue;
+            }
+            let key = if max { c } else { -c };
+            if best.as_ref().is_none_or(|b| key > b.0) {
+                best = Some((key, name.clone()));
+            }
+        }
+        best.map(|b| b.1)
+    }
+    /// The flat region facing `dir` whose centre lies lowest (or highest) along `dir`.
+    pub fn region_facing(&self, dir: [f64; 3], highest: bool) -> Option<String> {
+        let m = self.model.as_ref()?;
+        let mut best: Option<(f64, String)> = None;
+        for (ri, name) in m.surface.region_names.iter().enumerate() {
+            let sel = Selector::Groups(vec![name.clone()]);
+            let Some((c, n)) = face_centroid(m, &sel) else { continue };
+            if n[0] * dir[0] + n[1] * dir[1] + n[2] * dir[2] < 0.99 {
+                continue;
+            }
+            let key = c[0] * dir[0] + c[1] * dir[1] + c[2] * dir[2];
+            let key = if highest { key } else { -key };
+            if best.as_ref().is_none_or(|b| key > b.0) {
+                best = Some((key, name.clone()));
+            }
+            let _ = ri;
+        }
+        best.map(|b| b.1)
+    }
+    pub fn strength_scale_active(&self) -> bool {
+        self.strength_view()
+    }
+    pub fn open(&mut self, path: &Path, ctx: &egui::Context) {
+        self.open_path(path, ctx);
     }
 
     // ---------- files ----------
 
     fn open_path(&mut self, path: &Path, ctx: &egui::Context) {
         self.remember(path);
-        self.lt = Default::default();
+        self.ramp.reset();
+        self.display = Display::Setup;
+        self.face_sel.clear();
+        self.picking = false;
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         if name.ends_with(".toml") {
             match std::fs::read_to_string(path).map_err(anyhow::Error::from).and_then(|t| Study::from_toml(&t)) {
-                Ok(s) => {
-                    // A saved load test opens in Load Test; any other study opens for full setup.
-                    self.workspace = if s.load_test.is_some() { Workspace::LoadTest } else { Workspace::Simulate };
+                Ok(mut s) => {
+                    // An older load-test study: its test load becomes a weight.
+                    if let Some(lt) = s.load_test.take()
+                        && s.loads.is_empty()
+                    {
+                        s.loads.push(Load::Weight {
+                            name: None,
+                            on: lt.on,
+                            mass: lt.target_kg,
+                            direction: lt.direction,
+                            via_bolt: lt.through_bolt,
+                        });
+                        if lt.self_weight {
+                            s.loads
+                                .push(Load::Gravity { name: Some("own weight".into()), vector: [0.0, 0.0, -9806.65] });
+                        }
+                    }
+                    if s.study.analysis != Analysis::Static || !s.thermal_bcs.is_empty() {
+                        self.mode = Mode::Advanced;
+                    }
                     self.study = s;
                     self.study_path = Some(path.to_path_buf());
                     self.base_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -888,7 +990,6 @@ impl App {
             let mut s = demo_study();
             s.study.name = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "study".into());
             s.geometry = Geometry::File { path: path.to_path_buf() };
-            self.workspace = Workspace::LoadTest;
             s.constraints.clear();
             s.loads.clear();
             self.study = s;
@@ -901,7 +1002,6 @@ impl App {
     }
 
     fn save(&mut self, save_as: bool) {
-        self.lt_to_study();
         let path = match (&self.study_path, save_as) {
             (Some(p), false) => Some(p.clone()),
             _ => rfd::FileDialog::new()

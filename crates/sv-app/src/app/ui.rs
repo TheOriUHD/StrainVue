@@ -5,24 +5,6 @@ use crate::theme::{self, ACCENT_HOVER, BG_BAR, BORDER, DANGER, OK, PICK, TEXT, T
 use eframe::egui::{Align2, CornerRadius, FontId, Margin, RichText};
 use sv_core::study::ThermalBcSpec as TB;
 
-const C_CONSTRAINT: Color32 = Color32::from_rgb(0x4C, 0x9A, 0xE6);
-const C_LOAD: Color32 = Color32::from_rgb(0xE6, 0x8A, 0x3C);
-const C_GRAVITY: Color32 = Color32::from_rgb(0xB0, 0x86, 0xE0);
-
-fn constraint_name(c: &mut Constraint) -> &mut Option<String> {
-    c.name_mut()
-}
-
-fn load_name(l: &mut Load) -> &mut Option<String> {
-    match l {
-        Load::Force { name, .. }
-        | Load::Traction { name, .. }
-        | Load::Pressure { name, .. }
-        | Load::Gravity { name, .. }
-        | Load::Bolt { name, .. } => name,
-    }
-}
-
 fn safety_color(v: f64) -> Color32 {
     if v < 1.0 {
         DANGER
@@ -34,752 +16,167 @@ fn safety_color(v: f64) -> Color32 {
 }
 
 impl App {
+    /// Settings of a heat boundary condition.
+    pub(super) fn item_editor(&mut self, ui: &mut egui::Ui, item: Item) {
+        let Item::Thermal(i) = item else { return };
+        let mut changed = false;
+        match &mut self.study.thermal_bcs[i] {
+            TB::Temperature { value, .. } => {
+                theme::row(ui, "Temperature", |ui| {
+                    changed |= ui.add(egui::DragValue::new(value).speed(0.5).suffix(" °C")).changed()
+                });
+            }
+            TB::Heat { power, .. } => {
+                theme::row(ui, "Heat in", |ui| {
+                    changed |= ui.add(egui::DragValue::new(power).speed(0.1).suffix(" W")).changed()
+                });
+            }
+            TB::Convection { h, ambient, .. } => {
+                theme::row(ui, "Air film h", |ui| {
+                    changed |= ui.add(egui::DragValue::new(h).speed(0.5).range(0.0..=1e5).suffix(" W/m²K")).changed()
+                });
+                theme::row(ui, "Air at", |ui| {
+                    changed |= ui.add(egui::DragValue::new(ambient).speed(0.5).suffix(" °C")).changed()
+                });
+            }
+        }
+        if changed {
+            self.dirty = true;
+            self.on_study_changed();
+        }
+    }
+
     // ---------- top bar ----------
 
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            // Wordmark: accent square + name.
-            let (mark, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
-            ui.painter().rect_filled(mark, CornerRadius::ZERO, theme::ACCENT);
-            ui.painter().rect_filled(mark.shrink(4.0), CornerRadius::ZERO, BG_BAR);
-            ui.add_space(6.0);
-            ui.label(RichText::new("StrainVue").strong().size(13.5).color(Color32::WHITE));
-            ui.add_space(14.0);
-
-            if theme::tool_button(ui, "Open", false)
-                .on_hover_text("Open a study (.svs.toml) or a part (STEP, IGES, BREP, STL, MSH)")
-                .clicked()
-                && let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Studies and parts", &["toml", "step", "stp", "iges", "igs", "brep", "stl", "msh"])
-                    .pick_file()
-            {
-                self.open_path(&p, &ctx);
-            }
-            if theme::tool_button(ui, "Save", false).on_hover_text("Save the study").clicked() {
-                self.save(false);
-            }
-            if theme::tool_button(ui, "Save As", false).clicked() {
-                self.save(true);
-            }
-            ui.add_space(6.0);
-            ui.painter().vline(ui.cursor().left(), ui.max_rect().y_range().shrink(9.0), Stroke::new(1.0, BORDER));
-            ui.add_space(6.0);
-            let has_results = self.results.is_some() || self.modal.is_some();
-            if ui
-                .add_enabled_ui(has_results, |ui| theme::tool_button(ui, "Export VTU", false))
-                .inner
-                .on_hover_text("Results for ParaView")
-                .clicked()
-            {
-                self.export_vtu();
-            }
-            if ui
-                .add_enabled_ui(self.model.is_some(), |ui| theme::tool_button(ui, "Export Image", false))
-                .inner
-                .clicked()
-            {
-                self.export_png();
-            }
-            if theme::tool_button(ui, "Demo", false).on_hover_text("Load the demo cantilever").clicked() {
-                self.study = demo_study();
-                self.study_path = None;
-                self.selected = None;
-                self.rebuild_model(&ctx);
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
-                if self.workspace == Workspace::LoadTest {
-                    let ready = self.model.is_some()
-                        && !self.study.constraints.is_empty()
-                        && !self.lt.load_faces.is_empty()
-                        && self.lt.job.is_none();
-                    if theme::primary_button(ui, "Run Test", ready)
-                        .on_hover_text("Ramp the load until the part fails (Ctrl+Enter)")
-                        .clicked()
-                    {
-                        self.lt_run(&ctx);
-                    }
-                } else {
-                    let label = match self.study.study.analysis {
-                        Analysis::Modal => "Solve Modes",
-                        Analysis::Buckling => "Solve Buckling",
-                        Analysis::Thermal => "Solve Thermal",
-                        Analysis::Static => "Solve",
-                    };
-                    let can = self.model.is_some() && !self.busy();
-                    if theme::primary_button(ui, label, can).on_hover_text("Run the analysis (Ctrl+Enter)").clicked() {
-                        self.solve(&ctx);
-                    }
-                }
-            });
-        });
-    }
-
-    /// Workspace tabs under the toolbar, with the study name on the right.
-    fn tab_bar(&mut self, ui: &mut egui::Ui) {
-        let has = self.results.is_some() || self.modal.is_some() || self.thermal.is_some();
-        let spaces = [Workspace::LoadTest, Workspace::Simulate, Workspace::Results];
-        let active = spaces.iter().position(|w| *w == self.workspace).unwrap_or(0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(6.0);
-            let picked = theme::tab_strip(ui, &[("Load Test", true), ("Simulate", true), ("Results", has)], active);
-            if let Some(i) = picked {
-                let ws = spaces[i];
-                self.workspace = ws;
-                self.show_results = ws == Workspace::Results;
-                self.picking = false;
-                self.selected = None;
-                self.face_menu = None;
-                self.texture_dirty_restore();
-                self.update_highlight();
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(10.0);
-                if self.dirty {
-                    ui.label(RichText::new("●").size(11.0).color(TEXT_DIM)).on_hover_text("Unsaved changes");
-                }
-                let file = self
-                    .study_path
-                    .as_ref()
-                    .and_then(|p| p.file_name())
-                    .map_or_else(|| self.study.study.name.clone(), |n| n.to_string_lossy().to_string());
-                ui.label(RichText::new(file).size(13.0).color(TEXT_DIM));
-            });
-        });
-    }
-
     /// Restore the model's own displacement/scalars after leaving the load test display.
-    fn texture_dirty_restore(&mut self) {
+    pub(super) fn restore_setup_display(&mut self) {
         if let Some(m) = &self.model {
             let n = m.surface.node.len();
             self.renderer.set_displacement(None);
             self.renderer.set_scalar(&vec![0.0; n]);
         }
-        if self.workspace == Workspace::Results {
+        if self.display == Display::Results {
             if self.modal.is_some() {
                 self.upload_mode();
             } else {
                 self.upload_results();
             }
         }
-        self.lt.uploaded = None;
+        self.ramp.uploaded = None;
     }
 
     // ---------- model browser (left) ----------
 
-    fn browser(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&self.study.study.name).strong().size(13.0).color(Color32::WHITE));
-            if self.dirty {
-                ui.label(RichText::new("modified").size(10.5).color(TEXT_FAINT));
-            }
-        });
-
-        theme::section(ui, "Analysis");
-        let mut analysis = self.study.study.analysis;
-        if theme::segmented(
-            ui,
-            &mut analysis,
-            &[
-                (Analysis::Static, "Stress"),
-                (Analysis::Modal, "Vibration"),
-                (Analysis::Buckling, "Buckling"),
-                (Analysis::Thermal, "Thermal"),
-            ],
-        ) {
-            self.study.study.analysis = analysis;
-            self.dirty = true;
-            self.update_highlight();
-        }
-        match self.study.study.analysis {
-            Analysis::Modal => {
-                theme::row(ui, "Modes", |ui| {
-                    self.dirty |= ui.add(egui::DragValue::new(&mut self.study.modal.modes).range(1..=30)).changed();
-                });
-            }
-            Analysis::Buckling => {
-                theme::row(ui, "Modes", |ui| {
-                    self.dirty |= ui.add(egui::DragValue::new(&mut self.study.buckling.modes).range(1..=20)).changed();
-                });
-                ui.label(
-                    RichText::new("Finds the load multiple at which the part buckles under the loads below.")
-                        .size(11.5)
-                        .color(TEXT_DIM),
-                );
-            }
-            Analysis::Thermal => {
-                theme::row(ui, "Stress-free at", |ui| {
-                    self.dirty |= ui
-                        .add(
-                            egui::DragValue::new(&mut self.study.thermal.reference_temperature)
-                                .speed(0.5)
-                                .suffix(" °C"),
-                        )
-                        .changed();
-                });
-                theme::row(ui, "Thermal stress", |ui| {
-                    self.dirty |= ui.checkbox(&mut self.study.thermal.stress, "").changed()
-                });
-            }
-            Analysis::Static => {}
-        }
-
-        theme::section(ui, "Geometry");
-        let desc = match &self.study.geometry {
-            Geometry::Box { size, .. } => format!("Box {} × {} × {} mm", size[0], size[1], size[2]),
-            Geometry::Tube { inner_radius, outer_radius, length, .. } => {
-                format!("Tube Ø{}–{} × {} mm", 2.0 * inner_radius, 2.0 * outer_radius, length)
-            }
-            Geometry::File { path } => path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-        };
-        theme::row(ui, "Source", |ui| ui.label(RichText::new(desc).color(TEXT)));
-        let mut remesh = false;
-        if let Geometry::File { .. } = self.study.geometry {
-            theme::row(ui, "Element size", |ui| {
-                remesh |= ui
-                    .add(egui::DragValue::new(&mut self.study.mesh.size).range(0.0..=1e6).speed(0.05).custom_formatter(
-                        |v, _| {
-                            if v == 0.0 { "auto".into() } else { format!("{v:.2} mm") }
-                        },
-                    ))
-                    .lost_focus();
-            });
-        }
-        if let Geometry::Box { cells, .. } = &mut self.study.geometry {
-            theme::row(ui, "Cells", |ui| {
-                for c in cells.iter_mut() {
-                    remesh |= ui.add(egui::DragValue::new(c).range(1..=400)).lost_focus();
-                }
-            });
-        }
-        if let Some(m) = &self.model {
-            theme::row(ui, "Mesh", |ui| {
-                ui.label(theme::value_text(format!(
-                    "{} TET10 · {} faces",
-                    m.mesh.tets.len(),
-                    m.surface.region_names.len()
-                )))
-            });
-        }
-        ui.horizontal(|ui| {
-            ui.add_space(108.0);
-            if ui.add_enabled(!self.busy(), egui::Button::new("Remesh")).clicked() || remesh {
-                self.dirty = true;
-                self.rebuild_model(&ctx);
-            }
-        });
-
-        theme::section(ui, "Manufacturing & material");
-        self.material_picker(ui);
-
-        let mut clicked = None;
-        if self.study.study.analysis == Analysis::Thermal {
-            theme::section(ui, "Heat");
-            for i in 0..self.study.thermal_bcs.len() {
-                let item = Item::Thermal(i);
-                let info = self.selection_info(item);
-                let (title, color) = match &self.study.thermal_bcs[i] {
-                    TB::Temperature { name, value, .. } => {
-                        (name.clone().unwrap_or_else(|| format!("{value} °C")), Color32::from_rgb(0xE0, 0x5A, 0x4A))
-                    }
-                    TB::Heat { name, power, .. } => {
-                        (name.clone().unwrap_or_else(|| format!("{power} W in")), Color32::from_rgb(0xF0, 0x9A, 0x3A))
-                    }
-                    TB::Convection { name, h, .. } => {
-                        (name.clone().unwrap_or_else(|| format!("air, h {h}")), Color32::from_rgb(0x48, 0xC0, 0xB8))
-                    }
-                };
-                if theme::list_row(ui, self.selected == Some(item), &title, &info, color).clicked() {
-                    clicked = Some(item);
-                }
-            }
-            ui.horizontal(|ui| {
-                for (label, b) in [
-                    ("+ Temperature", TB::Temperature { name: None, on: Selector::Groups(vec![]), value: 60.0 }),
-                    ("+ Heat", TB::Heat { name: None, on: Selector::Groups(vec![]), power: 5.0 }),
-                    (
-                        "+ Convection",
-                        TB::Convection { name: None, on: Selector::Groups(vec![]), h: 10.0, ambient: 25.0 },
-                    ),
-                ] {
-                    if theme::link_button(ui, label).clicked() {
-                        self.study.thermal_bcs.push(b);
-                        clicked = Some(Item::Thermal(self.study.thermal_bcs.len() - 1));
-                        self.dirty = true;
-                    }
-                    ui.add_space(6.0);
-                }
-            });
-        }
-        theme::section(ui, "Constraints");
-        for i in 0..self.study.constraints.len() {
-            let item = Item::Constraint(i);
-            let info = self.selection_info(item);
-            let c = &mut self.study.constraints[i];
-            let kind = c.kind_label();
-            let title = constraint_name(c).clone().unwrap_or_else(|| kind.to_string());
-            if theme::list_row(ui, self.selected == Some(item), &title, &info, C_CONSTRAINT).clicked() {
-                clicked = Some(item);
-            }
-        }
-        if theme::link_button(ui, "+ Add constraint").clicked() {
-            self.study.constraints.push(Constraint::Fixed { name: None, on: Selector::Groups(vec![]) });
-            clicked = Some(Item::Constraint(self.study.constraints.len() - 1));
-            self.dirty = true;
-        }
-
-        theme::section(ui, "Loads");
-        for i in 0..self.study.loads.len() {
-            let item = Item::Load(i);
-            let info = self.selection_info(item);
-            let l = &mut self.study.loads[i];
-            let (kind, color) = match l {
-                Load::Force { .. } => ("Force", C_LOAD),
-                Load::Traction { .. } => ("Traction", C_LOAD),
-                Load::Pressure { .. } => ("Pressure", C_LOAD),
-                Load::Gravity { .. } => ("Gravity", C_GRAVITY),
-                Load::Bolt { .. } => ("Bolt load", C_LOAD),
-            };
-            let title = load_name(l).clone().unwrap_or_else(|| kind.to_string());
-            if theme::list_row(ui, self.selected == Some(item), &title, &info, color).clicked() {
-                clicked = Some(item);
-            }
-        }
-        if theme::link_button(ui, "+ Add load").clicked() {
-            self.study.loads.push(Load::Force { name: None, on: Selector::Groups(vec![]), vector: [0.0, 0.0, -100.0] });
-            clicked = Some(Item::Load(self.study.loads.len() - 1));
-            self.dirty = true;
-        }
-        if let Some(item) = clicked {
-            self.selected = Some(item);
-            self.show_results = false;
-            // New, empty items start in face-picking mode.
-            self.picking = self.selector_of(item).is_some_and(|s| matches!(s, Selector::Groups(g) if g.is_empty()));
-            self.update_highlight();
-        }
-        ui.add_space(12.0);
-    }
-
-    pub(super) fn selection_info(&self, item: Item) -> String {
-        let Some(sel) = self.selector_of(item) else {
-            return "whole part".into();
-        };
-        let n = self.model.as_ref().and_then(|m| select_faces(&m.mesh, &m.surface.faces, sel).ok()).map(|f| f.len());
-        match (sel, n) {
-            (Selector::Groups(g), _) if g.is_empty() => "no faces".into(),
-            (Selector::Groups(g), _) => {
-                format!("{} face{}", g.len(), if g.len() == 1 { "" } else { "s" })
-            }
-            (Selector::Group(_), _) => "1 face".into(),
-            (Selector::Plane { axis, value }, _) => format!("plane {:?} = {value}", axis).to_lowercase(),
-            (Selector::Cylinder { radius, .. }, _) => format!("cylinder r {radius}"),
-            (_, Some(n)) => format!("{n} mesh faces"),
-            _ => "—".into(),
-        }
-    }
-
     // ---------- inspector (right) ----------
 
-    fn inspector(&mut self, ui: &mut egui::Ui) {
-        if self.show_results && self.modal.is_some() {
-            self.modal_inspector(ui);
-        } else if self.show_results && self.thermal.is_some() && self.results.is_none() {
-            self.thermal_section(ui);
-        } else if self.show_results && self.results.is_some() {
-            self.results_inspector(ui);
-        } else if let Some(item) = self.selected {
-            self.item_editor(ui, item);
-        } else {
-            ui.add_space(8.0);
-            ui.label(RichText::new("Properties").strong().size(13.0).color(Color32::WHITE));
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("Select a constraint or load in the browser to edit it, or add one.").color(TEXT_DIM),
-            );
-            if let Some(p) = &self.probe {
-                theme::section(ui, "Probe");
-                ui.label(theme::value_text(p.clone()));
-            }
-        }
-    }
-
-    pub(super) fn item_editor(&mut self, ui: &mut egui::Ui, item: Item) {
-        ui.add_space(8.0);
-        let mut delete = false;
-        match item {
-            Item::Constraint(i) if i < self.study.constraints.len() => {
-                ui.label(RichText::new("Constraint").strong().size(13.0).color(Color32::WHITE));
-                theme::section(ui, "Definition");
-                let c = &mut self.study.constraints[i];
-                theme::row(ui, "Name", |ui| {
-                    let name = constraint_name(c);
-                    let mut text = name.clone().unwrap_or_default();
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut text).hint_text("unnamed").desired_width(f32::INFINITY))
-                        .changed()
-                    {
-                        *name = (!text.is_empty()).then_some(text);
-                        self.dirty = true;
-                    }
-                });
-                let on = c.selector().clone();
-                let nm = constraint_name(c).clone();
-                let mut kind = match c {
-                    Constraint::Fixed { .. } => 0,
-                    Constraint::Frictionless { .. } => 1,
-                    Constraint::Displacement { .. } => 2,
-                    Constraint::Bolt { .. } => 3,
-                    Constraint::Contact { .. } => 4,
-                };
-                theme::row(ui, "Type", |ui| {
-                    if theme::segmented(
-                        ui,
-                        &mut kind,
-                        &[(0, "Clamped"), (3, "Screw"), (4, "Sits on"), (1, "Symmetry"), (2, "Moved")],
-                    ) {
-                        *c = match kind {
-                            0 => Constraint::Fixed { name: nm.clone(), on: on.clone() },
-                            1 => Constraint::Frictionless { name: nm.clone(), on: on.clone() },
-                            3 => Constraint::Bolt {
-                                name: nm.clone(),
-                                on: on.clone(),
-                                washer_diameter: None,
-                                preload: None,
-                                grade: None,
-                            },
-                            4 => Constraint::Contact { name: nm.clone(), on: on.clone() },
-                            _ => Constraint::Displacement {
-                                name: nm.clone(),
-                                on: on.clone(),
-                                ux: Some(0.0),
-                                uy: None,
-                                uz: None,
-                            },
-                        };
-                        self.dirty = true;
-                    }
-                });
-                if let Constraint::Bolt { preload, grade, .. } = c {
-                    theme::row(ui, "Preload", |ui| {
-                        let mut on = preload.is_some();
-                        if ui
-                            .checkbox(&mut on, "")
-                            .on_hover_text("Model the tightening force; the joint can open")
-                            .changed()
-                        {
-                            *preload = on.then_some(10_000.0);
-                            self.dirty = true;
-                        }
-                        if let Some(p) = preload {
-                            self.dirty |=
-                                ui.add(egui::DragValue::new(p).range(0.0..=1e6).speed(50.0).suffix(" N")).changed();
-                        } else {
-                            ui.label(RichText::new("rigid").color(TEXT_FAINT));
-                        }
-                    });
-                    if preload.is_some() {
-                        theme::row(ui, "Grade", |ui| {
-                            let mut g = match grade.as_deref() {
-                                Some("10.9") => 1,
-                                Some("12.9") => 2,
-                                _ => 0,
-                            };
-                            if theme::segmented(ui, &mut g, &[(0, "8.8"), (1, "10.9"), (2, "12.9")]) {
-                                *grade = Some(["8.8", "10.9", "12.9"][g].into());
-                                self.dirty = true;
-                            }
-                        });
-                    }
-                }
-                if let Constraint::Bolt { washer_diameter, .. } = c {
-                    theme::row(ui, "Washer Ø", |ui| {
-                        let mut auto = washer_diameter.is_none();
-                        if ui.checkbox(&mut auto, "auto").changed() {
-                            *washer_diameter = if auto { None } else { Some(16.0) };
-                            self.dirty = true;
-                        }
-                        if let Some(w) = washer_diameter {
-                            self.dirty |=
-                                ui.add(egui::DragValue::new(w).range(1.0..=500.0).speed(0.1).suffix(" mm")).changed();
-                        }
-                    });
-                }
-                if let Constraint::Displacement { ux, uy, uz, .. } = c {
-                    for (label, v) in [("ux", ux), ("uy", uy), ("uz", uz)] {
-                        theme::row(ui, label, |ui| {
-                            let mut on = v.is_some();
-                            if ui.checkbox(&mut on, "").changed() {
-                                *v = on.then_some(0.0);
-                                self.dirty = true;
-                            }
-                            if let Some(x) = v {
-                                self.dirty |= ui.add(egui::DragValue::new(x).speed(0.01).suffix(" mm")).changed();
-                            } else {
-                                ui.label(RichText::new("free").color(TEXT_FAINT));
-                            }
-                        });
-                    }
-                }
-                let hint = match c {
-                    Constraint::Fixed { .. } => "All displacements zero on the selected faces.",
-                    Constraint::Frictionless { .. } => {
-                        "No motion normal to the selected planar faces; free to slide. Use for symmetry planes."
-                    }
-                    Constraint::Displacement { .. } => {
-                        "Prescribed displacement components; unchecked components are free."
-                    }
-                    Constraint::Bolt { preload: None, .. } => {
-                        "Bolted to a rigid support: select the hole. The hole wall and the washer rings around it at both ends are held, like a tightened bolt."
-                    }
-                    Constraint::Bolt { .. } => {
-                        "Preloaded bolt: an elastic bolt clamps the part onto its support with the preload. Under load the joint can open, and the bolt tension is checked against the grade's proof load."
-                    }
-                    Constraint::Contact { .. } => {
-                        "Rests against a rigid support: it pushes back but never pulls, so the faces can lift off. Add a fixed face or a bolt to stop sliding."
-                    }
-                };
-                ui.label(RichText::new(hint).size(11.5).color(TEXT_DIM));
-            }
-            Item::Load(i) if i < self.study.loads.len() => {
-                ui.label(RichText::new("Load").strong().size(13.0).color(Color32::WHITE));
-                theme::section(ui, "Definition");
-                let l = &mut self.study.loads[i];
-                theme::row(ui, "Name", |ui| {
-                    let name = load_name(l);
-                    let mut text = name.clone().unwrap_or_default();
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut text).hint_text("unnamed").desired_width(f32::INFINITY))
-                        .changed()
-                    {
-                        *name = (!text.is_empty()).then_some(text);
-                        self.dirty = true;
-                    }
-                });
-                let on = match l {
-                    Load::Force { on, .. }
-                    | Load::Traction { on, .. }
-                    | Load::Pressure { on, .. }
-                    | Load::Bolt { on, .. } => on.clone(),
-                    Load::Gravity { .. } => Selector::Groups(vec![]),
-                };
-                let nm = load_name(l).clone();
-                let mut kind = match l {
-                    Load::Force { .. } | Load::Traction { .. } => 0,
-                    Load::Pressure { .. } => 1,
-                    Load::Gravity { .. } => 2,
-                    Load::Bolt { .. } => 3,
-                };
-                theme::row(ui, "Type", |ui| {
-                    if theme::segmented(ui, &mut kind, &[(0, "Force"), (3, "Bolt"), (1, "Pressure"), (2, "Gravity")]) {
-                        *l = match kind {
-                            0 => Load::Force { name: nm.clone(), on: on.clone(), vector: [0.0, 0.0, -100.0] },
-                            1 => Load::Pressure { name: nm.clone(), on: on.clone(), value: 1.0 },
-                            3 => Load::Bolt {
-                                name: nm.clone(),
-                                on: on.clone(),
-                                vector: [0.0, 0.0, -100.0],
-                                washer_diameter: None,
-                            },
-                            _ => Load::Gravity { name: nm.clone(), vector: [0.0, 0.0, -9810.0] },
-                        };
-                        self.dirty = true;
-                    }
-                });
-                let unit = match l {
-                    Load::Force { .. } | Load::Bolt { .. } => " N",
-                    Load::Traction { .. } => " MPa",
-                    _ => " mm/s²",
-                };
-                match l {
-                    Load::Force { vector, .. }
-                    | Load::Traction { vector, .. }
-                    | Load::Gravity { vector, .. }
-                    | Load::Bolt { vector, .. } => {
-                        for (k, axis) in ["X", "Y", "Z"].iter().enumerate() {
-                            theme::row(ui, axis, |ui| {
-                                self.dirty |=
-                                    ui.add(egui::DragValue::new(&mut vector[k]).speed(1.0).suffix(unit)).changed();
-                            });
-                        }
-                        let mag = (vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]).sqrt();
-                        theme::row(ui, "Magnitude", |ui| ui.label(theme::value_text(format!("{mag:.3}{unit}"))));
-                    }
-                    Load::Pressure { value, .. } => {
-                        theme::row(ui, "Pressure", |ui| {
-                            self.dirty |= ui.add(egui::DragValue::new(value).speed(0.1).suffix(" MPa")).changed();
-                        });
-                        ui.label(RichText::new("Positive pushes into the surface.").size(11.5).color(TEXT_DIM));
-                    }
-                }
-            }
-            Item::Thermal(i) if i < self.study.thermal_bcs.len() => {
-                ui.label(RichText::new("Thermal boundary").strong().size(13.0).color(Color32::WHITE));
-                theme::section(ui, "Definition");
-                let b = &mut self.study.thermal_bcs[i];
-                let (name, on) = match b {
-                    TB::Temperature { name, on, .. } | TB::Heat { name, on, .. } | TB::Convection { name, on, .. } => {
-                        (name.clone(), on.clone())
-                    }
-                };
-                let mut kind = match b {
-                    TB::Temperature { .. } => 0,
-                    TB::Heat { .. } => 1,
-                    TB::Convection { .. } => 2,
-                };
-                theme::row(ui, "Type", |ui| {
-                    if theme::segmented(ui, &mut kind, &[(0, "Temperature"), (1, "Heat"), (2, "Convection")]) {
-                        *b = match kind {
-                            0 => TB::Temperature { name: name.clone(), on: on.clone(), value: 60.0 },
-                            1 => TB::Heat { name: name.clone(), on: on.clone(), power: 5.0 },
-                            _ => TB::Convection { name: name.clone(), on: on.clone(), h: 10.0, ambient: 25.0 },
-                        };
-                        self.dirty = true;
-                    }
-                });
-                match b {
-                    TB::Temperature { value, .. } => {
-                        theme::row(ui, "Temperature", |ui| {
-                            self.dirty |= ui.add(egui::DragValue::new(value).speed(0.5).suffix(" °C")).changed()
-                        });
-                    }
-                    TB::Heat { power, .. } => {
-                        theme::row(ui, "Heat input", |ui| {
-                            self.dirty |= ui.add(egui::DragValue::new(power).speed(0.1).suffix(" W")).changed()
-                        });
-                        ui.label(
-                            RichText::new("Total power into the selected faces (negative removes heat).")
-                                .size(11.5)
-                                .color(TEXT_DIM),
-                        );
-                    }
-                    TB::Convection { h, ambient, .. } => {
-                        theme::row(ui, "Coefficient h", |ui| {
-                            self.dirty |=
-                                ui.add(egui::DragValue::new(h).range(0.0..=1e6).speed(0.5).suffix(" W/m²K")).changed()
-                        });
-                        theme::row(ui, "Ambient", |ui| {
-                            self.dirty |= ui.add(egui::DragValue::new(ambient).speed(0.5).suffix(" °C")).changed()
-                        });
-                        ui.label(
-                            RichText::new("Still air ≈ 5–10, moving air 20–100, water 500+ W/m²K.")
-                                .size(11.5)
-                                .color(TEXT_DIM),
-                        );
-                    }
-                }
-            }
-            _ => {
-                self.selected = None;
-                return;
-            }
-        }
-
-        let is_bolt = match item {
-            Item::Constraint(i) => {
-                matches!(self.study.constraints.get(i), Some(Constraint::Bolt { .. }))
-            }
-            Item::Load(i) => matches!(self.study.loads.get(i), Some(Load::Bolt { .. })),
-            Item::Thermal(_) => false,
-        };
-        if is_bolt {
-            theme::section(ui, "Hole");
-            let holes = self.model.as_ref().map(|m| m.holes.clone()).unwrap_or_default();
-            let current_groups = match self.selector_of(item) {
-                Some(Selector::Groups(g)) => g.clone(),
-                Some(Selector::Group(g)) => vec![g.clone()],
-                _ => vec![],
-            };
-            theme::row(ui, "Hole", |ui| {
-                let current = holes
-                    .iter()
-                    .find(|h| h.groups == current_groups)
-                    .map_or("Choose a hole…".to_string(), |h| h.label.clone());
-                egui::ComboBox::from_id_salt("bolt_hole")
-                    .selected_text(current)
-                    .width(ui.available_width() - 4.0)
-                    .show_ui(ui, |ui| {
-                        if holes.is_empty() {
-                            ui.label(RichText::new("No round holes found").color(TEXT_DIM));
-                        }
-                        for h in &holes {
-                            if ui.selectable_label(h.groups == current_groups, &h.label).clicked() {
-                                if let Some(s) = self.selector_of_mut(item) {
-                                    *s = Selector::Groups(h.groups.clone());
-                                }
-                                self.dirty = true;
-                                self.update_highlight();
-                            }
-                        }
-                    });
-            });
-        }
-        if let Some(sel) = self.selector_of(item).cloned() {
-            theme::section(ui, "Faces");
-            let info = self.selection_info(item);
-            theme::row(ui, "Selection", |ui| ui.label(theme::value_text(info)));
-            ui.horizontal(|ui| {
-                ui.add_space(108.0);
-                let label = if self.picking { "Done" } else { "Select faces" };
-                let resp = if self.picking { theme::primary_button(ui, label, true) } else { ui.button(label) };
-                if resp.clicked() {
-                    self.picking = !self.picking;
-                }
-                if matches!(sel, Selector::Groups(ref g) if !g.is_empty()) && ui.button("Clear").clicked() {
-                    if let Some(s) = self.selector_of_mut(item) {
-                        *s = Selector::Groups(vec![]);
-                    }
-                    self.dirty = true;
-                    self.update_highlight();
-                }
-            });
-            if let Selector::Groups(g) = &sel {
-                for name in g {
-                    ui.horizontal(|ui| {
-                        ui.add_space(108.0);
-                        ui.label(RichText::new(name).monospace().size(11.0).color(TEXT_DIM));
-                    });
-                }
-            }
-        }
-
-        ui.add_space(16.0);
-        ui.horizontal(|ui| {
-            if ui.add(egui::Button::new(RichText::new("Delete").color(DANGER)).fill(Color32::TRANSPARENT)).clicked() {
-                delete = true;
-            }
-        });
-        if delete {
-            match item {
-                Item::Constraint(i) => {
-                    self.study.constraints.remove(i);
-                }
-                Item::Load(i) => {
-                    self.study.loads.remove(i);
-                }
-                Item::Thermal(i) => {
-                    self.study.thermal_bcs.remove(i);
-                }
-            }
-            self.selected = None;
-            self.picking = false;
-            self.dirty = true;
-            self.update_highlight();
-        }
-    }
-
-    fn results_inspector(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn results_inspector(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         if self.thermal.is_some() {
             self.thermal_section(ui);
         }
         if self.buckling.is_some() {
             changed |= self.buckling_section(ui);
+        }
+        if self.modal.is_some() {
+            return self.modal_inspector(ui);
+        }
+        let Some(run) = &self.results else { return };
+        let s = &run.summary;
+        let r = &s.results;
+        // The answer first: does it hold?
+        if self.thermal.is_none() {
+            let study = self.study.clone();
+            match r.load_capacity_factor {
+                Some(f) if !f.is_finite() || f > 1e6 => breaking::verdict(
+                    ui,
+                    WARN,
+                    "NOTHING CARRIES LOAD",
+                    "The part feels no load",
+                    "The loads go straight into the supports (a load on a held face) or there is no load. Move the load to a free face.",
+                ),
+                Some(f) => {
+                    let f = f / self.load_scale;
+                    let (word, color) = if f >= 2.0 {
+                        ("HOLDS", OK)
+                    } else if f >= 1.0 {
+                        ("HOLDS, LOW MARGIN", WARN)
+                    } else {
+                        ("FAILS", DANGER)
+                    };
+                    let why = if f >= 1.0 {
+                        format!("First damage at {} these loads.", breaking::fmt_factor(&study, f))
+                    } else {
+                        format!("Overloaded: it only takes {} these loads.", breaking::fmt_factor(&study, f))
+                    };
+                    breaking::verdict(
+                        ui,
+                        color,
+                        word,
+                        &format!("Uses {:.0} % of its strength", 100.0 / f.max(1e-9)),
+                        &why,
+                    );
+                }
+                None => breaking::verdict(ui, TEXT_DIM, "NO STRENGTH DATA", "Set a material with a strength", ""),
+            }
+            for w in &s.warnings {
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("⚠ {w}")).size(12.5).color(WARN));
+            }
+            ui.add_space(6.0);
+            let can = self.study.study.analysis == Analysis::Static && !self.ramp.running();
+            if ui
+                .add_enabled(can, egui::Button::new("Run breaking test (live)"))
+                .on_hover_text("Raise the loads until it fails")
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.ramp_run(&ctx);
+                return;
+            }
+        }
+        if self.mode == Mode::Simple && self.thermal.is_none() {
+            theme::section(ui, "Show");
+            let mut f = if matches!(self.field, Field::StrengthUsed | Field::VonMises | Field::Displacement) {
+                self.field
+            } else {
+                Field::StrengthUsed
+            };
+            if theme::segmented(
+                ui,
+                &mut f,
+                &[
+                    (Field::StrengthUsed, "Strength used"),
+                    (Field::VonMises, "Stress"),
+                    (Field::Displacement, "Deflection"),
+                ],
+            ) {
+                self.field = f;
+                changed = true;
+            }
+            theme::row(ui, "Exaggerate", |ui| {
+                ui.add(egui::Slider::new(&mut self.deform_mult, 0.0..=5.0).suffix("×"));
+            });
+            theme::row(ui, "Animate", |ui| ui.checkbox(&mut self.animate, ""));
+            theme::section(ui, "Numbers");
+            theme::row(ui, "Max stress", |ui| ui.label(theme::value_text(format!("{:.1} MPa", r.max_von_mises.value))));
+            theme::row(ui, "Max deflection", |ui| {
+                ui.label(theme::value_text(format!("{:.3} mm", r.max_displacement.value)))
+            });
+            if let Some(sf) = &r.min_safety_factor {
+                theme::row(ui, "Safety factor", |ui| {
+                    ui.label(
+                        RichText::new(format!("{:.2}", sf.value)).monospace().strong().color(safety_color(sf.value)),
+                    )
+                });
+            }
+            if let Some(p) = &self.probe {
+                theme::section(ui, "Probe");
+                ui.label(theme::value_text(p.clone()));
+            }
+            if changed {
+                self.upload_results();
+            }
+            return;
         }
         let Some(run) = &self.results else { return };
         let s = &run.summary;
@@ -1059,6 +456,7 @@ impl App {
 
     fn viewport(&mut self, ui: &mut egui::Ui) {
         let rect = ui.available_rect_before_wrap();
+        self.view_rect = Some(rect);
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
         let ppp = ui.ctx().pixels_per_point();
         let size = ((rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32);
@@ -1090,67 +488,42 @@ impl App {
             self.fit_view(None);
         }
 
-        // Picking.
-        let mut close_menu = false;
-        let mut lt_click: Option<(String, bool)> = None;
+        let setup = self.display == Display::Setup;
         // Hover: show what a click would act on.
-        let hover = if response.hovered() && !response.dragged() && !self.show_results && !self.lt.live() {
-            ui.input(|i| i.pointer.hover_pos()).and_then(|pos| {
-                let model = self.model.as_ref()?;
-                let ndc = [
-                    2.0 * ((pos.x - rect.left()) / rect.width()) as f64 - 1.0,
-                    1.0 - 2.0 * ((pos.y - rect.top()) / rect.height()) as f64,
-                ];
-                let (o, d) = self.camera.ray(ndc, rect.width() as f64 / rect.height() as f64, self.renderer.radius());
-                let (tri, ..) = model.surface.pick(o, d)?;
-                Some(model.surface.region_names[model.surface.triangle_region[tri] as usize].clone())
-            })
+        let hover = if response.hovered() && !response.dragged() && setup {
+            ui.input(|i| i.pointer.hover_pos()).and_then(|pos| self.pick_region(rect, pos).map(|r| r.0))
         } else {
             None
         };
         if hover != self.hover {
             self.hover = hover;
-            self.update_highlight();
         }
         if self.hover.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.picking = false;
+            self.face_sel.clear();
+        }
         if response.clicked()
-            && let (Some(pos), Some(model)) = (response.interact_pointer_pos(), &self.model)
+            && let Some(pos) = response.interact_pointer_pos()
         {
-            let ndc = [
-                2.0 * ((pos.x - rect.left()) / rect.width()) as f64 - 1.0,
-                1.0 - 2.0 * ((pos.y - rect.top()) / rect.height()) as f64,
-            ];
-            let aspect = rect.width() as f64 / rect.height() as f64;
-            let (o, d) = self.camera.ray(ndc, aspect, self.renderer.radius());
-            let hit = model.surface.pick(o, d);
-            if hit.is_none() && self.face_menu.is_some() {
-                close_menu = true;
-            }
-            if let Some((tri, _, u, v)) = hit {
-                let region = model.surface.region_names[model.surface.triangle_region[tri] as usize].clone();
-                if self.picking && self.selected.is_some() {
-                    self.toggle_region(region);
-                    if self.workspace == Workspace::LoadTest {
-                        self.lt.reset();
+            let shift = ui.input(|i| i.modifiers.shift);
+            match self.pick_region(rect, pos) {
+                None => {
+                    // Empty space: clear the selection.
+                    self.face_sel.clear();
+                    self.picking = false;
+                    if setup {
+                        self.selected = None;
                     }
-                } else if self.workspace == Workspace::LoadTest && !self.lt.live() {
-                    let shift = ui.input(|i| i.modifiers.shift);
-                    lt_click = Some((region, shift));
-                } else if !self.show_results && self.workspace != Workspace::LoadTest {
-                    let frame = ui.ctx().cumulative_frame_nr();
-                    if !(ui.input(|i| i.modifiers.shift) && self.face_menu_toggle(region.clone())) {
-                        self.open_face_menu(region, pos, frame);
-                    }
-                } else {
-                    let t = model.surface.triangles[tri];
-                    let w = [1.0 - u - v, u, v];
-                    let corner = (0..3).max_by(|&a, &b| w[a].total_cmp(&w[b])).unwrap();
-                    let node = model.surface.node[t[corner] as usize] as usize;
-                    let p = model.mesh.nodes[node];
-                    let mut text = format!("{region}\nnode {node}\nx {:.3}  y {:.3}  z {:.3}", p[0], p[1], p[2]);
-                    if let (Some(vals), true) = (&self.field_values, self.show_results) {
+                    self.probe = None;
+                }
+                Some((region, _)) if setup => self.setup_click(region, pos, shift),
+                Some((region, node)) => {
+                    let p = self.model.as_ref().map(|m| m.mesh.nodes[node]).unwrap_or_default();
+                    let mut text = format!("{region}\nx {:.3}  y {:.3}  z {:.3}", p[0], p[1], p[2]);
+                    if let (Some(vals), true) = (&self.field_values, self.display == Display::Results) {
                         let label = if self.modal.is_some() {
                             "relative amplitude".to_string()
                         } else {
@@ -1167,20 +540,11 @@ impl App {
             }
         }
 
-        if close_menu {
-            self.face_menu = None;
-            self.selected = None;
-            self.update_highlight();
-        }
-        if let Some((region, shift)) = lt_click {
-            self.lt_click(region, shift);
-        }
-
         // Animation.
         let auto = self.auto_deform();
         let mut deform = if self.show_results { auto * self.deform_mult } else { 0.0 };
-        if self.workspace == Workspace::LoadTest {
-            deform = if self.lt.live() { self.lt.deform_scale } else { 0.0 };
+        if self.display == Display::Breaking {
+            deform = self.ramp.deform_scale;
         }
         if self.animate && self.show_results {
             self.anim_phase = (self.anim_phase + ui.input(|i| i.stable_dt) as f64 / 1.6).fract();
@@ -1188,15 +552,16 @@ impl App {
             deform *= if self.modal.is_some() { phase.sin() } else { 0.5 - 0.5 * phase.cos() } as f32;
             ui.ctx().request_repaint();
         }
-
-        if self.scene_results != Some(self.show_results) || self.scene_workspace != Some(self.workspace) {
+        // Rebuild the annotations whenever anything they show has changed.
+        let key = self.scene_fingerprint();
+        if key != self.scene_key {
+            self.scene_key = key;
             self.update_highlight();
         }
-        let lt_live = self.workspace == Workspace::LoadTest && self.lt.live();
-        if lt_live {
+        if self.display == Display::Breaking {
             let dt = ui.input(|i| i.stable_dt) as f64;
-            self.lt_frame(dt);
-            if self.lt.playing || self.lt.job.is_some() || (self.lt.show_kg - self.lt.last_kg_pub()).abs() > 1e-9 {
+            self.ramp_frame(dt);
+            if self.ramp.playing || self.ramp.running() || (self.ramp.show - self.ramp.last()).abs() > 1e-9 {
                 ui.ctx().request_repaint();
             }
         }
@@ -1210,7 +575,7 @@ impl App {
         let params = ViewParams {
             camera: self.camera,
             deform_scale: deform,
-            color: if self.workspace == Workspace::LoadTest && self.lt.live() {
+            color: if self.display == Display::Breaking && !self.ramp.steps.is_empty() {
                 ColorMode::Contour { min: 0.0, max: 1.0, bands: 10 }
             } else if self.show_results && self.field_values.is_some() {
                 ColorMode::Contour { min: lo as f32, max: hi as f32, bands: self.bands }
@@ -1227,7 +592,7 @@ impl App {
                 .study
                 .process
                 .as_ref()
-                .filter(|p| p.kind == ProcessKind::Fdm && !self.show_results && !self.lt.live())
+                .filter(|p| p.kind == ProcessKind::Fdm && self.display == Display::Setup)
                 .map(|p| {
                     let d = p.build_direction;
                     let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-12);
@@ -1270,17 +635,17 @@ impl App {
             }
         }
 
-        if self.workspace == Workspace::LoadTest {
-            self.lt_overlay(ui, rect);
+        if self.display == Display::Breaking {
+            self.ramp_overlay(ui, rect);
         } else if self.show_results && self.field_values.is_some() {
             self.legend(ui, rect, lo, hi);
         }
-        self.view_tools(ui, rect);
-        self.face_menu_ui(ui, rect);
-        if self.workspace == Workspace::LoadTest && !self.lt.live() && self.lt.job.is_none() && self.model.is_some() {
-            self.step_banner(ui, rect);
+        if self.model.is_some() {
+            self.view_tools(ui, rect);
+            self.display_switch(ui, rect);
+            self.quick_bar(ui, rect);
         }
-        if self.picking && self.selected.is_some() {
+        if self.picking && self.selected.is_some() && setup {
             self.picking_banner(ui, rect);
         }
         if let Some(e) = self.error.clone() {
@@ -1288,12 +653,10 @@ impl App {
         }
         let hint = if self.picking {
             "Click faces to add or remove · Esc to finish"
+        } else if setup {
+            "Click a face to hold or load it · Shift-click for more · Drag to orbit · Right-drag to pan · Scroll to zoom"
         } else {
-            if self.show_results {
-                "Drag to orbit · Right-drag to pan · Scroll to zoom · F to fit · Click to probe"
-            } else {
-                "Drag to orbit · Right-drag to pan · Scroll to zoom · F to fit"
-            }
+            "Click to probe · Drag to orbit · Right-drag to pan · Scroll to zoom · F to fit"
         };
         ui.painter().text(
             rect.center_bottom() + Vec2::new(0.0, -10.0),
@@ -1302,6 +665,122 @@ impl App {
             FontId::proportional(11.0),
             Color32::from_white_alpha(110),
         );
+    }
+
+    /// The face region (and nearest node) under a screen position.
+    pub(super) fn pick_region(&self, rect: Rect, pos: Pos2) -> Option<(String, usize)> {
+        let model = self.model.as_ref()?;
+        let ndc = [
+            2.0 * ((pos.x - rect.left()) / rect.width()) as f64 - 1.0,
+            1.0 - 2.0 * ((pos.y - rect.top()) / rect.height()) as f64,
+        ];
+        let (o, d) = self.camera.ray(ndc, rect.width() as f64 / rect.height() as f64, self.renderer.radius());
+        let (tri, _, u, v) = model.surface.pick(o, d)?;
+        let t = model.surface.triangles[tri];
+        let w = [1.0 - u - v, u, v];
+        let corner = (0..3).max_by(|&a, &b| w[a].total_cmp(&w[b])).unwrap_or(0);
+        let node = model.surface.node[t[corner] as usize] as usize;
+        Some((model.surface.region_names[model.surface.triangle_region[tri] as usize].clone(), node))
+    }
+
+    /// A click on the part while setting up.
+    pub(super) fn setup_click(&mut self, region: String, pos: Pos2, shift: bool) {
+        let hole = self
+            .model
+            .as_ref()
+            .and_then(|m| m.holes.iter().find(|h| h.groups.contains(&region)).map(|h| h.groups.clone()));
+        let groups = hole.clone().unwrap_or_else(|| vec![region.clone()]);
+        // Adding faces to the selected support or load.
+        if self.picking && self.selected.is_some() {
+            if let Some(h) = hole {
+                // A hole goes in or out as a whole.
+                let item = self.selected.unwrap();
+                if let Some(Selector::Groups(v)) = self.selector_of_mut(item) {
+                    if h.iter().all(|g| v.contains(g)) {
+                        v.retain(|g| !h.contains(g));
+                    } else {
+                        for g in h {
+                            if !v.contains(&g) {
+                                v.push(g);
+                            }
+                        }
+                    }
+                }
+                self.dirty = true;
+                self.on_study_changed();
+            } else {
+                self.toggle_region(region);
+            }
+            return;
+        }
+        // Shift: grow the face selection.
+        if shift && !self.face_sel.is_empty() {
+            if groups.iter().all(|g| self.face_sel.contains(g)) {
+                self.face_sel.retain(|g| !groups.contains(g));
+            } else {
+                for g in groups {
+                    if !self.face_sel.contains(&g) {
+                        self.face_sel.push(g);
+                    }
+                }
+            }
+            self.selected = None;
+            return;
+        }
+        // A face already used: select what uses it.
+        let uses = |sel: Option<&Selector>| matches!(sel, Some(Selector::Groups(v)) if v.contains(&region));
+        let used = (0..self.study.constraints.len())
+            .map(Item::Constraint)
+            .chain((0..self.study.loads.len()).map(Item::Load))
+            .chain((0..self.study.thermal_bcs.len()).map(Item::Thermal))
+            .find(|&i| uses(self.selector_of(i)));
+        if let Some(item) = used
+            && self.selected != Some(item)
+        {
+            self.selected = Some(item);
+            self.face_sel.clear();
+            return;
+        }
+        // Otherwise: select the face; choices appear next to it and on the right.
+        self.selected = None;
+        self.face_sel = groups;
+        self.face_sel_pos = Some(pos);
+    }
+
+    /// Setup / Results / Breaking test switch, top left of the view.
+    fn display_switch(&mut self, ui: &egui::Ui, rect: Rect) {
+        let has_results = self.results.is_some() || self.modal.is_some() || self.thermal.is_some();
+        let has_ramp = !self.ramp.steps.is_empty() || self.ramp.running();
+        if !has_results && !has_ramp {
+            return;
+        }
+        egui::Area::new(egui::Id::unique("display_switch"))
+            .fixed_pos(rect.left_top() + Vec2::new(10.0, 10.0))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                theme::overlay_frame().inner_margin(Margin::same(3)).show(ui, |ui| {
+                    let mut d = self.display;
+                    let mut opts = vec![(Display::Setup, "Setup")];
+                    if has_results {
+                        opts.push((Display::Results, "Results"));
+                    }
+                    if has_ramp {
+                        opts.push((Display::Breaking, "Breaking test"));
+                    }
+                    if theme::segmented(ui, &mut d, &opts) {
+                        self.set_display(d);
+                    }
+                });
+            });
+    }
+
+    pub(super) fn set_display(&mut self, d: Display) {
+        self.display = d;
+        self.show_results = d == Display::Results;
+        self.ramp.uploaded = None;
+        self.face_sel.clear();
+        self.picking = false;
+        self.restore_setup_display();
     }
 
     /// Shown when nothing is loaded: open, drop, recent files, examples.
@@ -1337,7 +816,6 @@ impl App {
             if ui.button("Try the demo beam").clicked() {
                 self.study = demo_study();
                 self.study_path = None;
-                self.workspace = Workspace::Simulate;
                 self.rebuild_model(&ctx);
             }
         });
@@ -1453,20 +931,7 @@ impl App {
     }
 
     fn picking_banner(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let name = self.selected.map(|i| match i {
-            Item::Constraint(k) => self.study.constraints.get(k).and_then(|c| c.name().clone()),
-            Item::Load(k) => self.study.loads.get(k).and_then(|l| match l {
-                Load::Force { name, .. }
-                | Load::Traction { name, .. }
-                | Load::Pressure { name, .. }
-                | Load::Gravity { name, .. }
-                | Load::Bolt { name, .. } => name.clone(),
-            }),
-            Item::Thermal(k) => self.study.thermal_bcs.get(k).and_then(|b| match b {
-                TB::Temperature { name, .. } | TB::Heat { name, .. } | TB::Convection { name, .. } => name.clone(),
-            }),
-        });
-        let what = name.flatten().unwrap_or_else(|| "selection".into());
+        let what = self.selected.map_or("selection".to_string(), |i| self.item_summary(i).0);
         egui::Area::new(egui::Id::unique("picking"))
             .fixed_pos(rect.center_top() + Vec2::new(0.0, 10.0))
             .pivot(Align2::CENTER_TOP)
@@ -1514,7 +979,7 @@ impl App {
 
     /// Orientation triad, bottom left: world axes projected with the camera rotation.
     /// Project a model point to the screen.
-    fn to_screen(&self, rect: Rect, p: [f64; 3]) -> Option<Pos2> {
+    pub(super) fn to_screen(&self, rect: Rect, p: [f64; 3]) -> Option<Pos2> {
         let aspect = rect.width() as f64 / rect.height() as f64;
         let vp = self.camera.proj(aspect, self.renderer.radius()) * self.camera.view();
         let c = vp * glam::DVec4::new(p[0], p[1], p[2], 1.0);
@@ -1541,29 +1006,6 @@ impl App {
             painter.rect_filled(Rect::from_min_size(tag.min, Vec2::new(3.0, tag.height())), CornerRadius::ZERO, *color);
             painter.galley(tag.min + Vec2::new(8.0, 4.0), galley, Color32::WHITE);
         }
-    }
-
-    /// What to do now, centred at the top of the view.
-    fn step_banner(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let (n, text) = match self.lt.stage {
-            loadtest::Stage::Part => (1, "Choose how the part is made, on the left"),
-            loadtest::Stage::Mount => (2, "Click where the part is attached: a hole gets a screw, a face is held"),
-            loadtest::Stage::Load => (3, "Click where the weight pulls"),
-        };
-        egui::Area::new(egui::Id::unique("lt_banner"))
-            .fixed_pos(Pos2::new(rect.center().x, rect.top() + 52.0))
-            .pivot(Align2::CENTER_TOP)
-            .order(egui::Order::Foreground)
-            .show(ui.ctx(), |ui| {
-                theme::overlay_frame().inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("Step {n} of 3")).size(12.5).strong().color(theme::ACCENT_HOVER),
-                        );
-                        ui.label(RichText::new(text).size(13.5).color(Color32::WHITE));
-                    });
-                });
-            });
     }
 
     fn triad(&self, ui: &egui::Ui, rect: Rect) {
@@ -1598,14 +1040,17 @@ impl App {
         let title = if self.modal.is_some() {
             format!("Mode {} · relative amplitude", self.mode_index + 1)
         } else {
-            format!("{} [{}]", self.field.label(), self.field.unit())
+            if self.field.unit().is_empty() {
+                self.field.label().to_string()
+            } else {
+                format!("{} [{}]", self.field.label(), self.field.unit())
+            }
         };
         let bar_h = (rect.height() * 0.42).clamp(150.0, 320.0);
         let steps = if self.bands == 0 { 64 } else { self.bands as usize };
         let ticks = if self.bands == 0 { 6 } else { self.bands.min(12) as usize };
-        let k = if self.modal.is_some() { 1.0 } else { self.load_scale };
         egui::Area::new(egui::Id::unique("legend"))
-            .fixed_pos(rect.left_top() + Vec2::new(10.0, 10.0))
+            .fixed_pos(rect.left_top() + Vec2::new(10.0, 50.0))
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 theme::overlay_frame().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
@@ -1626,14 +1071,16 @@ impl App {
                     }
                     for i in 0..=ticks {
                         let t = i as f64 / ticks as f64;
-                        let v = k * (lo + t * (hi - lo));
+                        // Values are already scaled by the load multiplier.
+                        let v = lo + t * (hi - lo);
+                        let v = if v.abs() < 1e-9 * lo.abs().max(hi.abs()) { 0.0 } else { v };
                         let y = bar.bottom() - t as f32 * bar.height();
                         p.hline(bar.right()..=bar.right() + 4.0, y, Stroke::new(1.0, TEXT_DIM));
                         p.text(
                             Pos2::new(bar.right() + 8.0, y),
                             Align2::LEFT_CENTER,
-                            fmt_value(v),
-                            FontId::monospace(10.5),
+                            format!("{}{}", fmt_value(v), if self.strength_view() { " %" } else { "" }),
+                            FontId::monospace(11.0),
                             TEXT,
                         );
                     }
@@ -1679,9 +1126,20 @@ fn rayon_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
+/// Three significant digits, plain notation where it reads well.
 fn fmt_value(v: f64) -> String {
     let a = v.abs();
-    if a != 0.0 && !(1e-3..1e5).contains(&a) { format!("{v:.3e}") } else { format!("{v:.4}") }
+    if a != 0.0 && !(1e-3..1e6).contains(&a) {
+        format!("{v:.2e}")
+    } else if a >= 100.0 || a == 0.0 {
+        format!("{v:.0}")
+    } else if a >= 10.0 {
+        format!("{v:.1}")
+    } else if a >= 1.0 {
+        format!("{v:.2}")
+    } else {
+        format!("{v:.3}")
+    }
 }
 
 /// Same polynomial turbo map as the shader (published coefficients, kept verbatim).
@@ -1702,15 +1160,17 @@ fn turbo(x: f32) -> Color32 {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_job();
-        self.lt_poll();
-        if self.workspace == Workspace::Results
-            && self.results.is_none()
-            && self.modal.is_none()
-            && self.thermal.is_none()
+        self.ramp_poll();
+        let has_results = self.results.is_some() || self.modal.is_some() || self.thermal.is_some();
+        if (self.display == Display::Results && !has_results)
+            || (self.display == Display::Breaking
+                && self.ramp.steps.is_empty()
+                && !self.ramp.running()
+                && self.ramp.error.is_none())
         {
-            self.workspace = Workspace::Simulate;
+            self.set_display(Display::Setup);
         }
-        self.show_results = self.workspace == Workspace::Results;
+        self.show_results = self.display == Display::Results;
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect()
         });
@@ -1721,42 +1181,35 @@ impl eframe::App for App {
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter)) && self.model.is_some() && !self.busy()
         {
             let ctx = ui.ctx().clone();
-            if self.workspace == Workspace::LoadTest {
-                self.lt_run(&ctx);
-            } else {
-                self.solve(&ctx);
-            }
+            self.solve(&ctx);
         }
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
             self.save(false);
         }
         let bar = |fill| egui::Frame::new().fill(fill).inner_margin(Margin::symmetric(10, 0));
-        egui::Panel::top("top_bar").exact_size(38.0).frame(bar(BG_BAR)).show(ui, |ui| self.top_bar(ui));
-        egui::Panel::top("tab_bar")
-            .exact_size(32.0)
-            .frame(egui::Frame::new().fill(BG_BAR).stroke(Stroke::new(1.0, theme::BORDER_STRONG)))
-            .show(ui, |ui| self.tab_bar(ui));
+        egui::Panel::top("top_bar")
+            .exact_size(42.0)
+            .frame(bar(BG_BAR).stroke(Stroke::new(1.0, theme::BORDER_STRONG)))
+            .show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status_bar").exact_size(24.0).frame(bar(BG_BAR)).show(ui, |ui| self.status_bar(ui));
         let side = egui::Frame::new()
             .fill(theme::BG_APP)
-            .inner_margin(Margin::symmetric(10, 0))
+            .inner_margin(Margin::symmetric(12, 0))
             .stroke(Stroke::new(1.0, BORDER));
-        egui::Panel::left("browser").resizable(true).default_size(330.0).size_range(280.0..=460.0).frame(side).show(
+        egui::Panel::left("setup").resizable(true).default_size(320.0).size_range(270.0..=460.0).frame(side).show(
             ui,
             |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    if self.workspace == Workspace::LoadTest { self.lt_steps(ui) } else { self.browser(ui) }
-                });
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.setup_panel(ui));
             },
         );
-        egui::Panel::right("inspector").resizable(true).default_size(310.0).size_range(260.0..=460.0).frame(side).show(
-            ui,
-            |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    if self.workspace == Workspace::LoadTest { self.lt_verdict(ui) } else { self.inspector(ui) }
-                });
-            },
-        );
+        egui::Panel::right("properties")
+            .resizable(true)
+            .default_size(320.0)
+            .size_range(270.0..=460.0)
+            .frame(side)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.properties_panel(ui));
+            });
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
         let _ = ACCENT_HOVER;
     }

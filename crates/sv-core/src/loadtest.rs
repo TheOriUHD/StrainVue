@@ -73,6 +73,8 @@ pub struct TestResult {
     /// The part already fails with no test load (own weight, screw tightening): the share
     /// of strength used before any weight is added (> 1).
     pub unloaded_utilisation: Option<f64>,
+    /// Setup problems (e.g. a load on a held face).
+    pub warnings: Vec<String>,
 }
 
 /// What a load step marks.
@@ -112,13 +114,6 @@ pub struct TestFields {
     pub u_self: Vec<f64>,
 }
 
-fn study_with_load(base: &Study, load: Load) -> Study {
-    let mut s = base.clone();
-    s.study.analysis = Analysis::Static;
-    s.loads = vec![load];
-    s
-}
-
 /// Run the load test on one mesh (strength and buckling).
 pub fn run(study: &Study, mesh: Mesh, spec: &TestSpec, element_size: f64) -> Result<(TestResult, TestFields)> {
     let (r, f) = ramp(study, mesh, spec, element_size, 0.0, &mut |_| true, false)?;
@@ -127,16 +122,15 @@ pub fn run(study: &Study, mesh: Mesh, spec: &TestSpec, element_size: f64) -> Res
 }
 
 /// Buckling load (kg) for a finished strength run: (K + λK_G)φ = 0 on the 1 kg state.
-pub fn buckling_kg(study: &Study, fields: &TestFields, spec: &TestSpec) -> Result<Option<f64>> {
-    let n = (spec.direction[0].powi(2) + spec.direction[1].powi(2) + spec.direction[2].powi(2)).sqrt();
-    let f1 = spec.direction.map(|d| d / n * G);
-    let unit_load = match &spec.load {
-        TestLoad::Faces { faces } => Load::Force { name: None, on: faces.clone(), vector: f1 },
-        TestLoad::Bolt { hole, washer_diameter } => {
-            Load::Bolt { name: None, on: hole.clone(), vector: f1, washer_diameter: *washer_diameter }
-        }
-    };
-    let mut s = study_with_load(study, unit_load);
+pub fn buckling_kg(study: &Study, fields: &TestFields, _spec: &TestSpec) -> Result<Option<f64>> {
+    buckling_factor(study, fields)
+}
+
+/// Buckling load factor about the ramp's unit-load state (`fields.u_unit`).
+pub fn buckling_factor(study: &Study, fields: &TestFields) -> Result<Option<f64>> {
+    let mut s = study.clone();
+    s.study.analysis = Analysis::Static;
+    s.loads.clear();
     // Buckling is an eigenproblem about the loaded state: treat contacts as sliding
     // supports and preloaded bolts as rigid ones (the joint is closed near failure).
     for c in &mut s.constraints {
@@ -202,37 +196,60 @@ pub fn ramp(
     emit: &mut dyn FnMut(Step) -> bool,
     live: bool,
 ) -> Result<(TestResult, TestFields)> {
-    let t0 = std::time::Instant::now();
-    if study.constraints.is_empty() {
-        bail!("add at least one support first");
-    }
     let n = (spec.direction[0].powi(2) + spec.direction[1].powi(2) + spec.direction[2].powi(2)).sqrt();
     if n == 0.0 {
         bail!("choose a load direction");
     }
-    let f1 = spec.direction.map(|d| d / n * G); // 1 kg → N
-    let unit_load = match &spec.load {
-        TestLoad::Faces { faces } => Load::Force { name: Some("test load".into()), on: faces.clone(), vector: f1 },
-        TestLoad::Bolt { hole, washer_diameter } => Load::Bolt {
-            name: Some("test load".into()),
-            on: hole.clone(),
-            vector: f1,
-            washer_diameter: *washer_diameter,
-        },
+    // A 1 kg weight scaled up: the load factor is then the mass in kg.
+    let (on, via_bolt) = match &spec.load {
+        TestLoad::Faces { faces } => (faces.clone(), false),
+        TestLoad::Bolt { hole, .. } => (hole.clone(), true),
     };
-    let s = study_with_load(study, unit_load);
-    if s.mesh.order != 2 {
+    let mut loads =
+        vec![Load::Weight { name: Some("test load".into()), on, mass: 1.0, direction: spec.direction, via_bolt }];
+    if spec.self_weight {
+        loads.push(Load::Gravity { name: Some("own weight".into()), vector: [0.0, 0.0, -G * 1000.0] });
+    }
+    let mut s = study.clone();
+    s.study.analysis = Analysis::Static;
+    s.loads = loads;
+    ramp_loads(&s, mesh, element_size, display_kg, emit, live)
+}
+
+/// Breaking-point test of a study: every load except gravity is multiplied by a factor
+/// that rises until the part fails; gravity (own weight) stays as it is. Results are in
+/// load factors (×), with `*_kg` fields holding the factor.
+pub fn ramp_loads(
+    study: &Study,
+    mesh: Mesh,
+    element_size: f64,
+    display_factor: f64,
+    emit: &mut dyn FnMut(Step) -> bool,
+    live: bool,
+) -> Result<(TestResult, TestFields)> {
+    let t0 = std::time::Instant::now();
+    if study.constraints.is_empty() {
+        bail!("add at least one support first");
+    }
+    if study.mesh.order != 2 {
         bail!("only quadratic (order = 2) elements are supported for solving");
     }
+    let mut scaled = study.clone();
+    scaled.study.analysis = Analysis::Static;
+    scaled.loads.retain(|l| !matches!(l, Load::Gravity { .. }));
+    if scaled.loads.is_empty() {
+        bail!("add a load first");
+    }
+    let mut constant = scaled.clone();
+    constant.loads = study.loads.iter().filter(|l| matches!(l, Load::Gravity { .. })).cloned().collect();
+    let self_load = if constant.loads.is_empty() { None } else { Some(crate::prepare(&constant, mesh.clone())?.load) };
+    let s = scaled;
     let p = crate::prepare(&s, mesh)?;
+    let warnings = p.warnings.clone();
     let mat = p.material.clone();
     let model = crate::process::build(&p.mesh, &mat, study.process.as_ref())?;
-    let mut self_load = vec![0.0; p.load.len()];
-    if spec.self_weight
-        && let Some(rho) = mat.density
-    {
-        sv_fem::bc::add_body_force(&p.mesh, [0.0, 0.0, -G * 1000.0 * rho], &mut self_load);
-    }
+    let self_load = self_load.unwrap_or_else(|| vec![0.0; p.load.len()]);
+    let display_kg = display_factor;
     let pcg = sv_fem::solver::PcgOptions { rel_tol: study.solver.tolerance, max_iter: study.solver.max_iterations };
     let mut sess = crate::contact::Session::new(&s, &p, &model.field, &pcg)?;
     let nonlinear = !sess.setup.is_empty();
@@ -255,8 +272,10 @@ pub fn ramp(
     let u_unit: Vec<f64> = sess.u.iter().zip(&u_base).map(|(a, b)| a - b).collect();
     let post = sess.sys.postprocess(sess.u.clone(), &ext(1.0), &used, st1, 0.0);
     let error_estimate = post.error.relative;
-    let est_first = critical_multiplier(mesh, &model, &u_unit, Some(&u_base), 1.0, 1e9);
-    let est_break = critical_multiplier(mesh, &model, &u_unit, Some(&u_base), ult_scale, 1e9);
+    // A factor beyond a million means the loads barely stress the part (for example
+    // they sit on held faces): report "does not fail" rather than a silly number.
+    let est_first = critical_multiplier(mesh, &model, &u_unit, Some(&u_base), 1.0, 1e6);
+    let est_break = critical_multiplier(mesh, &model, &u_unit, Some(&u_base), ult_scale, 1e6);
 
     let mut steps = 0usize;
     let mut first: Option<(f64, usize, FailureMode)> = None;
@@ -441,6 +460,7 @@ pub fn ramp(
         steps,
         nonlinear,
         unloaded_utilisation: unloaded,
+        warnings,
     };
     drop(sess);
     let fields = TestFields { u_unit, u_self: u_base, mesh: p.mesh };
