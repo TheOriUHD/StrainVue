@@ -1,0 +1,243 @@
+//! Mesh data structures and generators for StrainVue.
+//!
+//! The solver works on quadratic tetrahedra (TET10) using the VTK
+//! `VTK_QUADRATIC_TETRA` node ordering: corners 0..4, then mid-edge nodes on
+//! edges (0,1), (1,2), (2,0), (0,3), (1,3), (2,3).
+
+use std::collections::HashMap;
+
+pub type Point = [f64; 3];
+
+/// Corner pairs of the six TET10 mid-edge nodes, in VTK order.
+pub const TET10_EDGES: [(usize, usize); 6] = [(0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3)];
+
+/// Corner triples of the four faces of a positively oriented tetrahedron,
+/// wound so that the right-hand normal points out of the element.
+pub const TET_FACES: [[usize; 3]; 4] = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]];
+
+/// Local index (4..10) of the mid-edge node between corners `i` and `j`.
+pub fn tet10_mid(i: usize, j: usize) -> usize {
+    TET10_EDGES
+        .iter()
+        .position(|&(a, b)| (a == i && b == j) || (a == j && b == i))
+        .map(|k| 4 + k)
+        .unwrap_or_else(|| panic!("({i},{j}) is not a tetrahedron edge"))
+}
+
+/// Linear tetrahedral mesh.
+#[derive(Clone, Debug, Default)]
+pub struct Tet4Mesh {
+    pub nodes: Vec<Point>,
+    pub tets: Vec<[u32; 4]>,
+}
+
+/// Quadratic tetrahedral mesh (TET10).
+#[derive(Clone, Debug, Default)]
+pub struct Mesh {
+    pub nodes: Vec<Point>,
+    pub tets: Vec<[u32; 10]>,
+}
+
+/// A boundary face of a TET10 mesh as a 6-node triangle (TRI6):
+/// corners a, b, c (outward winding), then mid-edge nodes ab, bc, ca.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundaryFace {
+    pub elem: u32,
+    pub local_face: u8,
+    pub nodes: [u32; 6],
+}
+
+fn sub(a: Point, b: Point) -> Point {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: Point, b: Point) -> Point {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn dot(a: Point, b: Point) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Six times the signed volume of the tetrahedron (p0, p1, p2, p3).
+pub fn tet_volume6(p0: Point, p1: Point, p2: Point, p3: Point) -> f64 {
+    dot(cross(sub(p1, p0), sub(p2, p0)), sub(p3, p0))
+}
+
+/// Structured box `[0,size]` split into `n` cells per axis, each cell cut into
+/// six tetrahedra around its main diagonal (Kuhn/Freudenthal split).
+/// The split is conforming: neighbouring cells pick the same face diagonals.
+pub fn box_tet4(size: Point, n: [usize; 3]) -> Tet4Mesh {
+    let [nx, ny, nz] = n;
+    assert!(nx > 0 && ny > 0 && nz > 0, "box needs at least one cell per axis");
+    let idx = |i: usize, j: usize, k: usize| (i + (nx + 1) * (j + (ny + 1) * k)) as u32;
+
+    let mut nodes = Vec::with_capacity((nx + 1) * (ny + 1) * (nz + 1));
+    for k in 0..=nz {
+        for j in 0..=ny {
+            for i in 0..=nx {
+                nodes.push([
+                    size[0] * i as f64 / nx as f64,
+                    size[1] * j as f64 / ny as f64,
+                    size[2] * k as f64 / nz as f64,
+                ]);
+            }
+        }
+    }
+
+    const PERMS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    let mut tets = Vec::with_capacity(6 * nx * ny * nz);
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                for perm in PERMS {
+                    // Walk from the cell's low corner to its high corner one axis at a time.
+                    let mut c = [i, j, k];
+                    let mut tet = [idx(c[0], c[1], c[2]); 4];
+                    for (step, &axis) in perm.iter().enumerate() {
+                        c[axis] += 1;
+                        tet[step + 1] = idx(c[0], c[1], c[2]);
+                    }
+                    let p = tet.map(|v| nodes[v as usize]);
+                    if tet_volume6(p[0], p[1], p[2], p[3]) < 0.0 {
+                        tet.swap(1, 2);
+                    }
+                    tets.push(tet);
+                }
+            }
+        }
+    }
+    Tet4Mesh { nodes, tets }
+}
+
+/// Promote a linear tet mesh to TET10 by inserting one shared node per edge.
+pub fn to_tet10(m: &Tet4Mesh) -> Mesh {
+    let mut nodes = m.nodes.clone();
+    let mut edge_node: HashMap<(u32, u32), u32> = HashMap::with_capacity(m.tets.len() * 2);
+    let mut tets = Vec::with_capacity(m.tets.len());
+    for t in &m.tets {
+        let mut e = [0u32; 10];
+        e[..4].copy_from_slice(t);
+        for (k, &(a, b)) in TET10_EDGES.iter().enumerate() {
+            let (na, nb) = (t[a], t[b]);
+            let key = if na < nb { (na, nb) } else { (nb, na) };
+            let id = match edge_node.get(&key) {
+                Some(&id) => id,
+                None => {
+                    let (pa, pb) = (nodes[na as usize], nodes[nb as usize]);
+                    nodes.push([(pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5, (pa[2] + pb[2]) * 0.5]);
+                    let id = (nodes.len() - 1) as u32;
+                    edge_node.insert(key, id);
+                    id
+                }
+            };
+            e[4 + k] = id;
+        }
+        tets.push(e);
+    }
+    Mesh { nodes, tets }
+}
+
+impl Mesh {
+    /// Element node coordinates.
+    pub fn element_coords(&self, e: usize) -> [Point; 10] {
+        self.tets[e].map(|n| self.nodes[n as usize])
+    }
+
+    /// Axis-aligned bounding box (min, max).
+    pub fn bbox(&self) -> (Point, Point) {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for p in &self.nodes {
+            for a in 0..3 {
+                lo[a] = lo[a].min(p[a]);
+                hi[a] = hi[a].max(p[a]);
+            }
+        }
+        (lo, hi)
+    }
+
+    /// Index of the node closest to `p`.
+    pub fn nearest_node(&self, p: Point) -> usize {
+        let d2 = |q: &Point| (0..3).map(|a| (q[a] - p[a]).powi(2)).sum::<f64>();
+        (0..self.nodes.len())
+            .min_by(|&a, &b| d2(&self.nodes[a]).total_cmp(&d2(&self.nodes[b])))
+            .expect("mesh has no nodes")
+    }
+
+    /// Faces that belong to exactly one element, sorted by (element, face).
+    pub fn boundary_faces(&self) -> Vec<BoundaryFace> {
+        let mut seen: HashMap<[u32; 3], (u32, u8, u32)> = HashMap::with_capacity(self.tets.len() * 2);
+        for (e, t) in self.tets.iter().enumerate() {
+            for (f, corners) in TET_FACES.iter().enumerate() {
+                let mut key = corners.map(|c| t[c]);
+                key.sort_unstable();
+                seen.entry(key).and_modify(|v| v.2 += 1).or_insert((e as u32, f as u8, 1));
+            }
+        }
+        let mut faces: Vec<BoundaryFace> = seen
+            .into_values()
+            .filter(|&(_, _, count)| count == 1)
+            .map(|(e, f, _)| {
+                let t = &self.tets[e as usize];
+                let [a, b, c] = TET_FACES[f as usize];
+                BoundaryFace {
+                    elem: e,
+                    local_face: f,
+                    nodes: [t[a], t[b], t[c], t[tet10_mid(a, b)], t[tet10_mid(b, c)], t[tet10_mid(c, a)]],
+                }
+            })
+            .collect();
+        faces.sort_unstable_by_key(|f| (f.elem, f.local_face));
+        faces
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn box_counts_and_orientation() {
+        let m4 = box_tet4([2.0, 1.0, 1.0], [4, 2, 2]);
+        assert_eq!(m4.nodes.len(), 5 * 3 * 3);
+        assert_eq!(m4.tets.len(), 6 * 16);
+        let mut vol = 0.0;
+        for t in &m4.tets {
+            let p = t.map(|v| m4.nodes[v as usize]);
+            let v6 = tet_volume6(p[0], p[1], p[2], p[3]);
+            assert!(v6 > 0.0);
+            vol += v6 / 6.0;
+        }
+        assert!((vol - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn tet10_nodes_land_on_doubled_grid() {
+        // Every Kuhn edge midpoint is a point of the grid refined twice, so the
+        // TET10 node count equals (2nx+1)(2ny+1)(2nz+1).
+        let m = to_tet10(&box_tet4([1.0; 3], [3, 2, 2]));
+        assert_eq!(m.nodes.len(), 7 * 5 * 5);
+    }
+
+    #[test]
+    fn boundary_is_closed_box_surface() {
+        let m = to_tet10(&box_tet4([1.0; 3], [2, 2, 2]));
+        let faces = m.boundary_faces();
+        // Each of the 6 box sides: 2x2 cells, 2 triangles per cell.
+        assert_eq!(faces.len(), 6 * 4 * 2);
+        // Outward normals: the sum of area vectors over a closed surface is zero.
+        let mut s = [0.0; 3];
+        for f in &faces {
+            let p = [0, 1, 2].map(|i| m.nodes[f.nodes[i] as usize]);
+            let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+            // Outward: points away from the box centre.
+            let c = [(p[0][0] + p[1][0] + p[2][0]) / 3.0 - 0.5, (p[0][1] + p[1][1] + p[2][1]) / 3.0 - 0.5, (p[0][2] + p[1][2] + p[2][2]) / 3.0 - 0.5];
+            assert!(dot(n, c) > 0.0, "inward face {f:?}");
+            for a in 0..3 {
+                s[a] += n[a];
+            }
+        }
+        assert!(s.iter().all(|v| v.abs() < 1e-12));
+    }
+}

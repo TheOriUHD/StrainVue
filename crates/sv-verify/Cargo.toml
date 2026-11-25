@@ -1,0 +1,13 @@
+[package]
+name = "sv-verify"
+description = "StrainVue verification cases with analytical references"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sv-mesh.workspace = true
+sv-fem.workspace = true
+serde.workspace = true
+rayon.workspace = true
