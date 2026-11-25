@@ -183,6 +183,9 @@ pub struct ProcessSpec {
     /// FDM solid wall/skin thickness (mm).
     #[serde(default = "wall")]
     pub wall_thickness: f64,
+    /// FDM layer height (mm), for display.
+    #[serde(default = "layer")]
+    pub layer_height: f64,
     /// Override the Z/XY strength ratio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub z_strength_factor: Option<f64>,
@@ -202,6 +205,7 @@ impl Default for ProcessSpec {
             infill_density: 1.0,
             infill_pattern: gyroid(),
             wall_thickness: wall(),
+            layer_height: layer(),
             z_strength_factor: None,
             z_stiffness_factor: None,
             casting_quality: casting_q(),
@@ -209,6 +213,9 @@ impl Default for ProcessSpec {
     }
 }
 
+fn layer() -> f64 {
+    0.2
+}
 fn z_up() -> [f64; 3] {
     [0.0, 0.0, 1.0]
 }
@@ -349,12 +356,12 @@ impl Constraint {
     /// Short display name of the kind.
     pub fn kind_label(&self) -> &'static str {
         match self {
-            Constraint::Fixed { .. } => "Fixed",
-            Constraint::Displacement { .. } => "Displacement",
-            Constraint::Frictionless { .. } => "Sliding",
-            Constraint::Bolt { preload: Some(_), .. } => "Bolt (preloaded)",
-            Constraint::Bolt { .. } => "Bolt",
-            Constraint::Contact { .. } => "Rests on",
+            Constraint::Fixed { .. } => "Clamped",
+            Constraint::Displacement { .. } => "Moved",
+            Constraint::Frictionless { .. } => "Slides",
+            Constraint::Bolt { preload: Some(_), .. } => "Screw, tightened",
+            Constraint::Bolt { .. } => "Screw",
+            Constraint::Contact { .. } => "Sits on",
         }
     }
 }

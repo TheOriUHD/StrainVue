@@ -11,7 +11,7 @@ use eframe::{egui_wgpu, wgpu};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use sv_core::study::{Analysis, Constraint, Geometry, Load, Selector, Study};
+use sv_core::study::{Analysis, Constraint, Geometry, Load, ProcessKind, Selector, Study};
 use sv_core::{ModalOutput, RunOutput, select_faces};
 use sv_mesh::Mesh;
 use sv_render::camera::Camera;
@@ -120,6 +120,10 @@ pub struct App {
     cap_key: Option<(ClipAxis, u32, bool, Field, bool)>,
     probe: Option<String>,
     material_query: String,
+    /// Face under the pointer (click target feedback).
+    hover: Option<String>,
+    /// Words on the model: (text, colour, anchor point).
+    labels: Vec<(String, egui::Color32, [f64; 3])>,
     /// Action popup for a clicked face.
     face_menu: Option<FaceMenu>,
     status: String,
@@ -200,6 +204,8 @@ impl App {
             cap_key: None,
             probe: None,
             material_query: String::new(),
+            hover: None,
+            labels: Vec::new(),
             face_menu: None,
             status: "Ready".into(),
             error: None,
@@ -571,9 +577,9 @@ impl App {
             }
             let lt_sel = Selector::Groups(self.lt.load_faces.clone());
             if !self.lt.load_faces.is_empty() {
-                tint(&lt_sel, if self.lt.picking.is_some() { 1.0 } else { 3.0 }, &mut h);
+                tint(&lt_sel, 3.0, &mut h);
             }
-            if let Some(sel) = self.selected.filter(|_| self.picking).and_then(|i| self.selector_of(i).cloned()) {
+            if let Some(sel) = self.selected.and_then(|i| self.selector_of(i).cloned()) {
                 tint(&sel, 1.0, &mut h);
             }
             if let Ok(faces) = select_faces(&model.mesh, &model.surface.faces, &lt_sel) {
@@ -638,6 +644,97 @@ impl App {
         }
         if !in_results && let Some(m) = self.face_menu.as_ref().filter(|m| m.editing.is_none() && !m.lt_load) {
             tint(&Selector::Groups(m.groups.clone()), 1.0, &mut h);
+        }
+        // What a click would act on (a whole hole, or one face).
+        if !in_results
+            && !lt_live
+            && let Some(r) = &self.hover
+        {
+            let groups = model
+                .holes
+                .iter()
+                .find(|hl| hl.groups.contains(r))
+                .map_or_else(|| vec![r.clone()], |hl| hl.groups.clone());
+            tint(&Selector::Groups(groups), 1.0, &mut h);
+        }
+        // Labels on the model: what each support and load is, in words.
+        let mut labels = Vec::new();
+        if !in_results {
+            let centre = |sel: &Selector| -> Option<[f64; 3]> {
+                let faces = select_faces(&model.mesh, &model.surface.faces, sel).ok()?;
+                let (mut c, mut area) = ([0.0; 3], 0.0);
+                for f in &faces {
+                    let ar = sv_fem::bc::face_area(&model.mesh, f);
+                    for k in 0..3 {
+                        c[k] += ar * (0..3).map(|i| model.mesh.nodes[f.nodes[i] as usize][k]).sum::<f64>() / 3.0;
+                    }
+                    area += ar;
+                }
+                (area > 0.0).then(|| c.map(|v| v / area))
+            };
+            for c in &self.study.constraints {
+                if let Some(p) = centre(c.selector()) {
+                    let name = if self.workspace == Workspace::LoadTest {
+                        loadtest::mount_name(c, Some(model))
+                    } else {
+                        c.name().clone().unwrap_or_else(|| c.kind_label().to_string())
+                    };
+                    labels.push((name, loadtest::MOUNT, p));
+                }
+            }
+            if self.workspace == Workspace::LoadTest {
+                if !self.lt.load_faces.is_empty()
+                    && let Some(p) = centre(&Selector::Groups(self.lt.load_faces.clone()))
+                {
+                    let arrow = match self.lt.direction {
+                        loadtest::Dir::Down => "↓",
+                        loadtest::Dir::Up => "↑",
+                        _ => "→",
+                    };
+                    labels.push((format!("{} {arrow}", loadtest::fmt_kg_pub(self.lt.target_kg)), loadtest::LOAD, p));
+                }
+            } else {
+                for (i, l) in self.study.loads.iter().enumerate() {
+                    let text = match l {
+                        Load::Force { vector, .. } | Load::Bolt { vector, .. } => {
+                            format!("{:.0} N", (vector[0].powi(2) + vector[1].powi(2) + vector[2].powi(2)).sqrt())
+                        }
+                        Load::Traction { .. } => "Traction".into(),
+                        Load::Pressure { value, .. } => format!("{value} MPa"),
+                        Load::Gravity { .. } => continue,
+                    };
+                    if let Some(sel) = self.selector_of(Item::Load(i))
+                        && let Some(p) = centre(sel)
+                    {
+                        labels.push((text, loadtest::LOAD, p));
+                    }
+                }
+            }
+        }
+        self.labels = labels;
+        // FDM: the build plate under the part, so the print orientation is obvious.
+        if !in_results && let Some(pr) = self.study.process.as_ref().filter(|p| p.kind == ProcessKind::Fdm) {
+            let d = pr.build_direction;
+            let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-12);
+            let d = d.map(|v| v / l);
+            let lowest =
+                model.mesh.nodes.iter().map(|p| p[0] * d[0] + p[1] * d[1] + p[2] * d[2]).fold(f64::INFINITY, f64::min);
+            let c = model.surface.center();
+            let cd = c[0] * d[0] + c[1] * d[1] + c[2] * d[2];
+            let base = [0, 1, 2].map(|k| c[k] + (lowest - cd) * d[k]);
+            let r = 1.15 * model.surface.radius();
+            let thick = 0.02 * r;
+            let mut plate = sv_render::glyph::Glyph::new([0.16, 0.17, 0.19, 1.0], false);
+            plate.prism(
+                [0, 1, 2].map(|k| base[k] - (thick + 0.002 * r) * d[k]),
+                d,
+                thick,
+                r,
+                r,
+                4,
+                std::f64::consts::FRAC_PI_4,
+            );
+            glyphs.push(plate);
         }
         let study_bolts = if self.workspace == Workspace::LoadTest {
             let mut s = self.study.clone();

@@ -132,7 +132,6 @@ impl App {
                 self.workspace = ws;
                 self.show_results = ws == Workspace::Results;
                 self.picking = false;
-                self.lt.picking = None;
                 self.selected = None;
                 self.face_menu = None;
                 self.texture_dirty_restore();
@@ -442,7 +441,7 @@ impl App {
                     if theme::segmented(
                         ui,
                         &mut kind,
-                        &[(0, "Fixed"), (3, "Bolt"), (4, "Rests on"), (1, "Sliding"), (2, "Move")],
+                        &[(0, "Clamped"), (3, "Screw"), (4, "Sits on"), (1, "Symmetry"), (2, "Moved")],
                     ) {
                         *c = match kind {
                             0 => Constraint::Fixed { name: nm.clone(), on: on.clone() },
@@ -1083,9 +1082,8 @@ impl App {
                 self.camera.zoom((-scroll as f64 * 0.002).exp());
             }
         }
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) && (self.picking || self.lt.picking.is_some()) {
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) && self.picking {
             self.picking = false;
-            self.lt.picking = None;
             self.update_highlight();
         }
         if response.hovered() && ui.input(|i| i.key_pressed(egui::Key::F)) {
@@ -1094,6 +1092,29 @@ impl App {
 
         // Picking.
         let mut close_menu = false;
+        let mut lt_click: Option<(String, bool)> = None;
+        // Hover: show what a click would act on.
+        let hover = if response.hovered() && !response.dragged() && !self.show_results && !self.lt.live() {
+            ui.input(|i| i.pointer.hover_pos()).and_then(|pos| {
+                let model = self.model.as_ref()?;
+                let ndc = [
+                    2.0 * ((pos.x - rect.left()) / rect.width()) as f64 - 1.0,
+                    1.0 - 2.0 * ((pos.y - rect.top()) / rect.height()) as f64,
+                ];
+                let (o, d) = self.camera.ray(ndc, rect.width() as f64 / rect.height() as f64, self.renderer.radius());
+                let (tri, ..) = model.surface.pick(o, d)?;
+                Some(model.surface.region_names[model.surface.triangle_region[tri] as usize].clone())
+            })
+        } else {
+            None
+        };
+        if hover != self.hover {
+            self.hover = hover;
+            self.update_highlight();
+        }
+        if self.hover.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
         if response.clicked()
             && let (Some(pos), Some(model)) = (response.interact_pointer_pos(), &self.model)
         {
@@ -1109,20 +1130,15 @@ impl App {
             }
             if let Some((tri, _, u, v)) = hit {
                 let region = model.surface.region_names[model.surface.triangle_region[tri] as usize].clone();
-                if self.lt.picking.is_some() {
-                    if let Some(i) = self.lt.load_faces.iter().position(|r| *r == region) {
-                        self.lt.load_faces.remove(i);
-                    } else {
-                        self.lt.load_faces.push(region);
-                    }
-                    self.lt.reset();
-                    self.update_highlight();
-                } else if self.picking && self.selected.is_some() {
+                if self.picking && self.selected.is_some() {
                     self.toggle_region(region);
                     if self.workspace == Workspace::LoadTest {
                         self.lt.reset();
                     }
-                } else if !self.show_results {
+                } else if self.workspace == Workspace::LoadTest && !self.lt.live() {
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    lt_click = Some((region, shift));
+                } else if !self.show_results && self.workspace != Workspace::LoadTest {
                     let frame = ui.ctx().cumulative_frame_nr();
                     if !(ui.input(|i| i.modifiers.shift) && self.face_menu_toggle(region.clone())) {
                         self.open_face_menu(region, pos, frame);
@@ -1155,6 +1171,9 @@ impl App {
             self.face_menu = None;
             self.selected = None;
             self.update_highlight();
+        }
+        if let Some((region, shift)) = lt_click {
+            self.lt_click(region, shift);
         }
 
         // Animation.
@@ -1204,6 +1223,16 @@ impl App {
             background_bottom: bottom,
             show_grid: self.show_grid,
             hardware: self.hardware,
+            layers: self
+                .study
+                .process
+                .as_ref()
+                .filter(|p| p.kind == ProcessKind::Fdm && !self.show_results && !self.lt.live())
+                .map(|p| {
+                    let d = p.build_direction;
+                    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-12);
+                    (d.map(|v| v / l), p.layer_height.max(0.01))
+                }),
         };
         if self.model.is_some() {
             let view = self.renderer.render(size, &params).clone();
@@ -1225,6 +1254,7 @@ impl App {
                 ui.painter().image(id, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             }
             self.triad(ui, rect);
+            self.draw_labels(ui, rect);
         } else {
             ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(0x22, 0x24, 0x28));
             if self.busy() {
@@ -1247,19 +1277,22 @@ impl App {
         }
         self.view_tools(ui, rect);
         self.face_menu_ui(ui, rect);
-        if (self.picking && self.selected.is_some()) || self.lt.picking.is_some() {
+        if self.workspace == Workspace::LoadTest && !self.lt.live() && self.lt.job.is_none() && self.model.is_some() {
+            self.step_banner(ui, rect);
+        }
+        if self.picking && self.selected.is_some() {
             self.picking_banner(ui, rect);
         }
         if let Some(e) = self.error.clone() {
             self.error_banner(ui, rect, &e);
         }
-        let hint = if self.picking || self.lt.picking.is_some() {
+        let hint = if self.picking {
             "Click faces to add or remove · Esc to finish"
         } else {
             if self.show_results {
                 "Drag to orbit · Right-drag to pan · Scroll to zoom · F to fit · Click to probe"
             } else {
-                "Click a face to set it up · Drag to orbit · Right-drag to pan · Scroll to zoom · F to fit"
+                "Drag to orbit · Right-drag to pan · Scroll to zoom · F to fit"
             }
         };
         ui.painter().text(
@@ -1433,11 +1466,7 @@ impl App {
                 TB::Temperature { name, .. } | TB::Heat { name, .. } | TB::Convection { name, .. } => name.clone(),
             }),
         });
-        let what = if self.lt.picking.is_some() {
-            "the load".to_string()
-        } else {
-            name.flatten().unwrap_or_else(|| "selection".into())
-        };
+        let what = name.flatten().unwrap_or_else(|| "selection".into());
         egui::Area::new(egui::Id::unique("picking"))
             .fixed_pos(rect.center_top() + Vec2::new(0.0, 10.0))
             .pivot(Align2::CENTER_TOP)
@@ -1453,7 +1482,6 @@ impl App {
                             ui.label(RichText::new(format!("Selecting faces for {what}")).color(Color32::WHITE));
                             if theme::tool_button(ui, "Done", false).clicked() {
                                 self.picking = false;
-                                self.lt.picking = None;
                                 self.update_highlight();
                             }
                         });
@@ -1485,6 +1513,59 @@ impl App {
     }
 
     /// Orientation triad, bottom left: world axes projected with the camera rotation.
+    /// Project a model point to the screen.
+    fn to_screen(&self, rect: Rect, p: [f64; 3]) -> Option<Pos2> {
+        let aspect = rect.width() as f64 / rect.height() as f64;
+        let vp = self.camera.proj(aspect, self.renderer.radius()) * self.camera.view();
+        let c = vp * glam::DVec4::new(p[0], p[1], p[2], 1.0);
+        (c.w > 0.0).then(|| {
+            Pos2::new(
+                rect.left() + ((c.x / c.w + 1.0) * 0.5) as f32 * rect.width(),
+                rect.top() + ((1.0 - c.y / c.w) * 0.5) as f32 * rect.height(),
+            )
+        })
+    }
+
+    /// Name tags on the supports and loads, with a leader to the spot.
+    fn draw_labels(&self, ui: &egui::Ui, rect: Rect) {
+        let painter = ui.painter().with_clip_rect(rect);
+        for (text, color, p) in &self.labels {
+            let Some(sp) = self.to_screen(rect, *p) else { continue };
+            let font = FontId::proportional(12.5);
+            let galley = painter.layout_no_wrap(text.clone(), font, Color32::WHITE);
+            let tag = Rect::from_min_size(sp + Vec2::new(14.0, -32.0), galley.size() + Vec2::new(14.0, 8.0));
+            painter.line_segment([sp, Pos2::new(tag.left(), tag.bottom())], Stroke::new(1.5, *color));
+            painter.circle_filled(sp, 3.5, *color);
+            painter.circle_stroke(sp, 3.5, Stroke::new(1.0, Color32::from_black_alpha(160)));
+            painter.rect_filled(tag, CornerRadius::same(3), Color32::from_rgba_unmultiplied(0x16, 0x17, 0x1A, 230));
+            painter.rect_filled(Rect::from_min_size(tag.min, Vec2::new(3.0, tag.height())), CornerRadius::ZERO, *color);
+            painter.galley(tag.min + Vec2::new(8.0, 4.0), galley, Color32::WHITE);
+        }
+    }
+
+    /// What to do now, centred at the top of the view.
+    fn step_banner(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let (n, text) = match self.lt.stage {
+            loadtest::Stage::Part => (1, "Choose how the part is made, on the left"),
+            loadtest::Stage::Mount => (2, "Click where the part is attached: a hole gets a screw, a face is held"),
+            loadtest::Stage::Load => (3, "Click where the weight pulls"),
+        };
+        egui::Area::new(egui::Id::unique("lt_banner"))
+            .fixed_pos(Pos2::new(rect.center().x, rect.top() + 52.0))
+            .pivot(Align2::CENTER_TOP)
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                theme::overlay_frame().inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Step {n} of 3")).size(12.5).strong().color(theme::ACCENT_HOVER),
+                        );
+                        ui.label(RichText::new(text).size(13.5).color(Color32::WHITE));
+                    });
+                });
+            });
+    }
+
     fn triad(&self, ui: &egui::Ui, rect: Rect) {
         let origin = rect.left_bottom() + Vec2::new(44.0, -44.0);
         let p = ui.painter();
@@ -1660,7 +1741,7 @@ impl eframe::App for App {
             .fill(theme::BG_APP)
             .inner_margin(Margin::symmetric(10, 0))
             .stroke(Stroke::new(1.0, BORDER));
-        egui::Panel::left("browser").resizable(true).default_size(300.0).size_range(250.0..=440.0).frame(side).show(
+        egui::Panel::left("browser").resizable(true).default_size(330.0).size_range(280.0..=460.0).frame(side).show(
             ui,
             |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {

@@ -32,6 +32,7 @@ struct Uniforms {
     bg_top: [f32; 4],
     bg_bottom: [f32; 4],
     grid: [f32; 4],
+    layers: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,6 +58,8 @@ pub struct ViewParams {
     pub show_grid: bool,
     /// Bolt hardware: shown solid, see-through, or hidden.
     pub hardware: HardwareMode,
+    /// 3D-print layer lines: build direction (unit) and layer height (mm).
+    pub layers: Option<([f64; 3], f64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -566,7 +569,13 @@ impl Renderer {
             deform: [p.deform_scale, 0.0, 0.0, 0.0],
             range: [min, max, mode, bands],
             clip,
-            flags: [on, if cap { 1.0 } else { 0.0 }, 0.0, 0.0],
+            // z: layer phase, so lines sit at whole layers measured from the origin.
+            flags: [
+                on,
+                if cap { 1.0 } else { 0.0 },
+                p.layers.map_or(0.0, |(d, h)| ((d[0] * c.x + d[1] * c.y + d[2] * c.z) / h).fract() as f32),
+                0.0,
+            ],
             light: [light.x as f32, light.y as f32, light.z as f32, 0.0],
             base_color: [0.70, 0.72, 0.75, 1.0],
             edge_color: [0.10, 0.11, 0.13, 1.0],
@@ -574,6 +583,10 @@ impl Renderer {
             bg_top: f(p.background),
             bg_bottom: f(p.background_bottom),
             grid: [self.grid_extent, if p.hardware == HardwareMode::Transparent { 0.28 } else { 1.0 }, 0.0, 0.0],
+            layers: match p.layers {
+                Some((d, h)) => [d[0] as f32, d[1] as f32, d[2] as f32, h as f32],
+                None => [0.0; 4],
+            },
         }
     }
 
@@ -789,6 +802,7 @@ impl Renderer {
             background_bottom: [1.0, 1.0, 1.0, 1.0],
             show_grid: false,
             hardware: HardwareMode::Solid,
+            layers: None,
         };
         self.render(s.size, &params);
         self.read_rgba()

@@ -2,7 +2,7 @@
 //! it, or heat it. Choosing one creates the item and edits it right there in the popup.
 
 use super::*;
-use crate::theme::{self, BORDER, DANGER, TEXT, TEXT_DIM, TEXT_FAINT};
+use crate::theme::{self, DANGER, TEXT_DIM, TEXT_FAINT};
 use eframe::egui::{Align2, CornerRadius, FontId, Margin, RichText};
 use sv_core::study::ThermalBcSpec as TB;
 
@@ -215,17 +215,20 @@ impl App {
             ui.add_space(4.0);
         }
         let lt = self.workspace == Workspace::LoadTest;
-        ui.label(RichText::new("Hold it").size(12.0).color(TEXT_DIM));
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        ui.add_space(4.0);
+        ui.label(RichText::new("HOW IS IT HELD HERE?").size(11.5).strong().color(TEXT_DIM));
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
             let mut add = |c: Constraint, s: &mut Self| {
                 s.study.constraints.push(c);
                 *create = Some(Item::Constraint(s.study.constraints.len() - 1));
             };
-            if action(ui, "Fixed", "Clamped: cannot move at all").clicked() {
+            if menu.hole.is_none() && action(ui, "Clamped", "Glued, clamped or welded: cannot move at all").clicked() {
                 add(Constraint::Fixed { name: None, on: on.clone() }, self);
             }
-            if menu.hole.is_some() && action(ui, "Bolted", "A bolt through this hole holds the part").clicked() {
+            if menu.hole.is_some()
+                && action(ui, "Screwed down", "A screw through this hole holds it to a rigid wall").clicked()
+            {
                 let d = self.model.as_ref().map_or(0.0, |m| 2.0 * m.holes[menu.hole.unwrap()].hole.radius);
                 add(
                     Constraint::Bolt {
@@ -238,17 +241,26 @@ impl App {
                     self,
                 );
             }
-            if action(ui, "Rests on", "Sits against a support: pushed, never pulled, can lift off").clicked() {
+            if menu.hole.is_none()
+                && action(ui, "Sits on a surface", "Rests on a table or wall: pushed back, can lift off").clicked()
+            {
                 add(Constraint::Contact { name: None, on: on.clone() }, self);
             }
-            if action(ui, "Slides", "Free to slide along the face, not into it").clicked() {
+            if menu.hole.is_none()
+                && action(ui, "Symmetry plane", "Slides along the face, never through it (for half models)").clicked()
+            {
                 add(Constraint::Frictionless { name: None, on: on.clone() }, self);
             }
         });
         ui.add_space(4.0);
-        ui.label(RichText::new(if lt { "Test load" } else { "Load it" }).size(12.0).color(TEXT_DIM));
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        ui.label(
+            RichText::new(if lt { "TEST LOAD" } else { "WHAT PUSHES OR PULLS HERE?" })
+                .size(11.5)
+                .strong()
+                .color(TEXT_DIM),
+        );
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
             if lt {
                 if action(ui, "Put the load here", "The test load in kg acts on this face").clicked() {
                     self.lt.load_faces = menu.groups.clone();
@@ -265,32 +277,37 @@ impl App {
                 s.study.loads.push(l);
                 *create = Some(Item::Load(s.study.loads.len() - 1));
             };
-            if action(ui, "Force", "A total force spread over the face").clicked() {
+            if menu.hole.is_none() && action(ui, "A force", "A total force in newtons, spread over the face").clicked()
+            {
                 add(Load::Force { name: None, on: on.clone(), vector: [0.0, 0.0, -100.0] }, self);
             }
-            if action(ui, "Pressure", "Pressure pushing on the face").clicked() {
+            if menu.hole.is_none()
+                && action(ui, "Pressure", "A pressure pushing on the face (gas, fluid, contact)").clicked()
+            {
                 add(Load::Pressure { name: None, on: on.clone(), value: 1.0 }, self);
             }
-            if menu.hole.is_some() && action(ui, "Bolt load", "A force carried by a bolt in this hole").clicked() {
+            if menu.hole.is_some()
+                && action(ui, "A force through a bolt", "A bolt in this hole carries a force into the part").clicked()
+            {
                 add(Load::Bolt { name: None, on: on.clone(), vector: [0.0, 0.0, -100.0], washer_diameter: None }, self);
             }
         });
         if !lt && self.study.study.analysis == Analysis::Thermal {
             ui.add_space(4.0);
-            ui.label(RichText::new("Heat").size(12.0).color(TEXT_DIM));
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            ui.label(RichText::new("HEAT").size(11.5).strong().color(TEXT_DIM));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
                 let mut add = |b: TB, s: &mut Self| {
                     s.study.thermal_bcs.push(b);
                     *create = Some(Item::Thermal(s.study.thermal_bcs.len() - 1));
                 };
-                if action(ui, "Temperature", "Held at a fixed temperature").clicked() {
+                if action(ui, "Fixed temperature", "Held at a set temperature").clicked() {
                     add(TB::Temperature { name: None, on: on.clone(), value: 60.0 }, self);
                 }
-                if action(ui, "Heat in", "Heat flows in here (W)").clicked() {
+                if action(ui, "Heat source", "Heat flows in here, in watts").clicked() {
                     add(TB::Heat { name: None, on: on.clone(), power: 5.0 }, self);
                 }
-                if action(ui, "Air cooled", "Convection to the surrounding air").clicked() {
+                if action(ui, "Cooled by air", "Gives heat to the surrounding air").clicked() {
                     add(TB::Convection { name: None, on: on.clone(), h: 10.0, ambient: 25.0 }, self);
                 }
             });
@@ -313,21 +330,23 @@ fn face_title(g: &str) -> String {
     }
 }
 
-/// Outlined action button.
-fn action(ui: &mut egui::Ui, text: &str, hint: &str) -> egui::Response {
-    let font = FontId::proportional(13.5);
-    let w = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), TEXT).size().x + 20.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+/// Full-width choice: title and a line saying what it means.
+fn action(ui: &mut egui::Ui, title: &str, hint: &str) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::click());
     let hovered = resp.hovered();
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(theme::RADIUS), if hovered { theme::ACCENT_DIM } else { theme::BG_ACTIVE });
-    p.rect_stroke(
-        rect,
-        CornerRadius::same(theme::RADIUS),
-        Stroke::new(1.0, if hovered { theme::ACCENT } else { BORDER }),
-        egui::StrokeKind::Inside,
-    );
-    p.text(rect.center(), Align2::CENTER_CENTER, text, font, Color32::WHITE);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
-    resp.on_hover_text(hint)
+    if hovered {
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(theme::RADIUS),
+            Stroke::new(1.0, theme::ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+    p.text(rect.left_top() + Vec2::new(10.0, 6.0), Align2::LEFT_TOP, title, FontId::proportional(13.5), Color32::WHITE);
+    p.text(rect.left_top() + Vec2::new(10.0, 23.0), Align2::LEFT_TOP, hint, FontId::proportional(12.0), TEXT_DIM);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+    resp
 }

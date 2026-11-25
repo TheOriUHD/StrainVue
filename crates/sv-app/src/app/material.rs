@@ -181,8 +181,35 @@ impl App {
         }
         if changed {
             self.dirty = true;
+            self.cap_screw_tightening();
+            self.update_highlight();
         }
         changed
+    }
+
+    /// After a material change, lower tightened screws to what the new material can take
+    /// under the washer (a steel screw tightened for aluminium crushes a print).
+    fn cap_screw_tightening(&mut self) {
+        let Some(model) = &self.model else { return };
+        let strength = sv_core::resolve_material(&self.study.material)
+            .ok()
+            .and_then(|m| m.yield_strength.or(m.ultimate))
+            .unwrap_or(100.0);
+        for c in &mut self.study.constraints {
+            if let sv_core::study::Constraint::Bolt { on, preload: Some(p), grade, washer_diameter, .. } = c
+                && let Ok(faces) = sv_core::select_faces(&model.mesh, &model.surface.faces, on)
+                && let Ok(hole) = sv_core::bolts::fit_hole(&model.mesh, &faces)
+            {
+                let wd = washer_diameter.unwrap_or_else(|| sv_core::bolts::default_washer(&hole));
+                let safe = sv_core::contact::suggested_preload(
+                    2.0 * hole.radius,
+                    wd,
+                    strength,
+                    grade.as_deref().unwrap_or("8.8"),
+                );
+                *p = p.min((safe / 100.0).round() * 100.0);
+            }
+        }
     }
 
     /// Settings of the chosen process (FDM infill and walls, casting quality).
@@ -255,15 +282,16 @@ fn material_row(ui: &mut egui::Ui, m: &Material, on: bool) -> egui::Response {
     paint_row(ui, rect, &resp, on);
     let p = ui.painter();
     let name = m.name.split(" (").next().unwrap_or(m.name);
-    let detail = format!("{}  {:.0} MPa", fmt_modulus(m.youngs), m.yield_strength);
-    p.text(
+    // Strength only on the row (the panel below shows the rest); the name gets the room.
+    let detail = format!("{:.0} MPa", m.yield_strength);
+    let r = p.text(
         rect.right_center() - Vec2::new(8.0, 0.0),
         egui::Align2::RIGHT_CENTER,
         &detail,
         FontId::monospace(11.5),
         if on { Color32::WHITE } else { TEXT_DIM },
     );
-    let clip = Rect::from_min_max(rect.min, egui::pos2(rect.right() - 126.0, rect.bottom()));
+    let clip = Rect::from_min_max(rect.min, egui::pos2(r.left() - 10.0, rect.bottom()));
     ui.painter().with_clip_rect(clip).text(
         rect.left_center() + Vec2::new(8.0, 0.0),
         egui::Align2::LEFT_CENTER,

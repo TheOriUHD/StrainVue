@@ -19,6 +19,8 @@ struct Uniforms {
     bg_bottom: vec4<f32>,
     // x: grid fade radius
     grid: vec4<f32>,
+    // xyz: print build direction, w: layer height (0 = no layer lines)
+    layers: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -75,17 +77,36 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
         }
         base = turbo(t);
     }
-    // Highlight: 1 = selected (orange), 2 = support (blue), 3 = load (amber), 4 = bolt contact (teal).
+    // Highlight: 1 = selected / hovered (white lift), 2 = support (blue), 3 = load (amber), 4 = bolt contact (teal).
     // Categories are per vertex; only tint where the interpolated value is near a whole
     // category so borders between categories stay clean (no blended "in-between" colour).
     let hcat = round(in.highlight);
     if (hcat > 0.5 && abs(in.highlight - hcat) < 0.2) {
-        var tint = vec3<f32>(1.0, 0.55, 0.1);
-        var amount = 0.75;
+        // 1 = hovered / selected: a light lift towards white.
+        var tint = vec3<f32>(0.95, 0.97, 1.0);
+        var amount = 0.42;
         if (hcat > 1.5 && hcat < 2.5) { tint = vec3<f32>(0.25, 0.55, 0.95); amount = 0.55; }
         if (hcat > 2.5 && hcat < 3.5) { tint = vec3<f32>(0.95, 0.62, 0.22); amount = 0.45; }
         if (hcat > 3.5) { tint = vec3<f32>(0.25, 0.80, 0.75); amount = 0.55; }
         base = mix(base, tint, amount);
+    }
+    // 3D-print layer lines: a shallow groove every layer height along the build direction,
+    // faded out where layers get closer than a few pixels (no moiré when zoomed out).
+    var groove = 0.0;
+    if (u.layers.w > 0.0 && u.range.z < 0.5) {
+        let s0 = dot(in.world, u.layers.xyz) / u.layers.w + u.flags.z;
+        // Zoomed out, draw every 2nd/4th/8th… layer so lines stay ~6 px apart; zoomed in,
+        // every real layer.
+        let n = exp2(max(ceil(log2(fwidth(s0) * 6.0)), 0.0));
+        let s = s0 / n;
+        let w = fwidth(s);
+        let f = fract(s);
+        let d = min(f, 1.0 - f);
+        let visible = 1.0 - smoothstep(0.2, 0.45, w);
+        let line = 1.0 - smoothstep(0.0, max(1.4 * w, 0.06), d);
+        // Rounded bead profile between grooves, plus the dark groove itself.
+        let bead = 0.5 - 0.5 * cos(6.2831853 * s);
+        groove = visible * (0.45 * line + 0.08 * bead);
     }
     // Studio lighting: hemisphere ambient (sky above, floor below) + key light + soft specular.
     let l = normalize(u.light.xyz);
@@ -93,7 +114,7 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let diffuse = max(dot(n, l), 0.0) * 0.58;
     let h = normalize(l + v);
     let spec = pow(max(dot(n, h), 0.0), 48.0) * 0.18;
-    var color = base * (hemi + diffuse) + vec3<f32>(spec);
+    var color = base * (hemi + diffuse) * (1.0 - groove) + vec3<f32>(spec);
     if (!front && u.flags.y < 0.5) {
         // Inside of the shell seen through a cut: darken.
         color = color * 0.45;

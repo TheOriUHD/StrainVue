@@ -40,6 +40,14 @@ pub fn proof_stress(grade: &str) -> Result<f64> {
     })
 }
 
+/// A tightening preload the part survives: 70 % of the bolt's proof load, but no more
+/// than a fifth of the material strength over the washer ring (soft and printed parts
+/// crush long before a steel bolt is tight).
+pub fn suggested_preload(hole_diameter: f64, washer_diameter: f64, strength: f64, grade: &str) -> f64 {
+    let ring = std::f64::consts::PI / 4.0 * (washer_diameter.powi(2) - hole_diameter.powi(2)).max(0.0);
+    default_preload(hole_diameter, grade).min(0.2 * strength * ring)
+}
+
 /// Typical assembly preload: 70 % of the proof load.
 pub fn default_preload(hole_diameter: f64, grade: &str) -> f64 {
     let (_, area, _) = bolt_for_hole(hole_diameter);

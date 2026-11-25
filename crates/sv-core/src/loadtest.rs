@@ -70,6 +70,9 @@ pub struct TestResult {
     pub steps: usize,
     /// Contact or bolt preload made the response nonlinear.
     pub nonlinear: bool,
+    /// The part already fails with no test load (own weight, screw tightening): the share
+    /// of strength used before any weight is added (> 1).
+    pub unloaded_utilisation: Option<f64>,
 }
 
 /// What a load step marks.
@@ -258,7 +261,28 @@ pub fn ramp(
     let mut steps = 0usize;
     let mut first: Option<(f64, usize, FailureMode)> = None;
     let mut brk: Option<f64> = None;
-    if !live && !nonlinear {
+    let base = crate::process::utilisation(mesh, &model, &u_base, 1.0);
+    let unloaded = (base.1 >= 1.0).then_some(base.1);
+    if let Some(peak) = unloaded {
+        // Nothing to ramp: it is already over its strength before any weight is added.
+        first = Some((0.0, base.2, base.3));
+        brk = (peak * 1.0 >= ult_scale).then_some(0.0);
+        if live {
+            let _ = emit(Step {
+                kg: 0.0,
+                u: u_base.iter().map(|v| *v as f32).collect(),
+                utilisation: base.0.clone(),
+                peak,
+                peak_node: base.2,
+                mode: base.3,
+                contact: sess.contact_fraction(),
+                bolts: sess.bolt_tensions(),
+                iterations: 0,
+                seconds: 0.0,
+                event: StepEvent::FirstFailure,
+            });
+        }
+    } else if !live && !nonlinear {
         first = est_first;
         brk = est_break.map(|b| b.0);
     } else {
@@ -416,6 +440,7 @@ pub fn ramp(
         seconds: t0.elapsed().as_secs_f64(),
         steps,
         nonlinear,
+        unloaded_utilisation: unloaded,
     };
     drop(sess);
     let fields = TestFields { u_unit, u_self: u_base, mesh: p.mesh };
