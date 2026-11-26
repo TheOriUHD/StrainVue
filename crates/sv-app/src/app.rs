@@ -2,9 +2,13 @@
 
 mod breaking;
 mod material;
+mod project;
 mod setup;
+mod tools;
 mod ui;
 mod widgets;
+
+pub use tools::Tool;
 
 use crate::fields::Field;
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
@@ -22,6 +26,8 @@ use sv_render::{ColorMode, Renderer, ViewParams};
 const FEATURE_ANGLE: f64 = sv_core::FEATURE_ANGLE_DEG;
 
 struct Model {
+    /// The mesh before the placement (what gets re-placed when the part is aligned).
+    raw: Arc<Mesh>,
     mesh: Arc<Mesh>,
     surface: Surface,
     /// Round holes found in the part (for bolt pickers).
@@ -73,9 +79,27 @@ pub struct App {
     camera: Camera,
 
     study: Study,
-    study_path: Option<PathBuf>,
+    /// The project file, once saved (a `.strainview`); `None` for a new project or an
+    /// example study.
+    project_path: Option<PathBuf>,
+    project_name: String,
+    /// A project is open (otherwise the home screen shows).
+    in_project: bool,
     base_dir: PathBuf,
     dirty: bool,
+    /// Results were computed for an older setup.
+    stale: bool,
+    tool: Tool,
+    /// Place tool: the next click lays that face flat on the floor.
+    lay_flat: bool,
+    /// Measure tool: picked points and the last face clicked.
+    measure: Vec<[f64; 3]>,
+    measure_face: Option<String>,
+    /// Put the next loaded part on the floor, centred (fresh imports).
+    autoplace: bool,
+    /// A question waiting for an answer (unsaved changes).
+    pending: Option<project::Pending>,
+    title: String,
 
     model: Option<Model>,
     results: Option<RunOutput>,
@@ -195,10 +219,20 @@ impl App {
             renderer,
             texture: None,
             camera: Camera::fit([0.0; 3], 1.0),
-            study: demo_study(),
-            study_path: None,
+            study: project::empty_study(),
+            project_path: None,
+            project_name: "Untitled".into(),
+            in_project: false,
             base_dir: std::env::current_dir().unwrap_or_default(),
             dirty: false,
+            stale: false,
+            tool: Tool::Setup,
+            lay_flat: false,
+            measure: Vec::new(),
+            measure_face: None,
+            autoplace: false,
+            pending: None,
+            title: String::new(),
             model: None,
             results: None,
             modal: None,
@@ -245,8 +279,8 @@ impl App {
         match initial {
             Some(p) => app.open_path(&p, &cc.egui_ctx),
             None => {
-                // Start screen: nothing loaded until the user opens a part.
-                app.status = "Open a part to begin".into();
+                // Home screen: start or open a project.
+                app.status = "Create or open a project".into();
             }
         }
         app
@@ -265,7 +299,7 @@ impl App {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let t = std::time::Instant::now();
-            let r = sv_core::build_mesh(&study, &base);
+            let r = sv_core::build_unplaced_mesh(&study, &base);
             let _ = tx.send(JobResult::Model(r, t.elapsed().as_secs_f64()));
             ctx.request_repaint();
         });
@@ -334,15 +368,9 @@ impl App {
         self.job = None;
         match result {
             JobResult::Model(Ok(mesh), dt) => {
-                let surface = Surface::new(&mesh, FEATURE_ANGLE);
-                self.renderer.set_surface(&surface);
-                self.camera = Camera::fit(surface.center(), surface.radius());
                 self.status =
                     format!("Mesh: {} nodes, {} TET10 elements ({dt:.2} s)", mesh.nodes.len(), mesh.tets.len());
-                let holes = sv_core::bolts::find_holes(&mesh);
-                self.model = Some(Model { mesh: Arc::new(mesh), surface, holes });
-                self.cap_key = None;
-                self.update_highlight();
+                self.install_model(mesh, true);
             }
             JobResult::Model(Err(e), _) => {
                 self.error = Some(format!("{e:#}"));
@@ -360,6 +388,8 @@ impl App {
                 self.thermal = None;
                 self.buckling = None;
                 self.buckling_view = None;
+                self.stale = false;
+                self.tool = Tool::Check;
                 self.display = Display::Results;
                 self.ramp.reset();
                 self.show_results = true;
@@ -374,6 +404,8 @@ impl App {
                 );
                 self.modal = Some(*run);
                 self.results = None;
+                self.stale = false;
+                self.tool = Tool::Check;
                 self.thermal = None;
                 self.buckling = None;
                 self.display = Display::Results;
@@ -391,6 +423,8 @@ impl App {
                     run.summary.min_temperature.value, run.summary.max_temperature.value
                 );
                 self.thermal = Some((run.summary, run.temperature));
+                self.stale = false;
+                self.tool = Tool::Check;
                 self.results = run.stress;
                 self.modal = None;
                 self.buckling = None;
@@ -409,6 +443,8 @@ impl App {
                     run.summary.load_factors.first().map_or("none".into(), |f| format!("{f:.3}"))
                 );
                 self.buckling = Some((run.summary.load_factors.clone(), run.modes));
+                self.stale = false;
+                self.tool = Tool::Check;
                 self.buckling_view = run.summary.load_factors.first().map(|_| 0);
                 self.results = Some(run.static_run);
                 self.modal = None;
@@ -427,6 +463,47 @@ impl App {
                 self.status = "Solve failed".into();
             }
         }
+    }
+
+    /// Show a freshly meshed (unplaced) part: place it, build the view, find its holes.
+    fn install_model(&mut self, raw: Mesh, fit: bool) {
+        if std::mem::take(&mut self.autoplace) {
+            self.study.placement = project::resting_placement(&raw, self.study.placement);
+        }
+        let mesh = sv_core::place_mesh(raw.clone(), &self.study.placement);
+        let surface = Surface::new(&mesh, FEATURE_ANGLE);
+        self.renderer.set_surface(&surface);
+        if fit {
+            self.camera = Camera::fit(surface.center(), surface.radius());
+        }
+        let holes = sv_core::bolts::find_holes(&mesh);
+        self.model = Some(Model { raw: Arc::new(raw), mesh: Arc::new(mesh), surface, holes });
+        self.cap_key = None;
+        self.scene_key = 0;
+        self.update_highlight();
+    }
+
+    /// The placement changed: move the part (no remeshing); results no longer apply.
+    pub(super) fn apply_placement(&mut self) {
+        let Some(m) = &self.model else { return };
+        let raw = (*m.raw).clone();
+        self.results = None;
+        self.modal = None;
+        self.thermal = None;
+        self.buckling = None;
+        self.buckling_view = None;
+        self.field_values = None;
+        self.measure.clear();
+        self.install_model(raw, false);
+        // Keep the view direction, frame the part where it now is.
+        if let Some(m) = &self.model {
+            let rot = self.camera.rotation;
+            self.camera = Camera::fit(m.surface.center(), m.surface.radius());
+            self.camera.rotation = rot;
+        }
+        self.renderer.set_displacement(None);
+        self.dirty = true;
+        self.on_study_changed();
     }
 
     // ---------- results & display ----------
@@ -684,34 +761,6 @@ impl App {
                     !b.support,
                 ));
             }
-            // FDM: the build plate under the part, so the print orientation is obvious.
-            if let Some(pr) = self.study.process.as_ref().filter(|p| p.kind == ProcessKind::Fdm) {
-                let d = pr.build_direction;
-                let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-12);
-                let d = d.map(|v| v / l);
-                let lowest = model
-                    .mesh
-                    .nodes
-                    .iter()
-                    .map(|p| p[0] * d[0] + p[1] * d[1] + p[2] * d[2])
-                    .fold(f64::INFINITY, f64::min);
-                let c = model.surface.center();
-                let cd = c[0] * d[0] + c[1] * d[1] + c[2] * d[2];
-                let base = [0, 1, 2].map(|k| c[k] + (lowest - cd) * d[k]);
-                let r = 1.15 * model.surface.radius();
-                let thick = 0.02 * r;
-                let mut plate = sv_render::glyph::Glyph::new([0.16, 0.17, 0.19, 1.0], false);
-                plate.prism(
-                    [0, 1, 2].map(|k| base[k] - (thick + 0.002 * r) * d[k]),
-                    d,
-                    thick,
-                    r,
-                    r,
-                    4,
-                    std::f64::consts::FRAC_PI_4,
-                );
-                glyphs.push(plate);
-            }
         }
         self.labels = labels;
         self.renderer.set_highlight(&h);
@@ -948,127 +997,35 @@ impl App {
     pub fn open(&mut self, path: &Path, ctx: &egui::Context) {
         self.open_path(path, ctx);
     }
-
-    // ---------- files ----------
-
-    fn open_path(&mut self, path: &Path, ctx: &egui::Context) {
-        self.remember(path);
-        self.ramp.reset();
-        self.display = Display::Setup;
-        self.face_sel.clear();
-        self.picking = false;
-        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        if name.ends_with(".toml") {
-            match std::fs::read_to_string(path).map_err(anyhow::Error::from).and_then(|t| Study::from_toml(&t)) {
-                Ok(mut s) => {
-                    // An older load-test study: its test load becomes a weight.
-                    if let Some(lt) = s.load_test.take()
-                        && s.loads.is_empty()
-                    {
-                        s.loads.push(Load::Weight {
-                            name: None,
-                            on: lt.on,
-                            mass: lt.target_kg,
-                            direction: lt.direction,
-                            via_bolt: lt.through_bolt,
-                        });
-                        if lt.self_weight {
-                            s.loads
-                                .push(Load::Gravity { name: Some("own weight".into()), vector: [0.0, 0.0, -9806.65] });
-                        }
-                    }
-                    if s.study.analysis != Analysis::Static || !s.thermal_bcs.is_empty() {
-                        self.mode = Mode::Advanced;
-                    }
-                    self.study = s;
-                    self.study_path = Some(path.to_path_buf());
-                    self.base_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-                }
-                Err(e) => {
-                    self.error = Some(format!("Could not open {}: {e:#}", path.display()));
-                    return;
-                }
-            }
-        } else {
-            // A geometry file: start a new study around it.
-            let mut s = demo_study();
-            s.study.name = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "study".into());
-            s.geometry = Geometry::File { path: path.to_path_buf() };
-            s.constraints.clear();
-            s.loads.clear();
-            self.study = s;
-            self.study_path = None;
-            self.base_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    /// Import a part into the open project (a new one if none is open).
+    pub fn import(&mut self, path: &Path, ctx: &egui::Context) {
+        if !self.in_project {
+            self.new_project();
         }
-        self.selected = None;
-        self.dirty = false;
-        self.rebuild_model(ctx);
+        self.import_part(path, ctx);
+    }
+    pub fn in_project(&self) -> bool {
+        self.in_project
+    }
+    pub fn project_name(&self) -> &str {
+        &self.project_name
+    }
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+    /// Outward unit normal of a face region, where the part is placed now.
+    pub fn face_normal(&self, region: &str) -> Option<[f64; 3]> {
+        face_centroid(self.model.as_ref()?, &Selector::Groups(vec![region.to_string()])).map(|c| c.1)
+    }
+    /// The placed part's bounding box.
+    pub fn part_bounds(&self) -> Option<([f64; 3], [f64; 3])> {
+        self.model.as_ref().map(|m| m.surface.bbox)
+    }
+    /// Name an export would get.
+    pub fn export_name(&self) -> String {
+        self.export_stem()
     }
 
-    fn save(&mut self, save_as: bool) {
-        let path = match (&self.study_path, save_as) {
-            (Some(p), false) => Some(p.clone()),
-            _ => rfd::FileDialog::new()
-                .add_filter("StrainVue study", &["toml"])
-                .set_file_name(format!("{}.svs.toml", self.study.study.name))
-                .save_file(),
-        };
-        let Some(path) = path else { return };
-        let result = self.study.to_toml().and_then(|t| std::fs::write(&path, t).map_err(Into::into));
-        match result {
-            Ok(()) => {
-                self.status = format!("Saved {}", path.display());
-                self.study_path = Some(path);
-                self.dirty = false;
-            }
-            Err(e) => self.error = Some(format!("Save failed: {e:#}")),
-        }
-    }
-
-    fn export_vtu(&mut self) {
-        if let Some(run) = &self.modal {
-            let Some(dir) = rfd::FileDialog::new().set_title("Export modes to folder").pick_folder() else {
-                return;
-            };
-            match sv_core::write_modal_outputs(&dir, run) {
-                Ok(paths) => {
-                    let _ = std::fs::write(
-                        dir.join("summary.json"),
-                        serde_json::to_string_pretty(&run.summary).unwrap_or_default(),
-                    );
-                    self.status = format!("Exported {} and summary.json", paths[0].display());
-                }
-                Err(e) => self.error = Some(format!("Export failed: {e:#}")),
-            }
-            return;
-        }
-        let Some(run) = &self.results else { return };
-        let Some(dir) = rfd::FileDialog::new().set_title("Export results to folder").pick_folder() else {
-            return;
-        };
-        match sv_core::write_outputs(&dir, run) {
-            Ok(paths) => {
-                let _ = std::fs::write(
-                    dir.join("summary.json"),
-                    serde_json::to_string_pretty(&run.summary).unwrap_or_default(),
-                );
-                self.status = format!("Exported {} and summary.json", paths[0].display());
-            }
-            Err(e) => self.error = Some(format!("Export failed: {e:#}")),
-        }
-    }
-
-    fn export_png(&mut self) {
-        let Some(path) =
-            rfd::FileDialog::new().add_filter("PNG image", &["png"]).set_file_name("strainvue.png").save_file()
-        else {
-            return;
-        };
-        match self.renderer.read_rgba().and_then(|(w, h, px)| sv_render::write_png(&path, w, h, &px)) {
-            Ok(()) => self.status = format!("Saved {}", path.display()),
-            Err(e) => self.error = Some(format!("PNG export failed: {e:#}")),
-        }
-    }
 }
 
 fn recent_file() -> Option<PathBuf> {

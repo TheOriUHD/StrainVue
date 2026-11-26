@@ -154,7 +154,10 @@ impl App {
                 changed = true;
             }
             theme::row(ui, "Exaggerate", |ui| {
-                ui.add(egui::Slider::new(&mut self.deform_mult, 0.0..=5.0).suffix("×"));
+                let mut m = self.deform_mult as f64;
+                if widgets::slider(ui, &mut m, 0.0..=5.0, 0.1, |v| format!("{v:.1}×")) {
+                    self.deform_mult = m as f32;
+                }
             });
             theme::row(ui, "Animate", |ui| ui.checkbox(&mut self.animate, ""));
             theme::section(ui, "Numbers");
@@ -490,7 +493,13 @@ impl App {
 
         let setup = self.display == Display::Setup;
         // Hover: show what a click would act on.
-        let hover = if response.hovered() && !response.dragged() && setup {
+        let picks_faces = setup
+            && match self.tool {
+                Tool::Setup | Tool::Measure => true,
+                Tool::Place => self.lay_flat,
+                Tool::Check | Tool::Break => false,
+            };
+        let hover = if response.hovered() && !response.dragged() && picks_faces {
             ui.input(|i| i.pointer.hover_pos()).and_then(|pos| self.pick_region(rect, pos).map(|r| r.0))
         } else {
             None
@@ -503,6 +512,7 @@ impl App {
         }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.picking = false;
+            self.lay_flat = false;
             self.face_sel.clear();
         }
         if response.clicked()
@@ -514,10 +524,20 @@ impl App {
                     // Empty space: clear the selection.
                     self.face_sel.clear();
                     self.picking = false;
-                    if setup {
+                    if setup && self.tool == Tool::Setup {
                         self.selected = None;
                     }
                     self.probe = None;
+                }
+                Some((region, _)) if self.tool == Tool::Place => {
+                    if self.lay_flat {
+                        self.lay_flat_click(&region);
+                    }
+                }
+                Some((region, _)) if self.tool == Tool::Measure => {
+                    if let Some(p) = self.pick_point(rect, pos) {
+                        self.measure_click(p, region);
+                    }
                 }
                 Some((region, _)) if setup => self.setup_click(region, pos, shift),
                 Some((region, node)) => {
@@ -619,19 +639,24 @@ impl App {
                 ui.painter().image(id, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             }
             self.triad(ui, rect);
-            self.draw_labels(ui, rect);
+            if self.tool != Tool::Measure {
+                self.draw_labels(ui, rect);
+            }
+            if self.tool == Tool::Measure {
+                self.measure_overlay(ui, rect);
+            }
         } else {
             ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(0x22, 0x24, 0x28));
             if self.busy() {
                 ui.painter().text(
                     rect.center(),
                     Align2::CENTER_CENTER,
-                    "Meshing…",
+                    "Meshing the part…",
                     FontId::proportional(14.0),
                     TEXT_DIM,
                 );
             } else {
-                self.start_screen(ui, rect);
+                self.import_prompt(ui, rect);
             }
         }
 
@@ -643,23 +668,32 @@ impl App {
         }
         if self.model.is_some() {
             self.view_tools(ui, rect);
-            self.display_switch(ui, rect);
-            self.quick_bar(ui, rect);
+            if self.tool == Tool::Setup {
+                self.action_bar(ui, rect);
+            }
         }
-        if self.picking && self.selected.is_some() && setup {
+        if self.picking && self.selected.is_some() && setup && self.tool == Tool::Setup {
             self.picking_banner(ui, rect);
+        }
+        if self.lay_flat && self.tool == Tool::Place {
+            self.banner(ui, rect, "Click the face that should sit on the floor", "Cancel", |app| app.lay_flat = false);
+        }
+        if picks_faces && response.hovered() {
+            self.hover_tag(ui, rect);
         }
         if let Some(e) = self.error.clone() {
             self.error_banner(ui, rect, &e);
         }
-        let hint = if self.picking {
-            "Click faces to add or remove · Esc to finish"
-        } else if setup {
-            "Click a face to hold or load it · Shift-click for more · Drag to orbit · Right-drag to pan · Scroll to zoom"
-        } else {
-            "Click to probe · Drag to orbit · Right-drag to pan · Scroll to zoom · F to fit"
+        let hint = match self.tool {
+            _ if self.model.is_none() => "",
+            Tool::Setup if self.picking => "Click faces to add or remove · Esc to finish",
+            Tool::Setup if !self.face_sel.is_empty() => "",
+            Tool::Setup if setup => "Click faces to select them · Drag to orbit · Right-drag to pan · Scroll to zoom",
+            Tool::Place => "Drag to orbit · Right-drag to pan · Scroll to zoom · F to fit",
+            Tool::Measure => "Click two points · Drag to orbit · Scroll to zoom",
+            Tool::Break => "",
+            _ => "Click to probe · Drag to orbit · Right-drag to pan · Scroll to zoom · F to fit",
         };
-        let hint = if self.display == Display::Breaking { "" } else { hint };
         ui.painter().text(
             rect.center_bottom() + Vec2::new(0.0, -10.0),
             Align2::CENTER_BOTTOM,
@@ -683,6 +717,88 @@ impl App {
         let corner = (0..3).max_by(|&a, &b| w[a].total_cmp(&w[b])).unwrap_or(0);
         let node = model.surface.node[t[corner] as usize] as usize;
         Some((model.surface.region_names[model.surface.triangle_region[tri] as usize].clone(), node))
+    }
+
+    /// The exact point on the part under a screen position.
+    pub(super) fn pick_point(&self, rect: Rect, pos: Pos2) -> Option<[f64; 3]> {
+        let model = self.model.as_ref()?;
+        let ndc = [
+            2.0 * ((pos.x - rect.left()) / rect.width()) as f64 - 1.0,
+            1.0 - 2.0 * ((pos.y - rect.top()) / rect.height()) as f64,
+        ];
+        let (o, d) = self.camera.ray(ndc, rect.width() as f64 / rect.height() as f64, self.renderer.radius());
+        let (tri, _, u, v) = model.surface.pick(o, d)?;
+        let p = model.surface.triangles[tri].map(|k| model.mesh.nodes[model.surface.node[k as usize] as usize]);
+        let w = [1.0 - u - v, u, v];
+        Some([0, 1, 2].map(|k| w[0] * p[0][k] + w[1] * p[1][k] + w[2] * p[2][k]))
+    }
+
+    /// What a click would do, next to the pointer.
+    fn hover_tag(&self, ui: &egui::Ui, rect: Rect) {
+        let (Some(region), Some(pos)) = (&self.hover, ui.input(|i| i.pointer.hover_pos())) else { return };
+        let hole = self.model.as_ref().and_then(|m| m.holes.iter().find(|h| h.groups.contains(region)));
+        let what = match hole {
+            Some(h) => format!("Hole Ø{:.1}", 2.0 * h.hole.radius),
+            None => "Face".to_string(),
+        };
+        let text = match self.tool {
+            Tool::Place => format!("{what} · click to put it down"),
+            Tool::Measure => format!("{what} · click to measure"),
+            _ => {
+                let groups = hole.map_or_else(|| vec![region.clone()], |h| h.groups.clone());
+                let uses = |sel: Option<&Selector>| matches!(sel, Some(Selector::Groups(v)) if v.contains(region));
+                let used = (0..self.study.constraints.len())
+                    .map(Item::Constraint)
+                    .chain((0..self.study.loads.len()).map(Item::Load))
+                    .find(|&i| uses(self.selector_of(i)));
+                if self.picking && let Some(item) = self.selected {
+                    let mine = matches!(self.selector_of(item), Some(Selector::Groups(v)) if v.contains(region));
+                    let name = self.item_summary(item).0;
+                    if mine { format!("{what} · click to take it off {name}") } else { format!("{what} · click to add to {name}") }
+                } else if !self.face_sel.is_empty() {
+                    if groups.iter().all(|g| self.face_sel.contains(g)) {
+                        format!("{what} · click to deselect")
+                    } else {
+                        format!("{what} · click to add to the selection")
+                    }
+                } else if let Some(item) = used {
+                    format!("{} · click to edit", self.item_summary(item).0)
+                } else {
+                    format!("{what} · click to select")
+                }
+            }
+        };
+        let painter = ui.painter().with_clip_rect(rect);
+        let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), Color32::WHITE);
+        let tag = Rect::from_min_size(pos + Vec2::new(16.0, 14.0), galley.size() + Vec2::new(12.0, 6.0));
+        let tag = tag.translate(Vec2::new((rect.right() - 4.0 - tag.right()).min(0.0), 0.0));
+        painter.rect_filled(tag, CornerRadius::same(3), Color32::from_rgba_unmultiplied(0x10, 0x11, 0x13, 225));
+        painter.galley(tag.min + Vec2::new(6.0, 3.0), galley, Color32::WHITE);
+    }
+
+    /// A notice across the top of the view with one button.
+    pub(super) fn banner(&mut self, ui: &egui::Ui, rect: Rect, text: &str, button: &str, on_click: impl FnOnce(&mut App)) {
+        let mut clicked = false;
+        egui::Area::new(egui::Id::unique("view_banner"))
+            .fixed_pos(rect.center_top() + Vec2::new(0.0, 10.0))
+            .pivot(Align2::CENTER_TOP)
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(0x3A, 0x2A, 0x14))
+                    .stroke(Stroke::new(1.0, PICK))
+                    .corner_radius(CornerRadius::same(theme::RADIUS))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(text).color(Color32::WHITE));
+                            clicked = theme::tool_button(ui, button, false).clicked();
+                        });
+                    });
+            });
+        if clicked {
+            on_click(self);
+        }
     }
 
     /// A click on the part while setting up.
@@ -715,8 +831,8 @@ impl App {
             }
             return;
         }
-        // Shift: grow the face selection.
-        if shift && !self.face_sel.is_empty() {
+        // A selection is being built: clicks add and remove faces (a hole as a whole).
+        if !self.face_sel.is_empty() {
             if groups.iter().all(|g| self.face_sel.contains(g)) {
                 self.face_sel.retain(|g| !groups.contains(g));
             } else {
@@ -729,6 +845,7 @@ impl App {
             self.selected = None;
             return;
         }
+        let _ = shift;
         // A face already used: select what uses it.
         let uses = |sel: Option<&Selector>| matches!(sel, Some(Selector::Groups(v)) if v.contains(&region));
         let used = (0..self.study.constraints.len())
@@ -749,33 +866,6 @@ impl App {
         self.face_sel_pos = Some(pos);
     }
 
-    /// Setup / Results / Breaking test switch, top left of the view.
-    fn display_switch(&mut self, ui: &egui::Ui, rect: Rect) {
-        let has_results = self.results.is_some() || self.modal.is_some() || self.thermal.is_some();
-        let has_ramp = !self.ramp.steps.is_empty() || self.ramp.running();
-        if !has_results && !has_ramp {
-            return;
-        }
-        egui::Area::new(egui::Id::unique("display_switch"))
-            .fixed_pos(rect.left_top() + Vec2::new(10.0, 10.0))
-            .order(egui::Order::Foreground)
-            .show(ui.ctx(), |ui| {
-                theme::overlay_frame().inner_margin(Margin::same(3)).show(ui, |ui| {
-                    let mut d = self.display;
-                    let mut opts = vec![(Display::Setup, "Setup")];
-                    if has_results {
-                        opts.push((Display::Results, "Results"));
-                    }
-                    if has_ramp {
-                        opts.push((Display::Breaking, "Breaking test"));
-                    }
-                    if theme::segmented(ui, &mut d, &opts) {
-                        self.set_display(d);
-                    }
-                });
-            });
-    }
-
     pub(super) fn set_display(&mut self, d: Display) {
         self.display = d;
         self.show_results = d == Display::Results;
@@ -783,90 +873,6 @@ impl App {
         self.face_sel.clear();
         self.picking = false;
         self.restore_setup_display();
-    }
-
-    /// Shown when nothing is loaded: open, drop, recent files, examples.
-    fn start_screen(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let ctx = ui.ctx().clone();
-        let hovering_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        // The card is as tall as its contents (measured last frame), never taller than the
-        // view; the file lists scroll inside it when they do not fit.
-        let size_id = egui::Id::unique("start_card_height");
-        let want = ctx.data(|d| d.get_temp::<f32>(size_id)).unwrap_or(380.0);
-        let card = Rect::from_center_size(
-            rect.center(),
-            Vec2::new(560.0f32.min(rect.width() - 40.0), want.min(rect.height() - 80.0)),
-        );
-        let dash = if hovering_file { theme::ACCENT } else { theme::BORDER_STRONG };
-        ui.painter().rect_stroke(
-            card,
-            CornerRadius::same(theme::RADIUS),
-            Stroke::new(if hovering_file { 2.0 } else { 1.0 }, dash),
-            egui::StrokeKind::Inside,
-        );
-        let inner = card.shrink(28.0);
-        let mut child =
-            ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
-        child.set_clip_rect(inner.expand(4.0).intersect(ui.clip_rect()));
-        let ui = &mut child;
-        ui.label(RichText::new("Start a load test").size(18.0).strong().color(Color32::WHITE));
-        ui.add_space(4.0);
-        ui.label(RichText::new("Drop a STEP, IGES or STL file here, or open one. StrainVue meshes it, then you pick where it is held and where the load goes.").color(TEXT_DIM));
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            if theme::primary_button(ui, "Open part…", true).clicked()
-                && let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Parts and studies", &["step", "stp", "iges", "igs", "brep", "stl", "msh", "toml"])
-                    .pick_file()
-            {
-                self.open_path(&p, &ctx);
-            }
-            ui.add_space(6.0);
-            if ui.button("Try the demo beam").clicked() {
-                self.study = demo_study();
-                self.study_path = None;
-                self.rebuild_model(&ctx);
-            }
-        });
-        let head = ui.min_rect().height();
-        let examples = find_examples();
-        // Examples opened earlier are already listed below, whichever copy was opened.
-        let is_example = |p: &PathBuf| p.parent().and_then(|d| d.file_name()).is_some_and(|d| d == "examples");
-        let recent: Vec<PathBuf> = self.recent.iter().filter(|p| !is_example(p)).take(5).cloned().collect();
-        let mut open = None;
-        let lists = egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
-            if !recent.is_empty() {
-                theme::section(ui, "Recent");
-                for p in &recent {
-                    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    let dir = p.parent().map(|d| d.display().to_string()).unwrap_or_default();
-                    if theme::list_row(ui, false, &name, &short_dir(&dir), theme::ACCENT).clicked() {
-                        open = Some(p.clone());
-                    }
-                }
-            }
-            if !examples.is_empty() {
-                theme::section(ui, "Examples");
-                for p in &examples {
-                    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    let (title, kind) = match name.strip_suffix(".svs.toml") {
-                        Some(stem) => (stem.to_string(), "study"),
-                        None => (name.clone(), "part"),
-                    };
-                    if theme::list_row(ui, false, &title, kind, Color32::from_rgb(0x6B, 0x70, 0x78)).clicked() {
-                        open = Some(p.clone());
-                    }
-                }
-            }
-        });
-        let total = head + lists.content_size.y + 56.0 + ui.spacing().item_spacing.y;
-        if (total - want).abs() > 0.5 {
-            ctx.data_mut(|d| d.insert_temp(size_id, total));
-            ctx.request_repaint();
-        }
-        if let Some(p) = open {
-            self.open_path(&p, &ctx);
-        }
     }
 
     fn fit_view(&mut self, dir: Option<(f64, f64)>) {
@@ -960,26 +966,10 @@ impl App {
 
     fn picking_banner(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let what = self.selected.map_or("selection".to_string(), |i| self.item_summary(i).0);
-        egui::Area::new(egui::Id::unique("picking"))
-            .fixed_pos(rect.center_top() + Vec2::new(0.0, 10.0))
-            .pivot(Align2::CENTER_TOP)
-            .order(egui::Order::Foreground)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(0x3A, 0x2A, 0x14))
-                    .stroke(Stroke::new(1.0, PICK))
-                    .corner_radius(CornerRadius::same(theme::RADIUS))
-                    .inner_margin(Margin::symmetric(10, 5))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("Selecting faces for {what}")).color(Color32::WHITE));
-                            if theme::tool_button(ui, "Done", false).clicked() {
-                                self.picking = false;
-                                self.update_highlight();
-                            }
-                        });
-                    });
-            });
+        self.banner(ui, rect, &format!("Click faces to add them to {what}, or to take them off"), "Done", |app| {
+            app.picking = false;
+            app.scene_key = 0;
+        });
     }
 
     fn error_banner(&mut self, ui: &mut egui::Ui, rect: Rect, e: &str) {
@@ -1124,14 +1114,14 @@ pub(super) fn turbo_pub(x: f32) -> Color32 {
 
 /// Example studies and parts shipped next to the app or in the source tree.
 /// "~/…/examples" style path for list rows: home folder shortened, long paths cut from the left.
-fn short_dir(dir: &str) -> String {
+pub(super) fn short_dir(dir: &str) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     let d = if !home.is_empty() && dir.starts_with(&home) { format!("~{}", &dir[home.len()..]) } else { dir.to_string() };
     let n = d.chars().count();
     if n > 34 { format!("…{}", d.chars().skip(n - 33).collect::<String>()) } else { d }
 }
 
-fn find_examples() -> Vec<PathBuf> {
+pub(super) fn find_examples() -> Vec<PathBuf> {
     let mut dirs = vec![PathBuf::from("examples")];
     if let Ok(exe) = std::env::current_exe()
         && let Some(d) = exe.parent()
@@ -1148,7 +1138,7 @@ fn find_examples() -> Vec<PathBuf> {
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| {
                     let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    n.ends_with(".svs.toml") || n.ends_with(".step") || n.ends_with(".stl")
+                    n.ends_with(".svs.toml") || n.ends_with(".strainview")
                 })
                 .collect();
             v.sort();
@@ -1197,8 +1187,10 @@ fn turbo(x: f32) -> Color32 {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         self.poll_job();
         self.ramp_poll();
+        self.update_title(&ctx);
         let has_results = self.results.is_some() || self.modal.is_some() || self.thermal.is_some();
         if (self.display == Display::Results && !has_results)
             || (self.display == Display::Breaking
@@ -1209,20 +1201,41 @@ impl eframe::App for App {
             self.set_display(Display::Setup);
         }
         self.show_results = self.display == Display::Results;
-        let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect()
         });
         if let Some(p) = dropped.first() {
-            let ctx = ui.ctx().clone();
-            self.open_path(p, &ctx);
+            let is_part = !sv_core::project::is_project(p)
+                && !p.to_string_lossy().to_ascii_lowercase().ends_with(".toml");
+            if self.in_project && !self.has_part() && is_part {
+                self.import_part(p, &ctx);
+            } else {
+                self.request(project::Pending::Open(Some(p.clone())), &ctx);
+            }
         }
-        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter)) && self.model.is_some() && !self.busy()
-        {
-            let ctx = ui.ctx().clone();
-            self.solve(&ctx);
+        let cmd = |k| ctx.input(|i| i.modifiers.command && i.key_pressed(k));
+        if cmd(egui::Key::S) && self.in_project {
+            self.save(ctx.input(|i| i.modifiers.shift));
         }
-        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
-            self.save(false);
+        if cmd(egui::Key::O) {
+            self.request(project::Pending::Open(None), &ctx);
+        }
+        if cmd(egui::Key::N) {
+            self.request(project::Pending::New, &ctx);
+        }
+        if cmd(egui::Key::Enter) && self.model.is_some() && !self.busy() {
+            if self.tool == Tool::Break {
+                self.ramp_run(&ctx);
+            } else {
+                self.solve(&ctx);
+            }
+        }
+        self.tool_keys(&ctx);
+        self.pending_dialog(&ctx);
+
+        if !self.in_project {
+            egui::CentralPanel::no_frame().show(ui, |ui| self.home_screen(ui));
+            return;
         }
         let bar = |fill| egui::Frame::new().fill(fill).inner_margin(Margin::symmetric(10, 0));
         egui::Panel::top("top_bar")
@@ -1230,15 +1243,26 @@ impl eframe::App for App {
             .frame(bar(BG_BAR).stroke(Stroke::new(1.0, theme::BORDER_STRONG)))
             .show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status_bar").exact_size(24.0).frame(bar(BG_BAR)).show(ui, |ui| self.status_bar(ui));
+        egui::Panel::left("tools")
+            .exact_size(64.0)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(BG_BAR).stroke(Stroke::new(1.0, BORDER)))
+            .show(ui, |ui| fixed_width(ui, |ui| self.tool_strip(ui)));
         let side = egui::Frame::new()
             .fill(theme::BG_APP)
             .inner_margin(Margin::symmetric(12, 0))
             .stroke(Stroke::new(1.0, BORDER));
-        egui::Panel::left("setup").resizable(true).default_size(320.0).size_range(270.0..=460.0).frame(side).show(
+        egui::Panel::left("setup").resizable(true).default_size(300.0).size_range(260.0..=440.0).frame(side).show(
             ui,
-            |ui| fixed_width(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.setup_panel(ui));
-            }),
+            |ui| {
+                fixed_width(ui, |ui| {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        // Keep clear of the scrollbar, which floats over the right edge.
+                        ui.set_max_width(ui.available_width() - 10.0);
+                        self.setup_panel(ui)
+                    });
+                })
+            },
         );
         egui::Panel::right("properties")
             .resizable(true)
@@ -1247,7 +1271,10 @@ impl eframe::App for App {
             .frame(side)
             .show(ui, |ui| {
                 fixed_width(ui, |ui| {
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.properties_panel(ui));
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        ui.set_max_width(ui.available_width() - 10.0);
+                        self.tool_panel(ui)
+                    });
                 })
             });
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));

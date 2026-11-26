@@ -12,6 +12,9 @@ pub struct Study {
     #[serde(default)]
     pub study: StudyInfo,
     pub geometry: Geometry,
+    /// How the part sits in the world (rotation then offset), applied after meshing.
+    #[serde(default, skip_serializing_if = "Placement::is_identity")]
+    pub placement: Placement,
     #[serde(default)]
     pub mesh: MeshSettings,
     pub material: MaterialSpec,
@@ -77,6 +80,122 @@ pub enum Geometry {
     Tube { inner_radius: f64, outer_radius: f64, length: f64, cells: [usize; 3] },
     /// A mesh or CAD file: .msh (Gmsh), .step/.stp/.iges/.brep/.stl (meshed by sv-geom).
     File { path: PathBuf },
+}
+
+/// Rigid placement of the part: `p' = R p + offset`, R from a unit quaternion.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Placement {
+    /// Unit quaternion [x, y, z, w].
+    #[serde(default = "quat_identity")]
+    pub rotation: [f64; 4],
+    /// Offset in mm, applied after the rotation.
+    #[serde(default)]
+    pub offset: [f64; 3],
+}
+
+fn quat_identity() -> [f64; 4] {
+    [0.0, 0.0, 0.0, 1.0]
+}
+
+impl Default for Placement {
+    fn default() -> Self {
+        Self { rotation: quat_identity(), offset: [0.0; 3] }
+    }
+}
+
+impl Placement {
+    pub fn is_identity(&self) -> bool {
+        let q = self.rotation;
+        q[0] == 0.0 && q[1] == 0.0 && q[2] == 0.0 && q[3] == 1.0 && self.offset == [0.0; 3]
+    }
+
+    /// Rotate a vector (no offset).
+    pub fn rotate(&self, v: [f64; 3]) -> [f64; 3] {
+        let [x, y, z, w] = self.rotation;
+        // v + 2w (q × v) + 2 q × (q × v)
+        let q = [x, y, z];
+        let t = cross(q, v).map(|c| 2.0 * c);
+        let u = cross(q, t);
+        [0, 1, 2].map(|k| v[k] + w * t[k] + u[k])
+    }
+
+    /// Place a point.
+    pub fn apply(&self, p: [f64; 3]) -> [f64; 3] {
+        let r = self.rotate(p);
+        [0, 1, 2].map(|k| r[k] + self.offset[k])
+    }
+
+    /// Rotate the placed part by `q` (a unit quaternion [x, y, z, w]) about the world
+    /// point `pivot`, so what is already placed turns as a whole.
+    pub fn turn(&mut self, q: [f64; 4], pivot: [f64; 3]) {
+        let rot = Placement { rotation: q, offset: [0.0; 3] };
+        let shifted = [0, 1, 2].map(|k| self.offset[k] - pivot[k]);
+        let o = rot.rotate(shifted);
+        self.offset = [0, 1, 2].map(|k| o[k] + pivot[k]);
+        self.rotation = normalize4(quat_mul(q, self.rotation));
+    }
+
+    /// Quaternion turning unit vector `a` onto unit vector `b`.
+    pub fn between(a: [f64; 3], b: [f64; 3]) -> [f64; 4] {
+        let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        if d < -1.0 + 1e-12 {
+            // Opposite: half turn about any axis perpendicular to a.
+            let ax = if a[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let c = cross(a, ax);
+            let l = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+            return [c[0] / l, c[1] / l, c[2] / l, 0.0];
+        }
+        let c = cross(a, b);
+        normalize4([c[0], c[1], c[2], 1.0 + d])
+    }
+
+    /// Quaternion for a turn of `deg` degrees about a unit axis.
+    pub fn axis_angle(axis: [f64; 3], deg: f64) -> [f64; 4] {
+        let h = deg.to_radians() * 0.5;
+        let s = h.sin();
+        [axis[0] * s, axis[1] * s, axis[2] * s, h.cos()]
+    }
+
+    /// Rotation as X, Y, Z angles in degrees (applied X first, then Y, then Z).
+    pub fn euler_deg(&self) -> [f64; 3] {
+        let [x, y, z, w] = self.rotation;
+        let sx = 2.0 * (w * x + y * z);
+        let cx = 1.0 - 2.0 * (x * x + y * y);
+        let sy = (2.0 * (w * y - z * x)).clamp(-1.0, 1.0);
+        let sz = 2.0 * (w * z + x * y);
+        let cz = 1.0 - 2.0 * (y * y + z * z);
+        [sx.atan2(cx).to_degrees(), sy.asin().to_degrees(), sz.atan2(cz).to_degrees()]
+    }
+
+    /// Set the rotation from X, Y, Z angles in degrees (X first, then Y, then Z).
+    pub fn set_euler_deg(&mut self, e: [f64; 3]) {
+        let qx = Self::axis_angle([1.0, 0.0, 0.0], e[0]);
+        let qy = Self::axis_angle([0.0, 1.0, 0.0], e[1]);
+        let qz = Self::axis_angle([0.0, 0.0, 1.0], e[2]);
+        self.rotation = normalize4(quat_mul(qz, quat_mul(qy, qx)));
+    }
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// Hamilton product a·b (apply b first, then a).
+fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    let [ax, ay, az, aw] = a;
+    let [bx, by, bz, bw] = b;
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+fn normalize4(q: [f64; 4]) -> [f64; 4] {
+    let l = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if l > 0.0 { q.map(|v| v / l) } else { quat_identity() }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

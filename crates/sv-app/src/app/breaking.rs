@@ -448,11 +448,15 @@ impl App {
                             if let Some(st) = st {
                                 let x = x_of(st.kg);
                                 p.vline(x, area.top()..=area.bottom(), Stroke::new(2.0, color));
-                                // Label inside the track so it never runs into the readout.
+                                // Damage labels above the track, break labels below: they never
+                                // cover each other, however close the two are. Labels flip to the
+                                // left near the end so they never run into the readout.
+                                let y = if text == "damage" { area.top() - 1.0 } else { area.bottom() + 1.0 };
+                                let v = if text == "damage" { egui::Align::TOP } else { egui::Align::BOTTOM };
                                 let (pos, align) = if x > track.right() - 60.0 {
-                                    (Pos2::new(x - 4.0, area.top()), Align2::RIGHT_TOP)
+                                    (Pos2::new(x - 4.0, y), Align2([egui::Align::RIGHT, v]))
                                 } else {
-                                    (Pos2::new(x + 4.0, area.top()), Align2::LEFT_TOP)
+                                    (Pos2::new(x + 4.0, y), Align2([egui::Align::LEFT, v]))
                                 };
                                 p.text(pos, align, text, FontId::proportional(11.0), color);
                             }

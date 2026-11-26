@@ -165,7 +165,7 @@ impl App {
             });
         } else if let Some(m) = self.study.material.name.as_deref().and_then(sv_core::materials::find) {
             ui.add_space(2.0);
-            let z = |v: Option<f64>, f: &dyn Fn(f64) -> String| v.map_or(String::new(), |x| format!("  ·  Z {}", f(x)));
+            let z = |v: Option<f64>, f: &dyn Fn(f64) -> String| v.map_or(String::new(), |x| format!(" · Z {}", f(x)));
             theme::row(ui, "Stiffness", |ui| {
                 ui.label(theme::value_text(format!("{}{}", fmt_modulus(m.youngs), z(m.youngs_z, &fmt_modulus))))
             });
@@ -219,12 +219,12 @@ impl App {
         let mut dirty = false;
         match p.kind {
             ProcessKind::Fdm => {
-                theme::row(ui, "Layers stack", |ui| {
+                theme::row(ui, "Layers stack in", |ui| {
                     let mut d = p.build_direction;
                     if theme::segmented(
                         ui,
                         &mut d,
-                        &[([1.0, 0.0, 0.0], "along X"), ([0.0, 1.0, 0.0], "along Y"), ([0.0, 0.0, 1.0], "along Z")],
+                        &[([1.0, 0.0, 0.0], " X "), ([0.0, 1.0, 0.0], " Y "), ([0.0, 0.0, 1.0], " Z ")],
                     ) {
                         p.build_direction = d;
                         dirty = true;
@@ -232,7 +232,7 @@ impl App {
                 });
                 theme::row(ui, "Infill", |ui| {
                     let mut pct = p.infill_density * 100.0;
-                    if ui.add(egui::Slider::new(&mut pct, 5.0..=100.0).step_by(5.0).suffix(" %")).changed() {
+                    if super::widgets::slider(ui, &mut pct, 5.0..=100.0, 5.0, |v| format!("{v:.0} %")) {
                         p.infill_density = pct / 100.0;
                         dirty = true;
                     }
@@ -245,11 +245,11 @@ impl App {
             }
             ProcessKind::Casting => {
                 theme::row(ui, "Quality", |ui| {
-                    dirty |= ui
-                        .add(egui::Slider::new(&mut p.casting_quality, 0.3..=1.0).step_by(0.05))
-                        .on_hover_text("Strength knock-down for porosity and defects (1 = sound casting)")
-                        .changed();
+                    dirty |= super::widgets::slider(ui, &mut p.casting_quality, 0.3..=1.0, 0.05, |v| format!("{v:.2}"));
                 });
+                ui.label(
+                    RichText::new("1 = sound casting; lower for porosity and defects.").size(11.5).color(TEXT_FAINT),
+                );
             }
             _ => {}
         }

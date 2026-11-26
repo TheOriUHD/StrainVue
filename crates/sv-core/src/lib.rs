@@ -8,6 +8,7 @@ pub mod loadtest;
 pub mod materials;
 pub mod orient;
 pub mod process;
+pub mod project;
 pub mod study;
 
 use anyhow::{Context, Result, bail};
@@ -72,9 +73,23 @@ pub const FEATURE_ANGLE_DEG: f64 = 30.0;
 /// Build the analysis mesh for a study. `base` is the study file's directory.
 /// Meshes without CAD face groups get `region:<k>` groups from feature-angle segmentation.
 pub fn build_mesh(study: &Study, base: &Path) -> Result<Mesh> {
+    Ok(place_mesh(build_unplaced_mesh(study, base)?, &study.placement))
+}
+
+/// The mesh as the geometry describes it, with face groups, before the placement.
+pub fn build_unplaced_mesh(study: &Study, base: &Path) -> Result<Mesh> {
     let mut mesh = build_raw_mesh(study, base)?;
     mesh.ensure_face_groups(FEATURE_ANGLE_DEG);
     Ok(mesh)
+}
+
+/// Move a mesh to where the placement puts it (rigid: face groups are unchanged).
+pub fn place_mesh(mut mesh: Mesh, placement: &study::Placement) -> Mesh {
+    if !placement.is_identity() {
+        use rayon::prelude::*;
+        mesh.nodes.par_iter_mut().for_each(|p| *p = placement.apply(*p));
+    }
+    mesh
 }
 
 fn build_raw_mesh(study: &Study, base: &Path) -> Result<Mesh> {

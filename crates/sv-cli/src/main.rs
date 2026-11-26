@@ -153,12 +153,16 @@ fn solve(
     png_size: &str,
     device: Option<String>,
 ) -> Result<bool> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let mut study = Study::from_toml(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let project = sv_core::project::open(path)?;
+    let mut study = project.study;
+    let base_dir = project.base;
     if let Some(d) = device {
         study.solver.device = d;
     }
-    let base = path.parent().unwrap_or(Path::new("."));
+    // Geometry resolves where the project unpacked it; outputs go next to the file.
+    let base = base_dir.as_path();
+    let out_dir = out.unwrap_or_else(|| path.parent().unwrap_or(Path::new(".")).join(&study.output.directory));
+    let out = Some(out_dir.clone());
     match study.study.analysis {
         sv_core::study::Analysis::Modal => {
             return solve_modal(&study, base, json, out, png, png_size);
@@ -168,7 +172,6 @@ fn solve(
         sv_core::study::Analysis::Static => {}
     }
     let run = sv_core::run_static(&study, base)?;
-    let out_dir = out.unwrap_or_else(|| base.join(&study.output.directory));
     let mut written = Vec::new();
     if study.output.vtu {
         written = sv_core::write_outputs(&out_dir, &run)?;
@@ -405,9 +408,9 @@ fn solve_modal(
 
 fn load_test(path: &Path, levels: usize, json: bool, show_steps: bool) -> Result<bool> {
     use sv_core::loadtest::{TestLoad, TestSpec};
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let study = Study::from_toml(&text)?;
-    let base = path.parent().unwrap_or(Path::new("."));
+    let project = sv_core::project::open(path)?;
+    let study = project.study;
+    let base = project.base.as_path();
     let lt = study.load_test.clone().context("the study has no [load_test] section")?;
     let spec = TestSpec {
         load: if lt.through_bolt {
@@ -514,9 +517,9 @@ fn load_test(path: &Path, levels: usize, json: bool, show_steps: bool) -> Result
 }
 
 fn orient(path: &Path, json: bool) -> Result<bool> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let study = Study::from_toml(&text)?;
-    let base = path.parent().unwrap_or(Path::new("."));
+    let project = sv_core::project::open(path)?;
+    let study = project.study;
+    let base = project.base.as_path();
     let mesh = sv_core::build_mesh(&study, base)?;
     let t = std::time::Instant::now();
     let ranked = sv_core::orient::search(&study, &mesh)?;

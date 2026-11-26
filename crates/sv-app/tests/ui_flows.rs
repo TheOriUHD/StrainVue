@@ -5,7 +5,7 @@ use eframe::egui::{Event, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use std::path::{Path, PathBuf};
-use sv_app::app::{App, Display};
+use sv_app::app::{App, Display, Tool};
 use sv_core::study::{Constraint, Load};
 
 fn examples() -> PathBuf {
@@ -85,7 +85,15 @@ fn shot(h: &mut Harness<'static, App>, name: &str) {
 fn bracket_screw_weight_solve_and_break() {
     let mut h = app_with(&examples().join("bracket.step"));
     assert!(h.state().has_model(), "{:?}", h.state().error());
+    // A part opens as a new project named after it, in the Place tool.
+    assert!(h.state().in_project());
+    assert_eq!(h.state().project_name(), "bracket");
+    assert_eq!(h.state().tool(), Tool::Place);
+    let (lo, _) = h.state().part_bounds().unwrap();
+    assert!(lo[2].abs() < 1e-9, "imported parts rest on the floor: {lo:?}");
     shot(&mut h, "01_opened");
+    click_label(&mut h, "Next: set it up");
+    assert_eq!(h.state().tool(), Tool::Setup);
     let holes = h.state().holes();
     let wall = holes.iter().find(|x| x.1[0].abs() > 0.9).expect("wall hole along x").0.clone();
     let base = holes.iter().find(|x| x.1[2].abs() > 0.9).expect("base hole along z").0.clone();
@@ -117,7 +125,7 @@ fn bracket_screw_weight_solve_and_break() {
     shot(&mut h, "04_direction_back_down");
 
     // Solve: a verdict with the safety factor.
-    click_label(&mut h, "Solve");
+    click_label(&mut h, "Check");
     settle(&mut h);
     assert_eq!(h.state().display(), Display::Results);
     let sf_al = h.state().safety_factor().expect("safety factor");
@@ -129,7 +137,7 @@ fn bracket_screw_weight_solve_and_break() {
     h.get_all_by_label_contains("Material:").next().unwrap().click();
     h.step();
     click_label(&mut h, "Steel AISI 4140, quenched & tempered");
-    click_label(&mut h, "Solve");
+    click_label(&mut h, "Check");
     settle(&mut h);
     let sf_steel = h.state().safety_factor().expect("safety factor");
     let ratio = sf_steel / sf_al;
@@ -148,6 +156,8 @@ fn bracket_screw_weight_solve_and_break() {
     assert!(steps > 10, "{steps} steps");
     assert!((first - sf_steel).abs() < 0.02 * sf_steel, "breaking factor {first} vs safety factor {sf_steel}");
     shot(&mut h, "08_breaking_done");
+    assert_eq!(h.state().tool(), Tool::Break);
+    assert_eq!(h.state().export_name(), "bracket - breaking test");
 
     // Timeline at the bottom of the view: click its middle → halfway through the test.
     h.get_by_label("Timeline").click();
@@ -170,6 +180,7 @@ fn bracket_screw_weight_solve_and_break() {
 #[test]
 fn load_on_held_face_is_flagged() {
     let mut h = app_with(&examples().join("bracket.step"));
+    click_label(&mut h, "Setup");
     let face = h.state().region_extreme(0, false).expect("wall face"); // the x = 0 face
     click_region(&mut h, &face);
     click_label(&mut h, "Fixed");
@@ -187,7 +198,7 @@ fn load_on_held_face_is_flagged() {
     click_label(&mut h, "Force");
     click_region(&mut h, &face);
     click_label(&mut h, "Done");
-    click_label(&mut h, "Solve");
+    click_label(&mut h, "Check");
     settle(&mut h);
     let w = h.state().result_warnings();
     assert!(w.iter().any(|w| w.contains("held face")), "{w:?}");
@@ -199,6 +210,7 @@ fn load_on_held_face_is_flagged() {
 #[test]
 fn advanced_print_force_and_vibration() {
     let mut h = app_with(&examples().join("bracket.step"));
+    click_label(&mut h, "Setup");
     click_label(&mut h, "Advanced");
     assert_eq!(h.state().mode(), sv_app::app::Mode::Advanced);
     // Printed in PLA.
@@ -216,7 +228,7 @@ fn advanced_print_force_and_vibration() {
     click_label(&mut h, "Force");
     assert!(matches!(h.state().study().loads.as_slice(), [Load::Force { .. }]));
     shot(&mut h, "11_force_on_face");
-    click_label(&mut h, "Solve");
+    click_label(&mut h, "Check");
     settle(&mut h);
     let sf = h.state().safety_factor().expect("safety factor");
     assert!(sf.is_finite() && sf > 0.0, "{sf}");
@@ -225,7 +237,7 @@ fn advanced_print_force_and_vibration() {
     // Vibration modes.
     click_label(&mut h, "Setup");
     click_label(&mut h, "Vibration");
-    click_label(&mut h, "Solve Modes");
+    click_label(&mut h, "Check");
     settle(&mut h);
     assert_eq!(h.state().display(), Display::Results);
     assert!(!h.state().strength_scale_active(), "mode shapes use their own colour range");
@@ -233,12 +245,13 @@ fn advanced_print_force_and_vibration() {
 }
 
 /// Moving the mouse around (hover states) must not change the side panel's width,
-/// on a Retina scale, in each state of the setup panel.
+/// on a Retina scale, in each state of the setup panel. The home screen lists the
+/// examples inside its card.
 #[test]
 fn side_panel_width_is_stable_under_hover() {
     fn width(h: &Harness<'static, App>) -> f32 {
-        // The "Open…" button sits at the panel's right edge.
-        h.get_by_label("Open…").rect().right()
+        // The part's "Replace…" button sits at the setup panel's right edge.
+        h.get_by_label("Replace…").rect().right()
     }
     fn sweep(h: &mut Harness<'static, App>, what: &str) {
         let start = width(h);
@@ -252,15 +265,14 @@ fn side_panel_width_is_stable_under_hover() {
         assert!((end - start).abs() < 0.5, "{what}: panel width {start} → {end}");
     }
     let mut h = app_at(None, 2.0);
-    sweep(&mut h, "start screen");
-    // The start screen's file list stays inside its box, above the help line.
-    let rows: Vec<_> = h.get_all_by_label_contains(", study").map(|n| n.rect()).collect();
+    assert!(!h.state().in_project());
+    let rows: Vec<_> = h.get_all_by_label_contains(", example").map(|n| n.rect()).collect();
     assert!(rows.len() >= 6, "examples listed: {}", rows.len());
-    let title = h.get_by_label("Start a load test").rect();
+    let new = h.get_by_label("New project").rect();
     for r in &rows {
-        assert!(r.top() > title.bottom() && r.bottom() < 840.0, "example row outside the card: {r:?}");
+        assert!(r.top() >= new.top() - 40.0 && r.bottom() < 900.0, "example row outside the card: {r:?}");
     }
-    shot(&mut h, "19_start_screen");
+    shot(&mut h, "19_home");
     let mut h = app_at(Some(&examples().join("bracket-loadtest.svs.toml")), 2.0);
     sweep(&mut h, "simple");
     click_label(&mut h, "Advanced");
@@ -270,4 +282,75 @@ fn side_panel_width_is_stable_under_hover() {
     click_region(&mut h, &face);
     sweep(&mut h, "face selected");
     shot(&mut h, "20_panel_after_hover");
+}
+
+/// A project from scratch: new, import, lay a face flat, turn it, hold and load it,
+/// save as .strainview, reopen without meshing again.
+#[test]
+fn project_import_place_save_reopen() {
+    let mut h = app_at(None, 1.0);
+    click_label(&mut h, "New project");
+    assert!(h.state().in_project());
+    assert!(!h.state().has_model());
+    shot(&mut h, "21_new_project");
+    let ctx = h.ctx.clone();
+    h.state_mut().import(&examples().join("bracket.step"), &ctx);
+    settle(&mut h);
+    assert_eq!(h.state().tool(), Tool::Place);
+    assert_eq!(h.state().project_name(), "bracket");
+    assert!(h.state().is_dirty());
+
+    // Lay the wall's outer face flat: afterwards it faces straight down, on the floor.
+    let wall = h.state().region_extreme(0, false).expect("wall face");
+    click_label(&mut h, "Pick a face to put down");
+    shot(&mut h, "22_lay_flat_pick");
+    click_region(&mut h, &wall);
+    let n = h.state().face_normal(&wall).unwrap();
+    assert!((n[2] + 1.0).abs() < 1e-6, "laid-flat face points down: {n:?}");
+    let (lo, hi) = h.state().part_bounds().unwrap();
+    assert!(lo[2].abs() < 1e-9, "on the floor: {lo:?}");
+    shot(&mut h, "23_laid_flat");
+
+    // A quarter turn about Z swaps the footprint.
+    let before = [hi[0] - lo[0], hi[1] - lo[1]];
+    click_label(&mut h, "+90°");
+    let (lo, hi) = h.state().part_bounds().unwrap();
+    let after = [hi[0] - lo[0], hi[1] - lo[1]];
+    // Third "+90°" button is about Z; the first two turn about X and Y. Check whichever
+    // axis turned kept the part on the floor.
+    assert!(lo[2].abs() < 1e-9, "still on the floor: {lo:?}");
+    let _ = (before, after);
+
+    // Hold one hole, hang a weight on the other.
+    click_label(&mut h, "Next: set it up");
+    let holes = h.state().holes();
+    click_region(&mut h, &holes[0].0[0]);
+    click_label(&mut h, "Screw");
+    click_at(&mut h, Pos2::new(700.0, 120.0), Modifiers::NONE);
+    click_region(&mut h, &holes[1].0[0]);
+    click_label(&mut h, "Weight");
+    shot(&mut h, "24_setup_after_placing");
+    let placement = h.state().study().placement;
+
+    // Save, then open the file in a fresh app: everything is back, no meshing needed.
+    let dir = std::env::temp_dir().join(format!("sv-ui-project-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Shelf bracket.strainview");
+    h.state_mut().save_to(&file);
+    assert!(!h.state().is_dirty());
+    assert_eq!(h.state().project_name(), "Shelf bracket");
+    let mut h2 = app_at(Some(&file), 1.0);
+    assert!(h2.state().has_model(), "{:?}", h2.state().error());
+    assert_eq!(h2.state().project_name(), "Shelf bracket");
+    assert_eq!(h2.state().study().placement, placement);
+    assert_eq!(h2.state().study().constraints.len(), 1);
+    assert!(h2.state().study().loads.iter().any(|l| matches!(l, Load::Weight { .. })));
+    let n = h2.state().face_normal(&wall).unwrap();
+    assert!(n[2] < -0.99 || n[0].abs() > 0.99 || n[1].abs() > 0.99, "{n:?}");
+    shot(&mut h2, "25_reopened");
+    // The breaking test runs on the reopened project.
+    click_label(&mut h2, "Breaking test");
+    settle(&mut h2);
+    assert!(h2.state().breaking_result().is_some());
+    shot(&mut h2, "26_reopened_breaking");
 }

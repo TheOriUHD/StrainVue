@@ -154,6 +154,9 @@ impl App {
     /// Results and the breaking test no longer match the setup.
     pub(super) fn on_study_changed(&mut self) {
         self.ramp.reset();
+        if self.results.is_some() || self.modal.is_some() || self.thermal.is_some() {
+            self.stale = true;
+        }
         if self.display != Display::Setup {
             self.display = Display::Setup;
             self.restore_setup_display();
@@ -244,42 +247,52 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            let (mark, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
-            ui.painter().rect_filled(mark, CornerRadius::ZERO, theme::ACCENT);
-            ui.painter().rect_filled(mark.shrink(4.0), CornerRadius::ZERO, BG_BAR);
-            ui.add_space(6.0);
-            ui.label(RichText::new("StrainVue").strong().size(14.0).color(Color32::WHITE));
-            ui.add_space(14.0);
-            if theme::tool_button(ui, "Open", false)
-                .on_hover_text("Open a part (STEP, IGES, STL…) or a study")
-                .clicked()
-                && let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Parts and studies", &["step", "stp", "iges", "igs", "brep", "stl", "msh", "toml"])
-                    .pick_file()
-            {
-                self.open_path(&p, &ctx);
+            // Logo: back to the home screen.
+            let (mark, resp) = ui.allocate_exact_size(Vec2::new(22.0, 26.0), Sense::click());
+            let m = Rect::from_center_size(mark.center(), Vec2::splat(14.0));
+            ui.painter().rect_filled(m, CornerRadius::ZERO, if resp.hovered() { theme::ACCENT_HOVER } else { theme::ACCENT });
+            ui.painter().rect_filled(m.shrink(4.0), CornerRadius::ZERO, BG_BAR);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Home"));
+            if resp.on_hover_text("Home: projects and examples").clicked() {
+                self.request(project::Pending::Home, &ctx);
             }
-            if theme::tool_button(ui, "Save", false).clicked() {
+            ui.add_space(6.0);
+            ui.label(RichText::new(&self.project_name).strong().size(14.0).color(Color32::WHITE));
+            if self.dirty {
+                ui.label(RichText::new(" •").size(14.0).color(TEXT_DIM)).on_hover_text("Unsaved changes");
+            }
+            ui.add_space(14.0);
+            if theme::tool_button(ui, "New", false).on_hover_text("New project (⌘N)").clicked() {
+                self.request(project::Pending::New, &ctx);
+            }
+            if theme::tool_button(ui, "Open", false).on_hover_text("Open a project (⌘O)").clicked() {
+                self.request(project::Pending::Open(None), &ctx);
+            }
+            if theme::tool_button(ui, "Save", false).on_hover_text("Save the project (⌘S, ⇧⌘S: save as)").clicked() {
                 self.save(false);
             }
-            if theme::tool_button(ui, "Save As", false).clicked() {
-                self.save(true);
+            if theme::tool_button(ui, "Import", false).on_hover_text("Import a part into this project").clicked() {
+                self.import_dialog(&ctx);
             }
-            if ui
-                .add_enabled_ui(self.model.is_some(), |ui| theme::tool_button(ui, "Export Image", false))
-                .inner
-                .clicked()
-            {
-                self.export_png();
-            }
-            if self.mode == Mode::Advanced
-                && ui
-                    .add_enabled_ui(self.results.is_some(), |ui| theme::tool_button(ui, "Export VTU", false))
-                    .inner
+            let export = ui.add_enabled_ui(self.model.is_some(), |ui| theme::tool_button(ui, "Export", false)).inner;
+            egui::Popup::menu(&export).show(|ui| {
+                ui.set_min_width(220.0);
+                if ui.button("Image of the view (PNG)…").clicked() {
+                    self.export_png();
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(self.results.is_some() || self.modal.is_some(), egui::Button::new("Results for ParaView (VTU)…"))
                     .clicked()
-            {
-                self.export_vtu();
-            }
+                {
+                    self.export_vtu();
+                    ui.close();
+                }
+                if ui.button("Save as…").clicked() {
+                    self.save(true);
+                    ui.close();
+                }
+            });
 
             // Centre: the mode switch.
             let centre = ui.max_rect().center().x;
@@ -298,28 +311,29 @@ impl App {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
-                let ready = self.model.is_some() && !self.busy();
-                let label = match (self.mode, self.study.study.analysis) {
-                    (Mode::Simple, _) | (_, Analysis::Static) => "Solve",
-                    (_, Analysis::Modal) => "Solve Modes",
-                    (_, Analysis::Buckling) => "Solve Buckling",
-                    (_, Analysis::Thermal) => "Solve Thermal",
-                };
-                if theme::primary_button(ui, label, ready).on_hover_text("Run the analysis (⌘↩)").clicked() {
-                    self.solve(&ctx);
-                }
-                let can_ramp = ready
-                    && self.study.study.analysis == Analysis::Static
-                    && !self.study.constraints.is_empty()
-                    && self.study.loads.iter().any(|l| !matches!(l, Load::Gravity { .. }))
-                    && !self.ramp.running();
-                if ui
-                    .add_enabled_ui(can_ramp, |ui| theme::tool_button(ui, "Breaking test", false))
-                    .inner
-                    .on_hover_text("Raise all loads together until the part fails, live")
+                let ready = self.ready_to_test() && !self.busy() && self.study.study.analysis == Analysis::Static;
+                if theme::primary_button(ui, "Breaking test", ready && !self.ramp.running())
+                    .on_hover_text("Raise all loads together until the part breaks, live (B, then ⌘ Return)")
                     .clicked()
                 {
-                    self.ramp_run(&ctx);
+                    self.set_tool(Tool::Break, &ctx);
+                    if self.ramp.steps.is_empty() {
+                        self.ramp_run(&ctx);
+                    }
+                }
+                ui.add_space(4.0);
+                let can_check = self.model.is_some() && !self.busy();
+                if ui
+                    .add_enabled_ui(can_check, |ui| theme::tool_button(ui, "Check", self.tool == Tool::Check))
+                    .inner
+                    .on_hover_text("Solve once: does it hold these loads? (C)")
+                    .clicked()
+                {
+                    if self.tool == Tool::Check && self.stale {
+                        self.solve(&ctx);
+                    } else {
+                        self.set_tool(Tool::Check, &ctx);
+                    }
                 }
             });
         });
@@ -335,20 +349,29 @@ impl App {
         }
 
         // Part
-        if let Some(r) = widgets::header(ui, "Part", Some("Open…"))
+        if let Some(r) = widgets::header(ui, "Part", Some(if self.has_part() { "Replace…" } else { "Import…" }))
             && r.clicked()
-            && let Some(p) = rfd::FileDialog::new()
-                .add_filter("Parts", &["step", "stp", "iges", "igs", "brep", "stl", "msh", "toml"])
-                .pick_file()
         {
-            self.open_path(&p, &ctx);
+            self.import_dialog(&ctx);
         }
-        let name = match &self.study.geometry {
-            Geometry::File { path } => path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-            Geometry::Box { size, .. } => format!("Box {} × {} × {} mm", size[0], size[1], size[2]),
-            Geometry::Tube { .. } => "Tube".into(),
+        let text = match &self.model {
+            Some(m) => {
+                let (lo, hi) = m.surface.bbox;
+                format!("{:.1} × {:.1} × {:.1} mm", hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])
+            }
+            None if self.busy() => "Meshing…".into(),
+            None => "No part yet".into(),
         };
-        ui.label(RichText::new(if self.model.is_some() { name } else { "No part open".into() }).color(Color32::WHITE));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(text).color(Color32::WHITE));
+            if self.model.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::tool_button(ui, "Place…", false).on_hover_text("Turn and move the part (P)").clicked() {
+                        self.set_tool(Tool::Place, &ctx);
+                    }
+                });
+            }
+        });
         if adv && let Geometry::File { .. } = self.study.geometry {
             let mut remesh = false;
             theme::row(ui, "Element size", |ui| {
@@ -365,11 +388,11 @@ impl App {
             });
             if let Some(m) = &self.model {
                 theme::row(ui, "Mesh", |ui| {
-                    ui.label(theme::value_text(format!(
-                        "{} TET10 · {} faces",
-                        m.mesh.tets.len(),
-                        m.surface.region_names.len()
-                    )))
+                    ui.label(
+                        RichText::new(format!("{} elements · {} faces", m.mesh.tets.len(), m.surface.region_names.len()))
+                            .size(12.5)
+                            .color(TEXT),
+                    )
                 });
             }
             if remesh {
@@ -672,7 +695,7 @@ impl App {
             format!("{} face{}", groups.len(), if groups.len() == 1 { "" } else { "s" })
         };
         ui.label(RichText::new(title).strong().size(15.0).color(Color32::WHITE));
-        ui.label(RichText::new("Shift-click to select more faces.").size(12.5).color(TEXT_DIM));
+        ui.label(RichText::new("Click more faces on the part to add them; click one again to drop it.").size(12.5).color(TEXT_DIM));
         let adv = self.mode == Mode::Advanced;
         for (label, kinds, color) in
             [("HOLD IT HERE", &Kind::SUPPORTS, C_SUPPORT), ("LOAD IT HERE", &Kind::LOADS, C_LOAD)]
@@ -977,66 +1000,79 @@ impl App {
         (l > 0.0).then(|| n.map(|x| x / l))
     }
 
-    /// Floating quick actions next to the clicked faces.
-    pub(super) fn quick_bar(&mut self, ui: &egui::Ui, rect: Rect) {
-        let Some(pos) = self.face_sel_pos.filter(|_| !self.face_sel.is_empty() && self.display == Display::Setup)
-        else {
+    /// Docked at the bottom of the view while faces are selected: what to do with them.
+    pub(super) fn action_bar(&mut self, ui: &egui::Ui, rect: Rect) {
+        if self.face_sel.is_empty() || self.display != Display::Setup {
             return;
-        };
-        let hole = self.is_hole(&self.face_sel);
+        }
+        let groups = self.face_sel.clone();
+        let hole = self.is_hole(&groups);
         let adv = self.mode == Mode::Advanced;
+        let what = if hole {
+            let d = self.hole_of(&Selector::Groups(groups.clone())).map_or(0.0, |h| 2.0 * h.radius);
+            format!("Hole Ø{d:.1}")
+        } else {
+            format!("{} face{}", groups.len(), if groups.len() == 1 { "" } else { "s" })
+        };
         let mut pick = None;
-        egui::Area::new(egui::Id::unique("quick_bar"))
-            .fixed_pos(Pos2::new(
-                (pos.x + 16.0).min(rect.right() - 330.0).max(rect.left() + 4.0),
-                (pos.y + 16.0).min(rect.bottom() - 80.0),
-            ))
+        let mut clear = false;
+        egui::Area::new(egui::Id::unique("action_bar"))
+            // Bottom right: clear of the axes gizmo in the bottom-left corner.
+            .fixed_pos(rect.right_bottom() + Vec2::new(-12.0, -14.0))
+            .pivot(Align2::RIGHT_BOTTOM)
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
-                theme::overlay_frame().inner_margin(Margin::symmetric(6, 6)).show(ui, |ui| {
+                theme::overlay_frame().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        for &k in Kind::SUPPORTS.iter().chain(Kind::LOADS.iter()) {
-                            if (k.advanced_only() && !adv) || (k.needs_hole() && !hole) || (!adv && k == Kind::Pressure)
-                            {
-                                continue;
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&what).strong().color(Color32::WHITE));
+                            ui.label(RichText::new("click more faces to add").size(11.0).color(TEXT_FAINT));
+                        });
+                        ui.add_space(8.0);
+                        for (title, kinds, color) in
+                            [("Hold", &Kind::SUPPORTS[..], C_SUPPORT), ("Load", &Kind::LOADS[..], C_LOAD)]
+                        {
+                            let (sep, _) = ui.allocate_exact_size(Vec2::new(9.0, 34.0), Sense::hover());
+                            ui.painter().vline(sep.center().x, sep.y_range(), Stroke::new(1.0, theme::BORDER_STRONG));
+                            ui.label(RichText::new(title).size(11.5).strong().color(color));
+                            for &k in kinds {
+                                if (k.advanced_only() && !adv) || (k.needs_hole() && !hole) {
+                                    continue;
+                                }
+                                let font = FontId::proportional(13.0);
+                                let w = ui.painter().layout_no_wrap(k.title().into(), font.clone(), TEXT).size().x + 18.0;
+                                let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+                                let p = ui.painter();
+                                p.rect_filled(
+                                    r,
+                                    CornerRadius::same(theme::RADIUS),
+                                    if resp.hovered() { theme::ACCENT_DIM } else { theme::BG_ACTIVE },
+                                );
+                                p.rect_filled(
+                                    Rect::from_min_size(r.left_bottom() - Vec2::new(0.0, 2.0), Vec2::new(r.width(), 2.0)),
+                                    CornerRadius::ZERO,
+                                    color,
+                                );
+                                p.text(r.center(), Align2::CENTER_CENTER, k.title(), font, Color32::WHITE);
+                                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, k.title()));
+                                if resp.on_hover_text(k.hint()).clicked() {
+                                    pick = Some(k);
+                                }
                             }
-                            if k == Kind::Weight {
-                                ui.add_space(6.0);
-                            }
-                            let color = if k.is_support() { C_SUPPORT } else { C_LOAD };
-                            let font = FontId::proportional(13.0);
-                            let w = ui.painter().layout_no_wrap(k.title().into(), font.clone(), TEXT).size().x + 22.0;
-                            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
-                            let p = ui.painter();
-                            p.rect_filled(
-                                r,
-                                CornerRadius::same(theme::RADIUS),
-                                if resp.hovered() { theme::ACCENT_DIM } else { theme::BG_ACTIVE },
-                            );
-                            p.rect_filled(
-                                Rect::from_min_size(r.left_top() + Vec2::new(5.0, 9.0), Vec2::new(3.0, 10.0)),
-                                CornerRadius::ZERO,
-                                color,
-                            );
-                            p.text(
-                                r.center() + Vec2::new(3.0, 0.0),
-                                Align2::CENTER_CENTER,
-                                k.title(),
-                                font,
-                                Color32::WHITE,
-                            );
-                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, k.title()));
-                            if resp.on_hover_text(k.hint()).clicked() {
-                                pick = Some(k);
-                            }
+                        }
+                        let (sep, _) = ui.allocate_exact_size(Vec2::new(9.0, 34.0), Sense::hover());
+                        ui.painter().vline(sep.center().x, sep.y_range(), Stroke::new(1.0, theme::BORDER_STRONG));
+                        if theme::tool_button(ui, "×", false).on_hover_text("Clear the selection (Esc)").clicked() {
+                            clear = true;
                         }
                     });
                 });
             });
         if let Some(k) = pick {
-            let g = self.face_sel.clone();
-            self.add_item(k, g);
+            self.add_item(k, groups);
+        } else if clear {
+            self.face_sel.clear();
         }
     }
 }

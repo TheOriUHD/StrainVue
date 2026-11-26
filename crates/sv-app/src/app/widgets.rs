@@ -111,13 +111,59 @@ pub fn direction(ui: &mut egui::Ui, dir: &mut [f64; 3], normal: Option<[f64; 3]>
     changed
 }
 
-/// Magnitude: a number field with unit plus a logarithmic slider over [lo, hi].
+/// A bare slider rail filling `rect` (no value text). Returns true when dragged.
+fn rail(ui: &mut egui::Ui, rect: Rect, t: &mut f64) -> bool {
+    let mut changed = false;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.spacing_mut().slider_width = rect.width() - 4.0;
+        changed = ui.add(egui::Slider::new(t, 0.0..=1.0).show_value(false)).changed();
+    });
+    changed
+}
+
+/// Slider filling the row, its value in a fixed box at the end: nothing on the row moves
+/// or resizes while it is dragged, and it never runs past the panel edge.
+pub fn slider(
+    ui: &mut egui::Ui,
+    value: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    step: f64,
+    fmt: impl Fn(f64) -> String,
+) -> bool {
+    let (lo, hi) = (*range.start(), *range.end());
+    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+    let value_w = 54.0;
+    let track = Rect::from_min_max(row.min, Pos2::new(row.right() - value_w - 6.0, row.bottom()));
+    let mut t = ((*value - lo) / (hi - lo)).clamp(0.0, 1.0);
+    let mut changed = false;
+    if rail(ui, track, &mut t) {
+        let mut v = lo + t * (hi - lo);
+        if step > 0.0 {
+            v = (v / step).round() * step;
+        }
+        if (v - *value).abs() > 1e-12 {
+            *value = v.clamp(lo, hi);
+            changed = true;
+        }
+    }
+    let vr = Rect::from_min_max(Pos2::new(row.right() - value_w, row.top()), row.max);
+    ui.painter().rect_filled(vr, CornerRadius::same(theme::RADIUS), theme::BG_FIELD);
+    ui.painter().text(vr.center(), Align2::CENTER_CENTER, fmt(*value), FontId::monospace(12.0), TEXT);
+    changed
+}
+
+/// Magnitude: a number field with unit (fixed width) plus a logarithmic slider over
+/// [lo, hi] that takes the rest of the row.
 pub fn magnitude(ui: &mut egui::Ui, value: &mut f64, unit_label: &str, lo: f64, hi: f64) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
-        let speed = (*value * 0.01).max(lo * 0.1);
+    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+    let field_w = 104.0f32.min(row.width() * 0.5);
+    let field = Rect::from_min_size(row.min, Vec2::new(field_w, row.height()));
+    let speed = (*value * 0.01).max(lo * 0.1);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(field), |ui| {
         changed |= ui
-            .add(
+            .add_sized(
+                field.size(),
                 egui::DragValue::new(value)
                     .range(0.0..=hi * 100.0)
                     .speed(speed)
@@ -125,17 +171,16 @@ pub fn magnitude(ui: &mut egui::Ui, value: &mut f64, unit_label: &str, lo: f64, 
                     .max_decimals(3),
             )
             .changed();
-        let mut t = ((value.max(lo) / lo).ln() / (hi / lo).ln()).clamp(0.0, 1.0);
-        let w = ui.available_width().max(60.0);
-        ui.spacing_mut().slider_width = w - 8.0;
-        if ui.add(egui::Slider::new(&mut t, 0.0..=1.0).show_value(false)).changed() {
-            let v = lo * (hi / lo).powf(t);
-            // Round to two significant digits so slider values read cleanly.
-            let mag = 10f64.powf(v.log10().floor() - 1.0);
-            *value = (v / mag).round() * mag;
-            changed = true;
-        }
     });
+    let track = Rect::from_min_max(Pos2::new(field.right() + 8.0, row.top()), row.max);
+    let mut t = ((value.max(lo) / lo).ln() / (hi / lo).ln()).clamp(0.0, 1.0);
+    if track.width() > 30.0 && rail(ui, track, &mut t) {
+        let v = lo * (hi / lo).powf(t);
+        // Round to two significant digits so slider values read cleanly.
+        let mag = 10f64.powf(v.log10().floor() - 1.0);
+        *value = (v / mag).round() * mag;
+        changed = true;
+    }
     changed
 }
 

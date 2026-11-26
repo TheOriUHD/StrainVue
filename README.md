@@ -47,9 +47,14 @@ cargo build --release
 
 ### Using the desktop app
 
-- **One workspace, two modes.** Simple shows the everyday choices; Advanced adds the analysis type (vibration, buckling, thermal), mesh and solver settings, more support and load kinds, and the full results tools. Switch at the top.
-- **Click a face** on the part. Choices appear next to it and on the right: hold it (Fixed, Screw for holes, Rests on) or load it (Weight in kg, Force, Pressure). Shift-click selects more faces. Everything you set applies at once, with labels and arrows on the part.
-- **Solve** answers with a verdict: how much of the strength is used, and at how many times your loads the first damage happens. **Breaking test** raises all loads together, live, until the part fails.
+- **Projects.** The home screen starts a new project, imports a part (a new project around it) or opens a recent one. A project is one `.strainview` file holding the part itself, its placement, the material, supports, loads, settings and the meshed part, so it reopens instantly and never depends on the original CAD file. Save with ⌘S; exports are named after the project ("bracket - breaking test.png").
+- **Tools** down the left edge, one at a time:
+  - **Place** (P): turn the part the way it is used. Lay a face flat on the floor with one click, turn 90° about any axis, or (Advanced) type a position and angles. Re-align any time; supports and loads stay on their faces.
+  - **Setup** (S): click faces on the part to select them (click again to drop one); a bar at the bottom of the view offers hold it (Fixed, Screw for holes, Rests on) or load it (Weight in kg, Force, Pressure). Material and process sit in the panel on the left.
+  - **Measure** (M): distances between two points, part size and mass, hole diameters and face areas.
+  - **Check** (C): one solve with a verdict: how much of the strength is used, and at how many times your loads the first damage happens.
+  - **Break** (B): the breaking test. All loads rise together, live, until the part breaks; a timeline along the bottom of the view scrubs through it.
+- **Simple and Advanced.** Simple shows the everyday choices; Advanced adds the analysis type (vibration, buckling, thermal), mesh and solver settings, more support and load kinds, and the full results tools.
 - The UI is covered by end-to-end tests that click the real app (`cargo test -p sv-app --test ui_flows`); set `STRAINVUE_SHOTS=<dir>` to save screenshots of each step.
 
 ### Requirements
@@ -91,7 +96,7 @@ The examples in `examples/` show:
 
 ## Study files
 
-A study is a TOML file. The desktop app saves the same format.
+A study is a TOML file. The desktop app saves projects (`.strainview`): the same TOML plus the part file and its mesh in one file. Every command below takes either.
 
 ```toml
 [study]
@@ -101,6 +106,10 @@ analysis = "static"          # static | modal | buckling | thermal
 [geometry]
 type = "file"                # or "box" / "tube" for generated shapes
 path = "bracket.step"        # STEP, IGES, BREP, STL or Gmsh .msh
+
+[placement]                  # optional: how the part sits (the app's Place tool)
+rotation = [0.0, 0.0, 0.0, 1.0]  # unit quaternion x, y, z, w
+offset = [0.0, 0.0, 0.0]     # mm, applied after the rotation
 
 [mesh]
 size = 1.5                   # max element size in mm (0 = automatic)
