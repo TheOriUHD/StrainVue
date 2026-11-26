@@ -276,6 +276,7 @@ impl App {
             view_rect: None,
         };
         crate::theme::apply(&cc.egui_ctx);
+        crate::open_files::set_wake(&cc.egui_ctx);
         match initial {
             Some(p) => app.open_path(&p, &cc.egui_ctx),
             None => {

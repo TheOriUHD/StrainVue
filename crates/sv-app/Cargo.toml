@@ -25,6 +25,11 @@ eframe = { version = "0.37", default-features = false, features = ["wgpu", "defa
 rfd = "0.18"
 glam = "0.34"
 
+# Opening project files from Finder (Apple "open documents" events).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObject", "NSNotification", "NSString", "NSURL"] }
+
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["eframe", "wgpu", "snapshot"] }
 

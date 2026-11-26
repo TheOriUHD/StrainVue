@@ -1204,6 +1204,8 @@ impl eframe::App for App {
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect()
         });
+        // Files opened from Finder, the Dock or "Open With" arrive like drops.
+        let dropped: Vec<PathBuf> = crate::open_files::take().into_iter().chain(dropped).collect();
         if let Some(p) = dropped.first() {
             let is_part = !sv_core::project::is_project(p)
                 && !p.to_string_lossy().to_ascii_lowercase().ends_with(".toml");
