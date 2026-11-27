@@ -1,9 +1,11 @@
 //! Application state and logic. Layout and drawing live in `app/ui.rs`.
 
 mod breaking;
+mod engine;
 mod material;
 mod project;
 mod setup;
+mod splash;
 mod tools;
 mod ui;
 mod widgets;
@@ -79,7 +81,7 @@ pub struct App {
     camera: Camera,
 
     study: Study,
-    /// The project file, once saved (a `.strainview`); `None` for a new project or an
+    /// The project file, once saved (a `.strainvue`); `None` for a new project or an
     /// example study.
     project_path: Option<PathBuf>,
     project_name: String,
@@ -149,7 +151,19 @@ pub struct App {
     mode: Mode,
     display: Display,
     ramp: breaking::RampState,
+    /// Background solver that keeps the breaking test's system ready.
+    engine: engine::Engine,
+    /// Bumped whenever the placed mesh changes (keys the engine and the cache).
+    mesh_gen: u64,
+    /// Finished breaking tests, oldest first.
+    ramp_cache: Vec<((u64, u64, u64), breaking::CachedRamp)>,
+    /// Setup last seen and since when (warm-up starts once it has settled).
+    warm_seen: Option<((u64, u64, u64), std::time::Instant)>,
     recent: Vec<PathBuf>,
+    /// Mesh to carry face picks over from once the re-mesh in progress arrives.
+    remap_from: Option<Arc<Mesh>>,
+    /// Start-up splash, while it shows.
+    splash: Option<splash::Splash>,
     /// Fingerprint of everything the scene annotations depend on.
     scene_key: u64,
     /// Where the viewport was last drawn.
@@ -271,7 +285,13 @@ impl App {
             mode: Mode::Simple,
             display: Display::Setup,
             ramp: Default::default(),
+            engine: Default::default(),
+            mesh_gen: 0,
+            ramp_cache: Vec::new(),
+            warm_seen: None,
             recent: load_recent(),
+            splash: None,
+            remap_from: None,
             scene_key: 0,
             view_rect: None,
         };
@@ -285,6 +305,24 @@ impl App {
             }
         }
         app
+    }
+
+    /// Show the start-up splash (the desktop app; tests start without it).
+    pub fn with_splash(mut self, cc: &eframe::CreationContext<'_>) -> App {
+        self.splash = Some(splash::Splash::new(&cc.egui_ctx, &self.render_state));
+        self
+    }
+
+    /// Keep the splash up until it is clicked (for screenshots).
+    pub fn hold_splash(&mut self) {
+        if let Some(s) = &mut self.splash {
+            s.hold = true;
+        }
+    }
+
+    /// The splash is still showing.
+    pub fn splash_showing(&self) -> bool {
+        self.splash.is_some()
     }
 
     // ---------- jobs ----------
@@ -372,6 +410,22 @@ impl App {
                 self.status =
                     format!("Mesh: {} nodes, {} TET10 elements ({dt:.2} s)", mesh.nodes.len(), mesh.tets.len());
                 self.install_model(mesh, true);
+                // Re-meshed with bodies merged (or split again): faces are numbered anew, so
+                // carry the picks over by position.
+                if let (Some(old), Some(m)) = (self.remap_from.take(), &self.model) {
+                    let new = m.mesh.clone();
+                    let lost = sv_core::remap_face_picks(&mut self.study, &old, &new);
+                    if !lost.is_empty() {
+                        self.status = format!(
+                            "{}; {} picked face{} no longer exist: pick again",
+                            self.status,
+                            lost.len(),
+                            if lost.len() == 1 { "" } else { "s" }
+                        );
+                    }
+                    self.dirty = true;
+                    self.on_study_changed();
+                }
             }
             JobResult::Model(Err(e), _) => {
                 self.error = Some(format!("{e:#}"));
@@ -479,6 +533,7 @@ impl App {
         }
         let holes = sv_core::bolts::find_holes(&mesh);
         self.model = Some(Model { raw: Arc::new(raw), mesh: Arc::new(mesh), surface, holes });
+        self.mesh_gen += 1;
         self.cap_key = None;
         self.scene_key = 0;
         self.update_highlight();
@@ -505,6 +560,73 @@ impl App {
         self.renderer.set_displacement(None);
         self.dirty = true;
         self.on_study_changed();
+    }
+
+    /// Once the setup has been unchanged for a moment, get the breaking test ready in the
+    /// background (silently; errors surface only if the test is actually run).
+    fn warm_tick(&mut self, ctx: &egui::Context) {
+        let Some(model) = &self.model else { return };
+        let ready = self.in_project
+            && !self.study.constraints.is_empty()
+            && self.study.loads.iter().any(|l| !matches!(l, Load::Gravity { .. }))
+            && !self.ramp.running();
+        if !ready {
+            return;
+        }
+        let job = engine::Job { generation: self.mesh_gen, mesh: model.mesh.clone(), study: self.study.clone() };
+        let key = job.key();
+        let now = std::time::Instant::now();
+        match self.warm_seen {
+            Some((k, since)) if k == key => {
+                let settle = std::time::Duration::from_millis(400);
+                if now.duration_since(since) >= settle {
+                    self.engine.warm(job);
+                } else {
+                    ctx.request_repaint_after(settle - now.duration_since(since));
+                }
+            }
+            _ => {
+                self.warm_seen = Some((key, now));
+                ctx.request_repaint_after(std::time::Duration::from_millis(400));
+            }
+        }
+    }
+
+    /// Under a "separate bodies" error: offer to merge them.
+    pub(super) fn merge_offer(&mut self, ui: &mut egui::Ui, err: &str) {
+        if !err.contains("separate bodies")
+            || self.study.mesh.merge_gap > 0.0
+            || !matches!(self.study.geometry, Geometry::File { .. })
+        {
+            return;
+        }
+        ui.add_space(8.0);
+        if crate::theme::primary_button(ui, "Merge touching bodies", !self.busy()).clicked() {
+            self.set_merge(true, ui.ctx());
+        }
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "Fuses the parts where they sit within 0.2 mm of each other and meshes them as one, \
+                     like a single printed piece. Supports and loads stay on their faces.",
+                )
+                .size(12.0)
+                .color(crate::theme::TEXT_DIM),
+            )
+            .wrap(),
+        );
+    }
+
+    /// Merge (or separate again) the part's bodies: re-mesh, keeping the face picks.
+    pub(super) fn set_merge(&mut self, on: bool, ctx: &egui::Context) {
+        self.study.mesh.merge_gap = if on { 0.2 } else { 0.0 };
+        self.remap_from = self.model.as_ref().map(|m| m.mesh.clone());
+        self.error = None;
+        self.ramp.reset();
+        self.ramp.error = None;
+        self.dirty = true;
+        self.rebuild_model(ctx);
     }
 
     // ---------- results & display ----------
@@ -1026,7 +1148,6 @@ impl App {
     pub fn export_name(&self) -> String {
         self.export_stem()
     }
-
 }
 
 fn recent_file() -> Option<PathBuf> {

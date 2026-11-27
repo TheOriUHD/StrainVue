@@ -1,4 +1,4 @@
-//! Projects: new, open, import a part, save (`.strainview`), export, and the home screen.
+//! Projects: new, open, import a part, save (`.strainvue`), export, and the home screen.
 
 use super::*;
 use crate::theme::{self, BORDER, TEXT, TEXT_DIM, TEXT_FAINT};
@@ -74,7 +74,7 @@ impl App {
             Pending::Open(Some(p)) => self.open_path(&p, ctx),
             Pending::Open(None) => {
                 if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("StrainVue project", &[proj::EXTENSION, "toml"])
+                    .add_filter("StrainVue project", &[proj::EXTENSION, proj::LEGACY_EXTENSION, "toml"])
                     .add_filter("Part to import", &PART_EXTS)
                     .pick_file()
                 {
@@ -415,7 +415,7 @@ impl App {
         if big(&mut left, "Import part…", "STEP, IGES, STL: a new project around it", false).clicked() {
             self.import_dialog(&ctx);
         }
-        if big(&mut left, "Open project…", ".strainview files", false).clicked() {
+        if big(&mut left, "Open project…", ".strainvue files", false).clicked() {
             self.run_pending(Pending::Open(None), &ctx);
         }
         left.add_space(6.0);

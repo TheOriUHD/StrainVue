@@ -11,6 +11,7 @@ pub mod buckling;
 pub mod error;
 pub mod material;
 pub mod modal;
+pub mod monitor;
 pub mod solver;
 pub mod sparse;
 pub mod system;

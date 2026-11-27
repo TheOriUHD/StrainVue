@@ -92,7 +92,7 @@ fn bracket_screw_weight_solve_and_break() {
     let (lo, _) = h.state().part_bounds().unwrap();
     assert!(lo[2].abs() < 1e-9, "imported parts rest on the floor: {lo:?}");
     shot(&mut h, "01_opened");
-    click_label(&mut h, "Next: set it up");
+    click_label(&mut h, "Setup");
     assert_eq!(h.state().tool(), Tool::Setup);
     let holes = h.state().holes();
     let wall = holes.iter().find(|x| x.1[0].abs() > 0.9).expect("wall hole along x").0.clone();
@@ -250,8 +250,8 @@ fn advanced_print_force_and_vibration() {
 #[test]
 fn side_panel_width_is_stable_under_hover() {
     fn width(h: &Harness<'static, App>) -> f32 {
-        // The part's "Replace…" button sits at the setup panel's right edge.
-        h.get_by_label("Replace…").rect().right()
+        // The Supports "+ Add" button sits at the setup panel's right edge.
+        h.get_all_by_label("+ Add").next().expect("+ Add").rect().right()
     }
     fn sweep(h: &mut Harness<'static, App>, what: &str) {
         let start = width(h);
@@ -278,14 +278,15 @@ fn side_panel_width_is_stable_under_hover() {
     click_label(&mut h, "Advanced");
     settle(&mut h);
     sweep(&mut h, "advanced");
-    let face = h.state().regions().into_iter().find(|r| h.state().screen_point_of(r).is_some()).expect("a visible face");
+    let face =
+        h.state().regions().into_iter().find(|r| h.state().screen_point_of(r).is_some()).expect("a visible face");
     click_region(&mut h, &face);
     sweep(&mut h, "face selected");
     shot(&mut h, "20_panel_after_hover");
 }
 
 /// A project from scratch: new, import, lay a face flat, turn it, hold and load it,
-/// save as .strainview, reopen without meshing again.
+/// save as .strainvue, reopen without meshing again.
 #[test]
 fn project_import_place_save_reopen() {
     let mut h = app_at(None, 1.0);
@@ -322,7 +323,7 @@ fn project_import_place_save_reopen() {
     let _ = (before, after);
 
     // Hold one hole, hang a weight on the other.
-    click_label(&mut h, "Next: set it up");
+    click_label(&mut h, "Setup");
     let holes = h.state().holes();
     click_region(&mut h, &holes[0].0[0]);
     click_label(&mut h, "Screw");
@@ -335,7 +336,7 @@ fn project_import_place_save_reopen() {
     // Save, then open the file in a fresh app: everything is back, no meshing needed.
     let dir = std::env::temp_dir().join(format!("sv-ui-project-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("Shelf bracket.strainview");
+    let file = dir.join("Shelf bracket.strainvue");
     h.state_mut().save_to(&file);
     assert!(!h.state().is_dirty());
     assert_eq!(h.state().project_name(), "Shelf bracket");
@@ -353,4 +354,33 @@ fn project_import_place_save_reopen() {
     settle(&mut h2);
     assert!(h2.state().breaking_result().is_some());
     shot(&mut h2, "26_reopened_breaking");
+}
+
+/// The start-up splash: logo, name, loading bar and the live demo; a click skips it.
+#[test]
+fn splash_shows_the_demo_then_gets_out_of_the_way() {
+    let mut h = Harness::builder()
+        .with_size([1400.0, 900.0])
+        .with_max_steps(10_000)
+        .wgpu()
+        .build_eframe(|cc| App::new(cc, None).with_splash(cc));
+    h.state_mut().hold_splash();
+    // While it loads, then once the demo has run to the break.
+    shot(&mut h, "splash_loading");
+    let t = std::time::Instant::now();
+    while t.elapsed().as_secs_f32() < 3.0 {
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    assert!(h.state().splash_showing());
+    shot(&mut h, "splash_demo");
+    click_at(&mut h, Pos2::new(700.0, 450.0), Modifiers::NONE);
+    let t = std::time::Instant::now();
+    while h.state().splash_showing() {
+        h.step();
+        assert!(t.elapsed().as_secs_f32() < 5.0, "splash did not close on click");
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    h.step();
+    h.get_by_label("New project");
 }

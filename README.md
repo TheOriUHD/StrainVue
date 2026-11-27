@@ -47,7 +47,7 @@ cargo build --release
 
 ### Using the desktop app
 
-- **Projects.** The home screen starts a new project, imports a part (a new project around it) or opens a recent one. A project is one `.strainview` file holding the part itself, its placement, the material, supports, loads, settings and the meshed part, so it reopens instantly and never depends on the original CAD file. On macOS, double-clicking a `.strainview` file in Finder opens it in StrainVue. Save with ⌘S; exports are named after the project ("bracket - breaking test.png").
+- **Projects.** The home screen starts a new project, imports a part (a new project around it) or opens a recent one. A project is one `.strainvue` file holding the part itself, its placement, the material, supports, loads, settings and the meshed part, so it reopens instantly and never depends on the original CAD file. On macOS, double-clicking a `.strainvue` file (or an older `.strainview` one) in Finder opens it in StrainVue. Save with ⌘S; exports are named after the project ("bracket - breaking test.png").
 - **Tools** down the left edge, one at a time:
   - **Place** (P): turn the part the way it is used. Lay a face flat on the floor with one click, turn 90° about any axis, or (Advanced) type a position and angles. Re-align any time; supports and loads stay on their faces.
   - **Setup** (S): click faces on the part to select them (click again to drop one); a bar at the bottom of the view offers hold it (Fixed, Screw for holes, Rests on) or load it (Weight in kg, Force, Pressure). Material and process sit in the panel on the left.
@@ -96,7 +96,7 @@ The examples in `examples/` show:
 
 ## Study files
 
-A study is a TOML file. The desktop app saves projects (`.strainview`): the same TOML plus the part file and its mesh in one file. Every command below takes either.
+A study is a TOML file. The desktop app saves projects (`.strainvue`): the same TOML plus the part file and its mesh in one file. Every command below takes either.
 
 ```toml
 [study]

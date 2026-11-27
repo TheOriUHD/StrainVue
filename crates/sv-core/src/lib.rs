@@ -6,6 +6,7 @@ pub mod bolts;
 pub mod contact;
 pub mod loadtest;
 pub mod materials;
+pub mod mesh_cache;
 pub mod orient;
 pub mod process;
 pub mod project;
@@ -113,23 +114,169 @@ fn build_raw_mesh(study: &Study, base: &Path) -> Result<Mesh> {
         }
         Geometry::File { path } => {
             let p = if path.is_absolute() { path.clone() } else { base.join(path) };
-            load_geometry(&p, study.mesh.size).with_context(|| format!("loading geometry {}", p.display()))
+            load_geometry_merged(&p, study.mesh.size, study.mesh.merge_gap).with_context(|| format!("loading geometry {}", p.display()))
         }
     }
 }
 
 /// Load a mesh file directly, or mesh a CAD/STL file with the sv-geom worker.
 pub fn load_geometry(path: &Path, size: f64) -> Result<Mesh> {
+    load_geometry_merged(path, size, 0.0)
+}
+
+/// [`load_geometry`], fusing separate solids that are at most `merge_gap` apart (0 = off).
+pub fn load_geometry_merged(path: &Path, size: f64, merge_gap: f64) -> Result<Mesh> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
         "msh" => sv_mesh::msh::read(path).map_err(|e| anyhow::anyhow!("{e}")),
         "step" | "stp" | "iges" | "igs" | "brep" | "stl" => {
-            sv_geom::mesh_file(path, &sv_geom::MeshOptions { size, ..Default::default() })
+            // Same file, same size: reuse the mesh from the last import.
+            let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            if let Some(m) = mesh_cache::get(&bytes, size, merge_gap) {
+                return Ok(m);
+            }
+            let mut m = sv_geom::mesh_file(path, &sv_geom::MeshOptions { size, merge_gap, ..Default::default() })?;
+            straighten_inverted(&mut m);
+            mesh_cache::put(&bytes, size, merge_gap, &m);
+            Ok(m)
         }
         _ => {
             bail!("unsupported geometry file type '.{ext}' (use .step, .iges, .brep, .stl or .msh)")
         }
     }
+}
+
+/// Carry face picks (`face:<id>` groups in supports and loads) over to a new mesh of the
+/// same part whose faces are numbered differently (re-meshed with bodies merged, or a
+/// re-exported file). A new face takes over a pick when it lies on the picked faces, or
+/// the picked faces lie on it (a face that grew because bodies fused). Returns the picks
+/// that found no new face.
+pub fn remap_face_picks(study: &mut Study, old: &Mesh, new: &Mesh) -> Vec<String> {
+    use std::collections::HashMap;
+    // (centroid, unit normal, edge length) per face of a group.
+    type Faces = Vec<([f64; 3], [f64; 3], f64)>;
+    let faces = |m: &Mesh, name: &str| -> Faces {
+        let Some(g) = m.groups.iter().find(|g| g.name == name) else { return Vec::new() };
+        g.faces
+            .iter()
+            .map(|f| {
+                let p = f.map(|v| m.nodes[v as usize]);
+                let u = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
+                let v = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
+                let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+                let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-300);
+                let c = [0, 1, 2].map(|k| (p[0][k] + p[1][k] + p[2][k]) / 3.0);
+                let e = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+                (c, n.map(|x| x / l), e)
+            })
+            .collect()
+    };
+    // Share of `a`'s faces that sit on `b` (a face of b close by, facing the same way).
+    let on = |a: &Faces, b: &Faces, tol: f64| -> f64 {
+        if a.is_empty() || b.is_empty() {
+            return 0.0;
+        }
+        let hit = a
+            .iter()
+            .filter(|(c, n, _)| {
+                b.iter().any(|(c2, n2, _)| {
+                    let d = (0..3).map(|k| (c[k] - c2[k]).powi(2)).sum::<f64>();
+                    d < tol * tol && n[0] * n2[0] + n[1] * n2[1] + n[2] * n2[2] > 0.9
+                })
+            })
+            .count();
+        hit as f64 / a.len() as f64
+    };
+    let new_groups: Vec<(String, Faces)> = new.groups.iter().map(|g| (g.name.clone(), faces(new, &g.name))).collect();
+    let mut map: HashMap<String, Option<Vec<String>>> = HashMap::new();
+    let mut resolve = |name: &str| -> Option<Vec<String>> {
+        map.entry(name.to_string())
+            .or_insert_with(|| {
+                let o = faces(old, name);
+                if o.is_empty() {
+                    return None;
+                }
+                let h = o.iter().map(|f| f.2).sum::<f64>() / o.len() as f64;
+                let tol = 1.5 * h;
+                let hits: Vec<String> = new_groups
+                    .iter()
+                    .filter(|(_, g)| on(g, &o, tol) > 0.8 || on(&o, g, tol) > 0.8)
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                (!hits.is_empty()).then_some(hits)
+            })
+            .clone()
+    };
+    let mut lost = Vec::new();
+    let mut fix = |sel: &mut study::Selector, lost: &mut Vec<String>| {
+        let names = match sel {
+            study::Selector::Group(g) => vec![g.clone()],
+            study::Selector::Groups(v) => v.clone(),
+            _ => return,
+        };
+        let mut out: Vec<String> = Vec::new();
+        for n in &names {
+            match resolve(n) {
+                Some(v) => out.extend(v),
+                None => lost.push(n.clone()),
+            }
+        }
+        out.sort();
+        out.dedup();
+        *sel = study::Selector::Groups(out);
+    };
+    for c in &mut study.constraints {
+        fix(c.selector_mut(), &mut lost);
+    }
+    for l in &mut study.loads {
+        if let Some(sel) = l.selector_mut() {
+            fix(sel, &mut lost);
+        }
+    }
+    lost
+}
+
+/// Gmsh's curved (second-order) elements sometimes fold over at thin features: the
+/// mid-edge nodes are pulled onto the curved surface so far that the element turns
+/// inside out somewhere, and the solve stops with "element is inverted". Straighten the
+/// edges of just those elements (mid-edge nodes back to the edge midpoints), which is
+/// always valid while the straight tetrahedron is, at the cost of a hair of curvature
+/// there. Returns how many elements were straightened.
+pub fn straighten_inverted(mesh: &mut Mesh) -> usize {
+    let pts: Vec<[f64; 3]> = sv_fem::tet10::GAUSS4.iter().map(|g| g.0).chain(sv_fem::tet10::NODE_NATURAL).collect();
+    let mut fixed = 0;
+    for _ in 0..4 {
+        let mut changed = 0;
+        for e in 0..mesh.tets.len() {
+            let x = mesh.element_coords(e);
+            // Straight-sided Jacobian (6 × volume) as the reference scale.
+            let d = |a: usize| [x[a][0] - x[0][0], x[a][1] - x[0][1], x[a][2] - x[0][2]];
+            let (a, b, c) = (d(1), d(2), d(3));
+            let lin = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+                + a[2] * (b[0] * c[1] - b[1] * c[0]);
+            if lin <= 0.0 {
+                continue; // a flat or inverted straight tet cannot be fixed here
+            }
+            let bad = pts.iter().any(|&p| sv_fem::tet10::gradients(&x, p).1 < 0.05 * lin);
+            if !bad {
+                continue;
+            }
+            let t = mesh.tets[e];
+            for (k, (i, j)) in sv_mesh::TET10_EDGES.iter().enumerate() {
+                let (pi, pj) = (mesh.nodes[t[*i] as usize], mesh.nodes[t[*j] as usize]);
+                mesh.nodes[t[4 + k] as usize] = [0.5 * (pi[0] + pj[0]), 0.5 * (pi[1] + pj[1]), 0.5 * (pi[2] + pj[2])];
+            }
+            changed += 1;
+        }
+        fixed += changed;
+        if std::env::var_os("STRAINVUE_DEBUG").is_some() {
+            eprintln!("straighten: pass straightened {changed} elements");
+        }
+        if changed == 0 {
+            break;
+        }
+    }
+    fixed
 }
 
 /// Merge coincident nodes (e.g. the seam of a closed mapped mesh).
@@ -326,6 +473,7 @@ pub fn prepare(study: &Study, mesh: Mesh) -> Result<Prepared> {
     {
         bail!("the study has no constraints; add at least one so the part cannot float away");
     }
+    check_every_body_held(&mesh, &constraint_dofs)?;
 
     let mut load = vec![0.0; ndof];
     let mut applied = Vec::new();
@@ -391,6 +539,74 @@ pub fn prepare(study: &Study, mesh: Mesh) -> Result<Prepared> {
         applied.push((label, r));
     }
     Ok(Prepared { mesh, material, dirichlet, load, constraint_dofs, applied, bolts: bolt_list, warnings })
+}
+
+/// Separate solids in one mesh (an assembly exported as several bodies) share no nodes,
+/// so each must be held by a support of its own; a free body makes the system singular
+/// and the solver would grind to its iteration limit on garbage. Contact between
+/// separate bodies is not modelled, so say so up front instead.
+fn check_every_body_held(mesh: &Mesh, constraint_dofs: &[(String, Vec<usize>)]) -> Result<()> {
+    let n = mesh.nodes.len();
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    fn find(p: &mut [u32], mut a: u32) -> u32 {
+        while p[a as usize] != a {
+            p[a as usize] = p[p[a as usize] as usize];
+            a = p[a as usize];
+        }
+        a
+    }
+    for t in &mesh.tets {
+        let r0 = find(&mut parent, t[0]);
+        for &v in &t[1..] {
+            let r = find(&mut parent, v);
+            if r != r0 {
+                parent[r as usize] = r0;
+            }
+        }
+    }
+    let used: Vec<bool> = {
+        let mut u = vec![false; n];
+        mesh.tets.iter().flatten().for_each(|&v| u[v as usize] = true);
+        u
+    };
+    let mut held = std::collections::HashSet::new();
+    for (_, dofs) in constraint_dofs {
+        for d in dofs {
+            held.insert(find(&mut parent, (d / 3) as u32));
+        }
+    }
+    // Free bodies: (root, node count, centre).
+    let mut free: std::collections::HashMap<u32, (usize, [f64; 3])> = Default::default();
+    let mut bodies = std::collections::HashSet::new();
+    for v in 0..n {
+        if !used[v] {
+            continue;
+        }
+        let r = find(&mut parent, v as u32);
+        bodies.insert(r);
+        if !held.contains(&r) {
+            let e = free.entry(r).or_insert((0, [0.0; 3]));
+            e.0 += 1;
+            for k in 0..3 {
+                e.1[k] += mesh.nodes[v][k];
+            }
+        }
+    }
+    if free.is_empty() {
+        return Ok(());
+    }
+    let mut list: Vec<_> = free.values().map(|(c, s)| (*c, s.map(|x| x / *c as f64))).collect();
+    list.sort_by_key(|b| std::cmp::Reverse(b.0));
+    let at: Vec<String> = list.iter().map(|(_, c)| format!("({:.0}, {:.0}, {:.0}) mm", c[0], c[1], c[2])).collect();
+    bail!(
+        "the part is {} separate bodies and {} of them {} not held by any support (around {}). \
+         Separate bodies do not touch in the simulation, even where they sit against each other: \
+         merge the bodies where they meet (Merge touching bodies), or add a support on each body",
+        bodies.len(),
+        list.len(),
+        if list.len() == 1 { "is" } else { "are" },
+        at.join(", ")
+    )
 }
 
 fn frictionless_axis(mesh: &Mesh, faces: &[BoundaryFace]) -> Result<usize> {

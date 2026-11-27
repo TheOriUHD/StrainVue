@@ -216,28 +216,35 @@ pub fn parse(text: &str) -> Result<Mesh, MshError> {
     Ok(mesh)
 }
 
-/// Gmsh and VTK differ in TET10 mid-edge order; assign mid nodes by geometry.
+/// Gmsh TET10 mid-edge nodes 4..10 lie on these corner pairs (Gmsh's fixed node order).
+const GMSH_TET10_EDGES: [(usize, usize); 6] = [(0, 1), (1, 2), (2, 0), (3, 0), (3, 2), (3, 1)];
+
+/// Gmsh and VTK differ in TET10 mid-edge order: map each mid node through Gmsh's fixed
+/// edge order (topology, not geometry: on a strongly curved element a mid node can sit
+/// closer to another edge's midpoint, and matching by distance then scrambles the
+/// element so it looks inverted). Corners are swapped first if needed so the element is
+/// positively oriented.
 fn reorder_tet10(nodes: &[Point], t: &[u32]) -> Result<[u32; 10], MshError> {
-    let mut c = [t[0], t[1], t[2], t[3]];
-    let p = c.map(|v| nodes[v as usize]);
+    if t.len() < 10 {
+        return Err(MshError("degenerate TET10".into()));
+    }
+    // Which original corner each output corner is.
+    let mut corner = [0usize, 1, 2, 3];
+    let p = [t[0], t[1], t[2], t[3]].map(|v| nodes[v as usize]);
     if tet_volume6(p[0], p[1], p[2], p[3]) < 0.0 {
-        c.swap(1, 2);
+        corner.swap(1, 2);
     }
     let mut out = [0u32; 10];
-    out[..4].copy_from_slice(&c);
-    let mut used = [false; 6];
+    for k in 0..4 {
+        out[k] = t[corner[k]];
+    }
     for (k, &(a, b)) in TET10_EDGES.iter().enumerate() {
-        let (pa, pb) = (nodes[c[a] as usize], nodes[c[b] as usize]);
-        let mid = [0, 1, 2].map(|i| 0.5 * (pa[i] + pb[i]));
-        let best = (0..6)
-            .filter(|&j| !used[j])
-            .min_by(|&i, &j| {
-                let d = |m: usize| (0..3).map(|x| (nodes[t[4 + m] as usize][x] - mid[x]).powi(2)).sum::<f64>();
-                d(i).total_cmp(&d(j))
-            })
+        let (ia, ib) = (corner[a], corner[b]);
+        let g = GMSH_TET10_EDGES
+            .iter()
+            .position(|&(x, y)| (x == ia && y == ib) || (x == ib && y == ia))
             .ok_or_else(|| MshError("degenerate TET10".into()))?;
-        used[best] = true;
-        out[4 + k] = t[4 + best];
+        out[4 + k] = t[4 + g];
     }
     Ok(out)
 }
@@ -330,5 +337,23 @@ $EndElements
         let bf = m.boundary_faces();
         let base = &m.groups[1];
         assert_eq!(bf.iter().filter(|f| base.faces.contains(&f.key())).count(), 1);
+    }
+
+    #[test]
+    fn curved_tet10_mid_nodes_follow_gmsh_order_not_distance() {
+        // Unit tet in Gmsh order with the mid node of edge (0,1) bowed far out, towards
+        // the midpoint of edge (0,3). Matching by distance assigned it to the wrong edge
+        // and made valid curved elements look inverted.
+        let mut nodes = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let gmsh_edges = [(0, 1), (1, 2), (2, 0), (3, 0), (3, 2), (3, 1)];
+        for (a, b) in gmsh_edges {
+            let (pa, pb): ([f64; 3], [f64; 3]) = (nodes[a], nodes[b]);
+            nodes.push([0, 1, 2].map(|k| 0.5 * (pa[k] + pb[k])));
+        }
+        nodes[4] = [0.3, 0.0, 0.42]; // closer to mid(0,3) = (0, 0, 0.5) than to mid(0,1)
+        let t: Vec<u32> = (0..10).collect();
+        let out = reorder_tet10(&nodes, &t).unwrap();
+        // VTK order: 4:(0,1) 5:(1,2) 6:(2,0) 7:(0,3) 8:(1,3) 9:(2,3).
+        assert_eq!(out, [0, 1, 2, 3, 4, 5, 6, 7, 9, 8]);
     }
 }

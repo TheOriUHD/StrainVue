@@ -27,7 +27,7 @@ impl Csr {
 
     /// y = A x, parallel over rows.
     pub fn spmv(&self, x: &[f64], y: &mut [f64]) {
-        y.par_iter_mut().enumerate().with_min_len(256).for_each(|(r, yr)| {
+        y.par_iter_mut().enumerate().with_min_len(1024).for_each(|(r, yr)| {
             let (s, e) = (self.row_ptr[r], self.row_ptr[r + 1]);
             let mut acc = 0.0;
             for k in s..e {

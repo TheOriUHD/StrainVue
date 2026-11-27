@@ -294,6 +294,9 @@ pub fn lobpcg(
         lambda = vals;
     }
     while it < max_iter {
+        if crate::monitor::cancelled() {
+            break;
+        }
         it += 1;
         // Residuals.
         let r: Block =

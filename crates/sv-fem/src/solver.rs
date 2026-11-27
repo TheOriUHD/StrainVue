@@ -9,7 +9,20 @@ use serde::Serialize;
 
 const CHUNK: usize = 8192;
 
+/// Fewest vector entries per parallel task. Below this, splitting an update across the
+/// thread pool costs more in coordination than the arithmetic (a 12k-DOF solve spent most
+/// of its time waking threads); small vectors run on one thread, large ones still use all.
+pub const PAR_MIN: usize = 16 * 1024;
+
 pub fn dot(a: &[f64], b: &[f64]) -> f64 {
+    if a.len() <= 2 * CHUNK {
+        // Same order as the chunked sum below, so results do not change.
+        return a
+            .chunks(CHUNK)
+            .zip(b.chunks(CHUNK))
+            .map(|(x, y)| x.iter().zip(y).map(|(p, q)| p * q).sum::<f64>())
+            .sum();
+    }
     let parts: Vec<f64> =
         a.par_chunks(CHUNK).zip(b.par_chunks(CHUNK)).map(|(x, y)| x.iter().zip(y).map(|(p, q)| p * q).sum()).collect();
     parts.iter().sum()
@@ -33,7 +46,11 @@ impl Jacobi {
 
 impl Preconditioner for Jacobi {
     fn apply(&mut self, r: &[f64], z: &mut [f64]) {
-        z.par_iter_mut().zip(r).zip(&self.inv_diag).for_each(|((zi, ri), di)| *zi = ri * di);
+        z.par_iter_mut()
+            .zip(r)
+            .zip(&self.inv_diag)
+            .with_min_len(crate::solver::PAR_MIN)
+            .for_each(|((zi, ri), di)| *zi = ri * di);
     }
     fn name(&self) -> &'static str {
         "Jacobi"
@@ -72,7 +89,7 @@ pub fn pcg(a: &Csr, b: &[f64], x: &mut [f64], m: &mut dyn Preconditioner, opt: &
 
     let mut r = vec![0.0; n];
     a.spmv(x, &mut r);
-    r.par_iter_mut().zip(b).for_each(|(ri, bi)| *ri = bi - *ri);
+    r.par_iter_mut().zip(b).with_min_len(crate::solver::PAR_MIN).for_each(|(ri, bi)| *ri = bi - *ri);
 
     let b_norm = dot(b, b).sqrt();
     if b_norm == 0.0 {
@@ -91,17 +108,20 @@ pub fn pcg(a: &Csr, b: &[f64], x: &mut [f64], m: &mut dyn Preconditioner, opt: &
         if rel < opt.rel_tol {
             return SolveStats { method, iterations: it, rel_residual: rel, converged: true, history };
         }
+        if crate::monitor::iteration(rel, opt.rel_tol) {
+            return SolveStats { method, iterations: it, rel_residual: rel, converged: false, history };
+        }
         a.spmv(&p, &mut ap);
         let alpha = rz / dot(&p, &ap);
-        x.par_iter_mut().zip(&p).for_each(|(xi, pi)| *xi += alpha * pi);
-        r.par_iter_mut().zip(&ap).for_each(|(ri, api)| *ri -= alpha * api);
+        x.par_iter_mut().zip(&p).with_min_len(crate::solver::PAR_MIN).for_each(|(xi, pi)| *xi += alpha * pi);
+        r.par_iter_mut().zip(&ap).with_min_len(crate::solver::PAR_MIN).for_each(|(ri, api)| *ri -= alpha * api);
         rel = dot(&r, &r).sqrt() / b_norm;
         history.push(rel);
         m.apply(&r, &mut z);
         let rz_new = dot(&r, &z);
         let beta = rz_new / rz;
         rz = rz_new;
-        p.par_iter_mut().zip(&z).for_each(|(pi, zi)| *pi = zi + beta * *pi);
+        p.par_iter_mut().zip(&z).with_min_len(crate::solver::PAR_MIN).for_each(|(pi, zi)| *pi = zi + beta * *pi);
     }
     let converged = rel < opt.rel_tol;
     SolveStats { method, iterations: opt.max_iter, rel_residual: rel, converged, history }
@@ -115,7 +135,7 @@ pub fn pcg_flexible(a: &Csr, b: &[f64], x: &mut [f64], m: &mut dyn Preconditione
     let mut history = Vec::new();
     let mut r = vec![0.0; n];
     a.spmv(x, &mut r);
-    r.par_iter_mut().zip(b).for_each(|(ri, bi)| *ri = bi - *ri);
+    r.par_iter_mut().zip(b).with_min_len(crate::solver::PAR_MIN).for_each(|(ri, bi)| *ri = bi - *ri);
     let b_norm = dot(b, b).sqrt();
     if b_norm == 0.0 {
         x.fill(0.0);
@@ -132,18 +152,21 @@ pub fn pcg_flexible(a: &Csr, b: &[f64], x: &mut [f64], m: &mut dyn Preconditione
         if rel < opt.rel_tol {
             return SolveStats { method, iterations: it, rel_residual: rel, converged: true, history };
         }
+        if crate::monitor::iteration(rel, opt.rel_tol) {
+            return SolveStats { method, iterations: it, rel_residual: rel, converged: false, history };
+        }
         a.spmv(&p, &mut ap);
         let alpha = rz / dot(&p, &ap);
-        x.par_iter_mut().zip(&p).for_each(|(xi, pi)| *xi += alpha * pi);
+        x.par_iter_mut().zip(&p).with_min_len(crate::solver::PAR_MIN).for_each(|(xi, pi)| *xi += alpha * pi);
         r_old.copy_from_slice(&r);
-        r.par_iter_mut().zip(&ap).for_each(|(ri, api)| *ri -= alpha * api);
+        r.par_iter_mut().zip(&ap).with_min_len(crate::solver::PAR_MIN).for_each(|(ri, api)| *ri -= alpha * api);
         rel = dot(&r, &r).sqrt() / b_norm;
         history.push(rel);
         m.apply(&r, &mut z);
         let rz_new = dot(&r, &z);
         let beta = ((rz_new - dot(&r_old, &z)) / rz).max(0.0);
         rz = rz_new;
-        p.par_iter_mut().zip(&z).for_each(|(pi, zi)| *pi = zi + beta * *pi);
+        p.par_iter_mut().zip(&z).with_min_len(crate::solver::PAR_MIN).for_each(|(pi, zi)| *pi = zi + beta * *pi);
     }
     let converged = rel < opt.rel_tol;
     SolveStats { method, iterations: opt.max_iter, rel_residual: rel, converged, history }

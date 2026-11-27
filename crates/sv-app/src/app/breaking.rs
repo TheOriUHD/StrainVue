@@ -11,8 +11,20 @@ use sv_core::process::FailureMode;
 pub(super) enum RampMsg {
     Step(Box<Step>),
     Done(Result<Box<TestResult>, String>),
-    Buckling(Option<f64>),
+    /// Buckling factor, and whether the test ran to the end (not stopped).
+    Buckling(Option<f64>, bool),
 }
+
+/// A finished test, kept so running the same test again shows it at once.
+#[derive(Clone)]
+pub(super) struct CachedRamp {
+    steps: Vec<Step>,
+    result: TestResult,
+    buckling: Option<f64>,
+}
+
+/// Finished tests kept in memory (each holds every step's field: tens of MB at most).
+const RAMP_CACHE: usize = 4;
 
 #[derive(Default)]
 pub(super) struct RampState {
@@ -30,12 +42,23 @@ pub(super) struct RampState {
     /// Buckling factor (computed after the ramp).
     pub buckling: Option<f64>,
     pub buckling_done: bool,
+    /// Progress and Stop for the running test.
+    pub monitor: Option<Arc<sv_fem::monitor::Monitor>>,
+    pub started: Option<std::time::Instant>,
+    /// What this test was run on (for the cache).
+    pub key: Option<(u64, u64, u64)>,
 }
 
 impl RampState {
     pub fn reset(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.stop();
         *self = RampState::default();
+    }
+    pub fn stop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(m) = &self.monitor {
+            m.cancel();
+        }
     }
     pub fn last(&self) -> f64 {
         self.steps.last().map_or(0.0, |s| s.kg)
@@ -85,42 +108,37 @@ impl App {
             return;
         }
         self.ramp.reset();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.ramp.cancel = cancel.clone();
-        let study = self.study.clone();
-        let mesh = (*model.mesh).clone();
-        let size = self.study.mesh.size;
-        let (tx, rx) = channel();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let send = |m: RampMsg| {
-                let _ = tx.send(m);
-                ctx.request_repaint();
-            };
-            let r = sv_core::loadtest::ramp_loads(
-                &study,
-                mesh,
-                size,
-                3.0,
-                &mut |step| {
-                    send(RampMsg::Step(Box::new(step)));
-                    !cancel.load(Ordering::Relaxed)
-                },
-                true,
-            );
-            match r {
-                Ok((r, fields)) => {
-                    send(RampMsg::Done(Ok(Box::new(r))));
-                    if !cancel.load(Ordering::Relaxed) {
-                        send(RampMsg::Buckling(sv_core::loadtest::buckling_factor(&study, &fields).ok().flatten()));
-                    }
-                }
-                Err(e) => send(RampMsg::Done(Err(format!("{e:#}")))),
-            }
-        });
-        self.ramp.job = Some(rx);
+        let job = super::engine::Job { generation: self.mesh_gen, mesh: model.mesh.clone(), study: self.study.clone() };
+        let key = job.key();
+        self.ramp.key = Some(key);
         self.display = Display::Breaking;
         self.scene_key = 0;
+        // The same test on the same setup: show the finished run straight away.
+        if let Some(i) = self.ramp_cache.iter().position(|(k, _)| *k == key) {
+            let (k, c) = self.ramp_cache.remove(i);
+            self.ramp_cache.push((k, c.clone()));
+            self.ramp.steps = c.steps;
+            self.ramp.buckling = c.buckling;
+            self.ramp.buckling_done = true;
+            self.status = format!("Breaking test: {} steps (unchanged since the last run)", c.result.steps);
+            self.ramp.result = Some(c.result);
+            if let Some(st) = self.ramp.steps.iter().find(|s| s.kg > 0.0).cloned() {
+                self.set_ramp_deform(&st);
+            }
+            return;
+        }
+        let monitor = sv_fem::monitor::Monitor::new();
+        self.ramp.monitor = Some(monitor.clone());
+        self.ramp.started = Some(std::time::Instant::now());
+        self.ramp.job = Some(self.engine.ramp(job, monitor, ctx));
+    }
+
+    fn set_ramp_deform(&mut self, step: &Step) {
+        if let Some(model) = &self.model {
+            // Early steps are ~1/18 of the failure load: show that deflection at 5 % of the part.
+            let peak: Vec<f64> = step.u.iter().map(|v| *v as f64 * 18.0).collect();
+            self.ramp.deform_scale = sv_render::auto_deform_scale(&peak, model.surface.radius(), 0.05);
+        }
     }
 
     pub(super) fn ramp_poll(&mut self) {
@@ -132,13 +150,8 @@ impl App {
         for m in msgs {
             match m {
                 RampMsg::Step(step) => {
-                    if self.ramp.deform_scale == 0.0
-                        && step.kg > 0.0
-                        && let Some(model) = &self.model
-                    {
-                        // Early steps are ~1/18 of the failure load: show that deflection at 5 % of the part.
-                        let peak: Vec<f64> = step.u.iter().map(|v| *v as f64 * 18.0).collect();
-                        self.ramp.deform_scale = sv_render::auto_deform_scale(&peak, model.surface.radius(), 0.05);
+                    if self.ramp.deform_scale == 0.0 && step.kg > 0.0 {
+                        self.set_ramp_deform(&step);
                     }
                     self.status = format!(
                         "Breaking test: step {} at {} of your loads",
@@ -155,10 +168,18 @@ impl App {
                     self.ramp.error = Some(e);
                     self.ramp.job = None;
                 }
-                RampMsg::Buckling(b) => {
+                RampMsg::Buckling(b, complete) => {
                     self.ramp.buckling = b;
                     self.ramp.buckling_done = true;
                     self.ramp.job = None;
+                    if complete && let (Some(key), Some(result)) = (self.ramp.key, &self.ramp.result) {
+                        self.ramp_cache.retain(|(k, _)| *k != key);
+                        if self.ramp_cache.len() >= RAMP_CACHE {
+                            self.ramp_cache.remove(0);
+                        }
+                        let c = CachedRamp { steps: self.ramp.steps.clone(), result: result.clone(), buckling: b };
+                        self.ramp_cache.push((key, c));
+                    }
                 }
             }
         }
@@ -236,7 +257,7 @@ impl App {
             if self.ramp.running() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::tool_button(ui, "Stop", false).clicked() {
-                        self.ramp.cancel.store(true, Ordering::Relaxed);
+                        self.ramp.stop();
                     }
                     ui.spinner();
                 });
@@ -249,11 +270,14 @@ impl App {
         );
         ui.add_space(6.0);
         if let Some(e) = &self.ramp.error {
-            ui.label(RichText::new(e).color(DANGER));
+            let color = if e == "Stopped." { TEXT_DIM } else { DANGER };
+            ui.add(egui::Label::new(RichText::new(e).color(color)).wrap());
+            let e = e.clone();
+            self.merge_offer(ui, &e);
             return;
         }
+        self.ramp_progress(ui);
         if self.ramp.steps.is_empty() {
-            ui.label(RichText::new("Setting up the solver…").color(TEXT_DIM));
             return;
         }
         let study = self.study.clone();
@@ -580,6 +604,75 @@ impl App {
                 ui.ctx().request_repaint();
             }
         }
+    }
+}
+
+impl App {
+    /// While the test runs: what the solver is doing, with a slim progress bar. Hidden for
+    /// the first moments so a quick (warm) start never flashes it.
+    fn ramp_progress(&self, ui: &mut egui::Ui) {
+        let (Some(m), Some(t0)) = (&self.ramp.monitor, self.ramp.started) else { return };
+        if !self.ramp.running() || self.ramp.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let waited = t0.elapsed().as_secs_f32();
+        if waited < 0.3 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+            return;
+        }
+        let p = m.progress();
+        let stage = if p.stage.is_empty() { "Starting".to_string() } else { p.stage.clone() };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&stage).size(12.5).color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let right = match p.overall {
+                    Some(f) => format!("{:.0} %", 100.0 * f),
+                    None => format!("{waited:.0} s"),
+                };
+                ui.label(RichText::new(right).monospace().size(12.0).color(TEXT_DIM));
+            });
+        });
+        let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(bar, CornerRadius::same(2), theme::BG_ACTIVE);
+        match p.overall {
+            Some(f) => {
+                // Within a step, the current solve's progress fills a little more.
+                let f = (f as f32).clamp(0.0, 1.0);
+                let w = (bar.width() * f).max(4.0);
+                painter.rect_filled(
+                    Rect::from_min_size(bar.min, Vec2::new(w, bar.height())),
+                    CornerRadius::same(2),
+                    theme::ACCENT,
+                );
+            }
+            None => {
+                // Unknown length: the current solve's convergence, or a sweeping segment.
+                if p.solve > 0.0 {
+                    let w = bar.width() * (p.solve as f32).clamp(0.02, 1.0);
+                    painter.rect_filled(
+                        Rect::from_min_size(bar.min, Vec2::new(w, bar.height())),
+                        CornerRadius::same(2),
+                        theme::ACCENT,
+                    );
+                } else {
+                    let t = (ui.input(|i| i.time) * 0.8).fract() as f32;
+                    let seg = bar.width() * 0.25;
+                    let x0 = bar.left() - seg + t * (bar.width() + seg);
+                    let r = Rect::from_min_max(
+                        Pos2::new(x0.max(bar.left()), bar.top()),
+                        Pos2::new((x0 + seg).min(bar.right()), bar.bottom()),
+                    );
+                    painter.rect_filled(r, CornerRadius::same(2), theme::ACCENT);
+                }
+            }
+        }
+        if waited > 8.0 && p.iterations > 0 {
+            ui.label(RichText::new(format!("{} solver iterations so far", p.iterations)).size(11.5).color(TEXT_FAINT));
+        }
+        ui.add_space(8.0);
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
 }
 

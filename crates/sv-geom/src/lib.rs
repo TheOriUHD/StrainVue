@@ -20,11 +20,14 @@ pub struct MeshOptions {
     pub stl_feature_angle: f64,
     /// Threads for Gmsh (0 = all cores).
     pub threads: usize,
+    /// Fuse the file's separate solids into one, closing gaps up to this size (mm) where
+    /// they sit against each other (an assembly exported as several bodies). 0 = off.
+    pub merge_gap: f64,
 }
 
 impl Default for MeshOptions {
     fn default() -> Self {
-        Self { size: 0.0, curvature_elements: 16, stl_feature_angle: 30.0, threads: 0 }
+        Self { size: 0.0, curvature_elements: 16, stl_feature_angle: 30.0, threads: 0, merge_gap: 0.0 }
     }
 }
 
@@ -65,6 +68,24 @@ pub fn gmsh_version() -> Option<String> {
     let out = Command::new(find_gmsh()?).arg("--version").output().ok()?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string() + String::from_utf8_lossy(&out.stderr).trim();
     Some(s.trim().to_string())
+}
+
+fn is_cad(p: &Path) -> bool {
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    matches!(ext.as_str(), "step" | "stp" | "iges" | "igs" | "brep")
+}
+
+/// Fuse the solids of a CAD file into one, treating faces within `gap` as touching
+/// (a fuzzy boolean union), and save the result as BREP.
+fn fuse_script(input: &Path, output: &Path, gap: f64) -> String {
+    format!(
+        "General.Terminal = 1;\nGeneral.Verbosity = 2;\nSetFactory(\"OpenCASCADE\");\nMerge \"{i}\";\n\
+         Geometry.ToleranceBoolean = {gap};\nsv_v() = Volume{{:}};\nIf (#sv_v() > 1)\n  \
+         BooleanUnion{{ Volume{{sv_v(0)}}; Delete; }}{{ Volume{{sv_v({{1:#sv_v()-1}})}}; Delete; }}\nEndIf\n\
+         Save \"{o}\";\n",
+        i = escape(input),
+        o = escape(output)
+    )
 }
 
 fn escape(p: &Path) -> String {
@@ -125,41 +146,141 @@ pub fn mesh_file(input: &Path, opt: &MeshOptions) -> Result<Mesh> {
     let input = input.canonicalize()?;
     let work = std::env::temp_dir().join(format!("strainvue-geom-{}-{}", std::process::id(), unique()));
     std::fs::create_dir_all(&work)?;
+    let r = if opt.merge_gap > 0.0 && is_cad(&input) {
+        mesh_merged(&gmsh, &input, opt, &work)
+    } else {
+        run_mesh(&gmsh, &input, opt, &work)
+    };
+    let _ = std::fs::remove_dir_all(&work);
+    r
+}
+
+/// Merge separate bodies, then mesh. The bodies are fused in one Gmsh run and the fused
+/// shape meshed in a fresh one (meshing in the same run fails on the sliver edges the
+/// gaps leave). The fuse tolerance must cover the gaps but stay below the part's small
+/// features, or it collapses them into slivers the mesher cannot handle; no single value
+/// suits every part, so a few around the requested gap are tried, smallest-safe first.
+fn mesh_merged(gmsh: &Path, input: &Path, opt: &MeshOptions, work: &Path) -> Result<Mesh> {
+    let g = opt.merge_gap;
+    let mut last = anyhow::anyhow!("no tolerance tried");
+    for tol in [g, 0.8 * g, 1.25 * g, 0.6 * g, 1.6 * g] {
+        let fused = work.join("fused.brep");
+        let _ = std::fs::remove_file(&fused);
+        let fuse_geo = work.join("fuse.geo");
+        std::fs::write(&fuse_geo, fuse_script(input, &fused, tol))?;
+        let r = Command::new(gmsh).arg(&fuse_geo).arg("-0").output();
+        if !r.as_ref().is_ok_and(|o| o.status.success()) || !fused.is_file() {
+            last = anyhow::anyhow!("Gmsh could not fuse the bodies");
+            continue;
+        }
+        match run_mesh(gmsh, &fused, &MeshOptions { merge_gap: 0.0, ..opt.clone() }, work) {
+            Ok(m) => return Ok(m),
+            Err(e) => last = e,
+        }
+    }
+    Err(last.context("merging the bodies failed"))
+}
+
+/// 3D mesh algorithms tried in order: HXT (fast, parallel), then Frontal and Delaunay,
+/// which are slower but succeed on shapes where HXT's boundary recovery gives up
+/// ("A vertex lies in a segment" and similar PLC errors). Delaunay can leave seams of
+/// duplicate nodes, so every result is checked with [`seam_nodes`].
+/// When all fail at the requested size (too coarse for the part's small features, often
+/// the case for the automatic size), HXT is retried with finer elements.
+const ATTEMPTS: [(u32, f64); 6] = [(10, 1.0), (4, 1.0), (10, 0.6), (10, 0.4), (4, 0.4), (1, 1.0)];
+
+/// Number of nodes that coincide with another node. A conforming mesh has none; any
+/// seam means the volume is split along internal faces (it renders as dark shards and
+/// the pieces do not hold together in the solve).
+pub fn seam_nodes(mesh: &Mesh) -> usize {
+    let (lo, hi) = mesh.bbox();
+    let diag = (0..3).map(|a| (hi[a] - lo[a]).powi(2)).sum::<f64>().sqrt().max(1e-12);
+    let q = 1e-7 * diag;
+    let mut keys: Vec<[i64; 3]> = mesh.nodes.iter().map(|p| p.map(|x| (x / q).round() as i64)).collect();
+    keys.sort_unstable();
+    keys.windows(2).filter(|w| w[0] == w[1]).count()
+}
+
+/// Mesh `input` into a TET10 mesh, falling back to other 3D algorithms and then finer
+/// sizes when one fails.
+fn run_mesh(gmsh: &Path, input: &Path, opt: &MeshOptions, work: &Path) -> Result<Mesh> {
+    let mut first = None;
+    for (alg, scale) in ATTEMPTS {
+        match run_mesh_with(gmsh, input, opt, work, alg, scale) {
+            Ok(m) => return Ok(m),
+            Err(e) => {
+                if std::env::var_os("STRAINVUE_DEBUG").is_some() {
+                    eprintln!("[sv-geom] 3D algorithm {alg} at {scale}x size failed: {e}");
+                }
+                first.get_or_insert(e);
+            }
+        }
+    }
+    Err(first.unwrap_or_else(|| anyhow::anyhow!("meshing failed")))
+}
+
+/// Whether a Gmsh log reports a failure that leaves the volume mesh missing or broken,
+/// as opposed to a non-fatal one such as high-order optimisation missing its target
+/// (those elements are straightened afterwards).
+fn fatal_errors(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|l| l.starts_with("Error"))
+        .filter(|l| !(l.contains("critical value") || l.contains("Optimization failed")))
+        .collect()
+}
+
+/// One Gmsh meshing run of `input` into a TET10 mesh with 3D algorithm `alg` and the
+/// element size scaled by `scale`.
+fn run_mesh_with(gmsh: &Path, input: &Path, opt: &MeshOptions, work: &Path, alg: u32, scale: f64) -> Result<Mesh> {
     let out = work.join("mesh.msh");
+    let _ = std::fs::remove_file(&out);
     let geo = work.join("mesh.geo");
     let threads =
         if opt.threads == 0 { std::thread::available_parallelism().map_or(1, |n| n.get()) } else { opt.threads };
-    std::fs::write(&geo, script(&input, &out, opt, threads)?)?;
-
-    let result = Command::new(&gmsh).arg(&geo).arg("-").output().with_context(|| format!("running {}", gmsh.display()));
-    let cleanup = || {
-        let _ = std::fs::remove_dir_all(&work);
-    };
-    let output = match result {
-        Ok(o) => o,
-        Err(e) => {
-            cleanup();
-            return Err(e);
-        }
-    };
-    if !output.status.success() || !out.is_file() {
-        let log = String::from_utf8_lossy(&output.stdout).to_string() + &String::from_utf8_lossy(&output.stderr);
-        cleanup();
-        let tail: Vec<&str> = log.lines().filter(|l| l.contains("Error") || l.contains("error")).take(8).collect();
-        bail!(
-            "meshing failed:\n{}",
-            if tail.is_empty() { log.lines().rev().take(8).collect::<Vec<_>>().join("\n") } else { tail.join("\n") }
-        );
+    let mut s = script(input, &out, opt, threads)?.replace("Mesh.Algorithm3D = 10;", &format!("Mesh.Algorithm3D = {alg};"));
+    if scale != 1.0 {
+        s = s.replace("Mesh 3;\n", &format!("Mesh.MeshSizeMax = Mesh.MeshSizeMax * {scale};\nMesh 3;\n"));
     }
-    let mesh = sv_mesh::msh::read(&out).map_err(|e| anyhow::anyhow!("{e}"));
-    cleanup();
-    let mesh = mesh?;
+    std::fs::write(&geo, s)?;
+    let output =
+        Command::new(gmsh).arg(&geo).arg("-").output().with_context(|| format!("running {}", gmsh.display()))?;
+    let log = String::from_utf8_lossy(&output.stdout).to_string() + &String::from_utf8_lossy(&output.stderr);
+    let fatal = fatal_errors(&log);
+    // Gmsh exits non-zero on any logged error, including non-fatal ones, so judge by
+    // the log and the saved mesh rather than the exit status alone.
+    if !out.is_file() || !fatal.is_empty() || (!output.status.success() && log.lines().all(|l| !l.starts_with("Error"))) {
+        let tail: Vec<&str> = if fatal.is_empty() {
+            log.lines().rev().take(8).collect()
+        } else {
+            fatal.into_iter().take(8).collect()
+        };
+        bail!("meshing failed:\n{}", tail.join("\n"));
+    }
+    let mesh = sv_mesh::msh::read(&out).map_err(|e| anyhow::anyhow!("{e}"))?;
     if mesh.tets.is_empty() {
         bail!("meshing produced no volume elements; is the part a closed solid?");
+    }
+    let seams = seam_nodes(&mesh);
+    if seams > 0 {
+        bail!("meshing left {seams} duplicate nodes (the mesh is not one connected solid)");
     }
     Ok(mesh)
 }
 
 fn unique() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fatal_errors;
+
+    #[test]
+    fn high_order_optimisation_misses_are_not_fatal_but_3d_failures_are() {
+        let soft = "Info : done\nError   : Failed to reach critical value in pass 0 for measure(s): ScaledJac\n\
+                    Error   : Optimization failed (some measures below critical value)\n";
+        assert!(fatal_errors(soft).is_empty());
+        let hard = "Error   : PLC Error:  A vertex lies in a segment.\nError   : HXT 3D mesh failed\n";
+        assert_eq!(fatal_errors(hard).len(), 2);
+    }
 }

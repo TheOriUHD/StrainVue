@@ -207,11 +207,19 @@ pub struct MeshSettings {
     /// Element order (only 2 is supported for solving).
     #[serde(default = "two")]
     pub order: u8,
+    /// Merge separate bodies of the part into one solid where they are at most this far
+    /// apart (mm); 0 = keep them separate.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub merge_gap: f64,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 impl Default for MeshSettings {
     fn default() -> Self {
-        Self { size: 0.0, order: 2 }
+        Self { size: 0.0, order: 2, merge_gap: 0.0 }
     }
 }
 

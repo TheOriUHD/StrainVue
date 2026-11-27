@@ -751,10 +751,16 @@ impl App {
                     .map(Item::Constraint)
                     .chain((0..self.study.loads.len()).map(Item::Load))
                     .find(|&i| uses(self.selector_of(i)));
-                if self.picking && let Some(item) = self.selected {
+                if self.picking
+                    && let Some(item) = self.selected
+                {
                     let mine = matches!(self.selector_of(item), Some(Selector::Groups(v)) if v.contains(region));
                     let name = self.item_summary(item).0;
-                    if mine { format!("{what} · click to take it off {name}") } else { format!("{what} · click to add to {name}") }
+                    if mine {
+                        format!("{what} · click to take it off {name}")
+                    } else {
+                        format!("{what} · click to add to {name}")
+                    }
                 } else if !self.face_sel.is_empty() {
                     if groups.iter().all(|g| self.face_sel.contains(g)) {
                         format!("{what} · click to deselect")
@@ -777,7 +783,14 @@ impl App {
     }
 
     /// A notice across the top of the view with one button.
-    pub(super) fn banner(&mut self, ui: &egui::Ui, rect: Rect, text: &str, button: &str, on_click: impl FnOnce(&mut App)) {
+    pub(super) fn banner(
+        &mut self,
+        ui: &egui::Ui,
+        rect: Rect,
+        text: &str,
+        button: &str,
+        on_click: impl FnOnce(&mut App),
+    ) {
         let mut clicked = false;
         egui::Area::new(egui::Id::unique("view_banner"))
             .fixed_pos(rect.center_top() + Vec2::new(0.0, 10.0))
@@ -1116,7 +1129,8 @@ pub(super) fn turbo_pub(x: f32) -> Color32 {
 /// "~/…/examples" style path for list rows: home folder shortened, long paths cut from the left.
 pub(super) fn short_dir(dir: &str) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
-    let d = if !home.is_empty() && dir.starts_with(&home) { format!("~{}", &dir[home.len()..]) } else { dir.to_string() };
+    let d =
+        if !home.is_empty() && dir.starts_with(&home) { format!("~{}", &dir[home.len()..]) } else { dir.to_string() };
     let n = d.chars().count();
     if n > 34 { format!("…{}", d.chars().skip(n - 33).collect::<String>()) } else { d }
 }
@@ -1138,7 +1152,7 @@ pub(super) fn find_examples() -> Vec<PathBuf> {
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| {
                     let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    n.ends_with(".svs.toml") || n.ends_with(".strainview")
+                    n.ends_with(".svs.toml") || n.ends_with(".strainvue") || n.ends_with(".strainview")
                 })
                 .collect();
             v.sort();
@@ -1190,6 +1204,12 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.poll_job();
         self.ramp_poll();
+        self.warm_tick(&ctx);
+        if let Some(sp) = &mut self.splash
+            && !sp.show(&ctx, &self.render_state)
+        {
+            self.splash = None;
+        }
         self.update_title(&ctx);
         let has_results = self.results.is_some() || self.modal.is_some() || self.thermal.is_some();
         if (self.display == Display::Results && !has_results)
@@ -1207,8 +1227,8 @@ impl eframe::App for App {
         // Files opened from Finder, the Dock or "Open With" arrive like drops.
         let dropped: Vec<PathBuf> = crate::open_files::take().into_iter().chain(dropped).collect();
         if let Some(p) = dropped.first() {
-            let is_part = !sv_core::project::is_project(p)
-                && !p.to_string_lossy().to_ascii_lowercase().ends_with(".toml");
+            let is_part =
+                !sv_core::project::is_project(p) && !p.to_string_lossy().to_ascii_lowercase().ends_with(".toml");
             if self.in_project && !self.has_part() && is_part {
                 self.import_part(p, &ctx);
             } else {
@@ -1254,31 +1274,35 @@ impl eframe::App for App {
             .fill(theme::BG_APP)
             .inner_margin(Margin::symmetric(12, 0))
             .stroke(Stroke::new(1.0, BORDER));
-        egui::Panel::left("setup").resizable(true).default_size(300.0).size_range(260.0..=440.0).frame(side).show(
+        // The step panel: only what the current step is about.
+        egui::Panel::left("step").resizable(true).default_size(320.0).size_range(270.0..=460.0).frame(side).show(
             ui,
             |ui| {
                 fixed_width(ui, |ui| {
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt(self.tool.label()).auto_shrink([false, false]).show(ui, |ui| {
                         // Keep clear of the scrollbar, which floats over the right edge.
-                        ui.set_max_width(ui.available_width() - 10.0);
-                        self.setup_panel(ui)
-                    });
-                })
-            },
-        );
-        egui::Panel::right("properties")
-            .resizable(true)
-            .default_size(320.0)
-            .size_range(270.0..=460.0)
-            .frame(side)
-            .show(ui, |ui| {
-                fixed_width(ui, |ui| {
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         ui.set_max_width(ui.available_width() - 10.0);
                         self.tool_panel(ui)
                     });
                 })
-            });
+            },
+        );
+        // The inspector: only while something is selected.
+        if self.has_inspector() {
+            egui::Panel::right("inspector")
+                .resizable(true)
+                .default_size(300.0)
+                .size_range(260.0..=440.0)
+                .frame(side)
+                .show(ui, |ui| {
+                    fixed_width(ui, |ui| {
+                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                            ui.set_max_width(ui.available_width() - 10.0);
+                            self.inspector_panel(ui)
+                        });
+                    })
+                });
+        }
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
         let _ = ACCENT_HOVER;
     }

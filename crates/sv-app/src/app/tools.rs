@@ -1,5 +1,6 @@
-//! Tools: the vertical strip on the far left picks what you are doing (place the part,
-//! set it up, measure, check it, break it), and the right panel shows that tool.
+//! Steps: the vertical strip on the far left picks what you are doing (place the part,
+//! set it up, measure, check it, break it), and the panel beside it shows that step and
+//! nothing else. The right-hand inspector only opens for what is selected.
 
 use super::*;
 use crate::theme::{self, BORDER, DANGER, OK, TEXT, TEXT_DIM, TEXT_FAINT, WARN};
@@ -249,19 +250,19 @@ impl App {
         }
     }
 
-    /// The right panel: whatever the current tool shows.
+    /// The step panel (left, beside the strip): whatever the current step shows.
     pub(super) fn tool_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         match self.tool {
             Tool::Place => self.place_panel(ui),
-            Tool::Setup => self.properties_panel(ui),
+            Tool::Setup => self.setup_panel(ui),
             Tool::Measure => self.measure_panel(ui),
             Tool::Check => self.check_panel(ui),
             Tool::Break => self.break_panel(ui),
         }
     }
 
-    fn panel_title(ui: &mut egui::Ui, title: &str, hint: &str) {
+    pub(super) fn panel_title(ui: &mut egui::Ui, title: &str, hint: &str) {
         ui.label(RichText::new(title).strong().size(15.0).color(Color32::WHITE));
         if !hint.is_empty() {
             ui.label(RichText::new(hint).size(12.5).color(TEXT_DIM));
@@ -286,25 +287,10 @@ impl App {
     // ---------- Place ----------
 
     fn place_panel(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        Self::panel_title(ui, "Place part", "Turn it the way it is used. Down is −Z: weights and gravity pull that way.");
-        let Some(m) = &self.model else {
-            if self.busy() {
-                ui.label(RichText::new("Meshing the part…").color(TEXT_DIM));
-            } else if ui.button("Import part…").clicked() {
-                self.import_dialog(&ctx);
-            }
-            return;
-        };
+        Self::panel_title(ui, "Place", "Turn the part the way it is used. Down is −Z: weights and gravity pull that way.");
+        self.part_section(ui);
+        let Some(m) = &self.model else { return };
         let (lo, hi) = bbox(&m.mesh);
-        theme::row(ui, "Size", |ui| {
-            ui.label(theme::value_text(format!(
-                "{} × {} × {} mm",
-                fmt_mm(hi[0] - lo[0]),
-                fmt_mm(hi[1] - lo[1]),
-                fmt_mm(hi[2] - lo[2])
-            )))
-        });
         let pivot = [0, 1, 2].map(|k| 0.5 * (lo[k] + hi[k]));
         let mut turned = None;
 
@@ -383,14 +369,7 @@ impl App {
                     .color(TEXT_FAINT),
             );
         }
-        widgets::header(ui, "Part", None);
-        if ui.button("Replace part…").on_hover_text("Import another file into this project").clicked() {
-            self.import_dialog(&ctx);
-        }
-        ui.add_space(10.0);
-        if theme::primary_button(ui, "Next: set it up", true).clicked() {
-            self.set_tool(Tool::Setup, &ctx);
-        }
+        ui.add_space(16.0);
     }
 
     /// Keep the turn, put the part on the floor, centred.
@@ -520,6 +499,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let has = self.results.is_some() || self.modal.is_some() || self.thermal.is_some();
         if has && !self.stale {
+            Self::panel_title(ui, "Check", "");
             return self.results_inspector(ui);
         }
         Self::panel_title(ui, "Check", "Solves once with your loads and shows how much of the part's strength they use.");

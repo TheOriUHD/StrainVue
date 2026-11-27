@@ -53,7 +53,7 @@ impl Csr {
 
     /// y += A x, parallel over rows.
     pub fn spmv_add(&self, x: &[f64], y: &mut [f64]) {
-        y.par_iter_mut().enumerate().with_min_len(256).for_each(|(r, yr)| {
+        y.par_iter_mut().enumerate().with_min_len(1024).for_each(|(r, yr)| {
             let (c, v) = self.row(r);
             *yr += c.iter().zip(v).map(|(&ci, vi)| vi * x[ci as usize]).sum::<f64>();
         });

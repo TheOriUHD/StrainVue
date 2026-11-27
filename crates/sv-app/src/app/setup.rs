@@ -339,16 +339,12 @@ impl App {
         });
     }
 
-    // ---------- left: setup ----------
+    // ---------- Place step: the part ----------
 
-    pub(super) fn setup_panel(&mut self, ui: &mut egui::Ui) {
+    /// The part itself: its size, replacing it, and (Advanced) how it is meshed.
+    pub(super) fn part_section(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let adv = self.mode == Mode::Advanced;
-        if adv {
-            self.analysis_section(ui);
-        }
-
-        // Part
         if let Some(r) = widgets::header(ui, "Part", Some(if self.has_part() { "Replace…" } else { "Import…" }))
             && r.clicked()
         {
@@ -362,16 +358,7 @@ impl App {
             None if self.busy() => "Meshing…".into(),
             None => "No part yet".into(),
         };
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(text).color(Color32::WHITE));
-            if self.model.is_some() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::tool_button(ui, "Place…", false).on_hover_text("Turn and move the part (P)").clicked() {
-                        self.set_tool(Tool::Place, &ctx);
-                    }
-                });
-            }
-        });
+        ui.label(RichText::new(text).color(Color32::WHITE));
         if adv && let Geometry::File { .. } = self.study.geometry {
             let mut remesh = false;
             theme::row(ui, "Element size", |ui| {
@@ -386,6 +373,14 @@ impl App {
                     remesh = true;
                 }
             });
+            let mut merge = self.study.mesh.merge_gap > 0.0;
+            theme::row(ui, "Bodies", |ui| {
+                ui.add_enabled(!self.busy(), egui::Checkbox::new(&mut merge, "Merge where they touch"))
+                    .on_hover_text("Fuse separate solids that sit within 0.2 mm of each other into one part")
+            });
+            if merge != (self.study.mesh.merge_gap > 0.0) {
+                self.set_merge(merge, &ctx);
+            }
             if let Some(m) = &self.model {
                 theme::row(ui, "Mesh", |ui| {
                     ui.label(
@@ -398,6 +393,21 @@ impl App {
             if remesh {
                 self.rebuild_model(&ctx);
             }
+        }
+    }
+
+    // ---------- Setup step: material, supports, loads ----------
+
+    pub(super) fn setup_panel(&mut self, ui: &mut egui::Ui) {
+        let adv = self.mode == Mode::Advanced;
+        Self::panel_title(ui, "Setup", "What it is made of, where it is held and what loads it. Click a face on the part to hold or load it there.");
+        if let Some(e) = self.error.clone() {
+            ui.label(RichText::new(&e).size(12.5).color(DANGER));
+            self.merge_offer(ui, &e);
+            ui.add_space(4.0);
+        }
+        if adv {
+            self.analysis_section(ui);
         }
 
         // Material: one line, expands to the picker.
@@ -623,24 +633,26 @@ impl App {
         });
     }
 
-    // ---------- right: properties ----------
+    // ---------- right: the inspector ----------
 
-    pub(super) fn properties_panel(&mut self, ui: &mut egui::Ui) {
+    /// Whether the right-hand inspector has anything to show: the settings of the
+    /// selected support or load, or the choices for faces just clicked (Setup only).
+    pub(super) fn has_inspector(&self) -> bool {
+        self.tool == Tool::Setup
+            && self.display == Display::Setup
+            && (self.selected.is_some_and(|i| self.item_exists(i)) || !self.face_sel.is_empty())
+    }
+
+    pub(super) fn inspector_panel(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
-        match self.display {
-            Display::Breaking => return self.ramp_panel(ui),
-            Display::Results => return self.results_inspector(ui),
-            Display::Setup => {}
-        }
         if let Some(item) = self.selected
             && self.item_exists(item)
         {
             return self.item_properties(ui, item);
         }
         if !self.face_sel.is_empty() {
-            return self.face_actions_panel(ui);
+            self.face_actions_panel(ui);
         }
-        self.overview(ui);
     }
 
     fn item_exists(&self, item: Item) -> bool {
@@ -648,39 +660,6 @@ impl App {
             Item::Constraint(i) => i < self.study.constraints.len(),
             Item::Load(i) => i < self.study.loads.len(),
             Item::Thermal(i) => i < self.study.thermal_bcs.len(),
-        }
-    }
-
-    fn overview(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Setup").strong().size(15.0).color(Color32::WHITE));
-        ui.add_space(4.0);
-        let has_part = self.model.is_some();
-        let has_sup = !self.study.constraints.is_empty();
-        let has_load = self.study.loads.iter().any(|l| !matches!(l, Load::Gravity { .. }))
-            || (self.study.study.analysis == Analysis::Modal)
-            || (self.study.study.analysis == Analysis::Thermal && !self.study.thermal_bcs.is_empty());
-        for (done, text) in [
-            (has_part, "Open a part"),
-            (true, "Pick how it is made and the material"),
-            (has_sup, "Add where it is held (click a face)"),
-            (has_load, "Add what pushes or pulls on it (click a face)"),
-        ] {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(if done { "✓" } else { "○" }).color(if done { theme::OK } else { TEXT_DIM }));
-                ui.label(RichText::new(text).color(if done { TEXT_DIM } else { Color32::WHITE }));
-            });
-        }
-        ui.add_space(10.0);
-        if has_part && has_sup && has_load {
-            ui.label(RichText::new("Ready. Press Solve to see how much strength is used, or Breaking test to raise the loads until it fails.").size(12.5).color(TEXT));
-        } else if has_part {
-            ui.label(
-                RichText::new("Tip: click a face on the part to choose what happens there.").size(12.5).color(TEXT_DIM),
-            );
-        }
-        if let Some(e) = &self.error {
-            ui.add_space(8.0);
-            ui.label(RichText::new(e).size(12.5).color(DANGER));
         }
     }
 

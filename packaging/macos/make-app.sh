@@ -36,7 +36,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
       <key>UTTypeDescription</key><string>StrainVue project</string>
       <key>UTTypeConformsTo</key><array><string>public.data</string><string>public.content</string></array>
       <key>UTTypeTagSpecification</key>
-      <dict><key>public.filename-extension</key><array><string>strainview</string></array></dict>
+      <dict><key>public.filename-extension</key><array><string>strainvue</string><string>strainview</string></array></dict>
     </dict>
   </array>
   <key>CFBundleDocumentTypes</key>

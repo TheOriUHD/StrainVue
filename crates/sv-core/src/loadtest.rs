@@ -128,6 +128,7 @@ pub fn buckling_kg(study: &Study, fields: &TestFields, _spec: &TestSpec) -> Resu
 
 /// Buckling load factor about the ramp's unit-load state (`fields.u_unit`).
 pub fn buckling_factor(study: &Study, fields: &TestFields) -> Result<Option<f64>> {
+    sv_fem::monitor::stage("Checking for buckling", None);
     let mut s = study.clone();
     s.study.analysis = Analysis::Static;
     s.loads.clear();
@@ -219,6 +220,9 @@ pub fn ramp(
 /// Breaking-point test of a study: every load except gravity is multiplied by a factor
 /// that rises until the part fails; gravity (own weight) stays as it is. Results are in
 /// load factors (×), with `*_kg` fields holding the factor.
+///
+/// One-shot form of [`RampSetup`] → [`RampSetup::loads`] → [`RampSetup::start`] →
+/// [`RampSetup::run`]; callers that test the same part repeatedly keep those parts.
 pub fn ramp_loads(
     study: &Study,
     mesh: Mesh,
@@ -228,243 +232,421 @@ pub fn ramp_loads(
     live: bool,
 ) -> Result<(TestResult, TestFields)> {
     let t0 = std::time::Instant::now();
-    if study.constraints.is_empty() {
-        bail!("add at least one support first");
-    }
-    if study.mesh.order != 2 {
-        bail!("only quadratic (order = 2) elements are supported for solving");
-    }
-    let mut scaled = study.clone();
-    scaled.study.analysis = Analysis::Static;
-    scaled.loads.retain(|l| !matches!(l, Load::Gravity { .. }));
-    if scaled.loads.is_empty() {
-        bail!("add a load first");
-    }
-    let mut constant = scaled.clone();
-    constant.loads = study.loads.iter().filter(|l| matches!(l, Load::Gravity { .. })).cloned().collect();
-    let self_load = if constant.loads.is_empty() { None } else { Some(crate::prepare(&constant, mesh.clone())?.load) };
-    let s = scaled;
-    let p = crate::prepare(&s, mesh)?;
-    let warnings = p.warnings.clone();
-    let mat = p.material.clone();
-    let model = crate::process::build(&p.mesh, &mat, study.process.as_ref())?;
-    let self_load = self_load.unwrap_or_else(|| vec![0.0; p.load.len()]);
-    let display_kg = display_factor;
-    let pcg = sv_fem::solver::PcgOptions { rel_tol: study.solver.tolerance, max_iter: study.solver.max_iterations };
-    let mut sess = crate::contact::Session::new(&s, &p, &model.field, &pcg)?;
-    let nonlinear = !sess.setup.is_empty();
-    let ext = |m: f64| -> Vec<f64> { self_load.iter().zip(&p.load).map(|(a, b)| a + m * b).collect() };
-    let ult_scale = match (mat.yield_strength, mat.ultimate) {
-        (Some(y), Some(u)) if y > 0.0 && u > y => u / y,
-        _ => 1.0,
-    };
-    let mesh = &p.mesh;
     let dbg = std::env::var_os("STRAINVUE_DEBUG").is_some();
-
-    // Base state (own weight, preload) and the first kilogram: a linear estimate of the
-    // failure loads, which is exact when nothing in the model is nonlinear.
-    let (_, st0, _) = sess.solve(&ext(0.0));
-    if !st0.converged {
-        bail!("the solver did not converge: is the part held in every direction?");
-    }
-    let u_base = sess.u.clone();
-    let (used, st1, _) = sess.solve(&ext(1.0));
-    let u_unit: Vec<f64> = sess.u.iter().zip(&u_base).map(|(a, b)| a - b).collect();
-    let post = sess.sys.postprocess(sess.u.clone(), &ext(1.0), &used, st1, 0.0);
-    let error_estimate = post.error.relative;
-    // A factor beyond a million means the loads barely stress the part (for example
-    // they sit on held faces): report "does not fail" rather than a silly number.
-    let est_first = critical_multiplier(mesh, &model, &u_unit, Some(&u_base), 1.0, 1e6);
-    let est_break = critical_multiplier(mesh, &model, &u_unit, Some(&u_base), ult_scale, 1e6);
-
-    let mut steps = 0usize;
-    let mut first: Option<(f64, usize, FailureMode)> = None;
-    let mut brk: Option<f64> = None;
-    let base = crate::process::utilisation(mesh, &model, &u_base, 1.0);
-    let unloaded = (base.1 >= 1.0).then_some(base.1);
-    if let Some(peak) = unloaded {
-        // Nothing to ramp: it is already over its strength before any weight is added.
-        first = Some((0.0, base.2, base.3));
-        brk = (peak * 1.0 >= ult_scale).then_some(0.0);
-        if live {
-            let _ = emit(Step {
-                kg: 0.0,
-                u: u_base.iter().map(|v| *v as f32).collect(),
-                utilisation: base.0.clone(),
-                peak,
-                peak_node: base.2,
-                mode: base.3,
-                contact: sess.contact_fraction(),
-                bolts: sess.bolt_tensions(),
-                iterations: 0,
-                seconds: 0.0,
-                event: StepEvent::FirstFailure,
-            });
+    let lap = |what: &str| {
+        if dbg {
+            eprintln!("ramp: {what} at {:.3} s", t0.elapsed().as_secs_f64());
         }
-    } else if !live && !nonlinear {
-        first = est_first;
-        brk = est_break.map(|b| b.0);
-    } else {
-        // Snapshot of the current state as a step.
-        // Utilisation of the session's current state, computed once per solve.
-        let cache: std::cell::RefCell<Option<Utilisation>> = Default::default();
-        let snapshot = |sess: &crate::contact::Session, kg: f64, it: usize, t: f64, event: StepEvent| {
-            let (util, peak, node, mode) =
-                cache.borrow_mut().take().unwrap_or_else(|| crate::process::utilisation(mesh, &model, &sess.u, 1.0));
-            Step {
-                kg,
-                u: sess.u.iter().map(|v| *v as f32).collect(),
-                utilisation: util,
-                peak,
-                peak_node: node,
-                mode,
-                contact: sess.contact_fraction(),
-                bolts: sess.bolt_tensions(),
-                iterations: it,
-                seconds: t,
-                event,
+    };
+    let setup = RampSetup::new(study, mesh)?;
+    lap("setup");
+    let loads = setup.loads(study)?;
+    lap("loads");
+    let mut sess = setup.session()?;
+    lap("session");
+    let start = setup.start(&mut sess, &loads)?;
+    lap("start");
+    let (mut r, f) = setup.run(&mut sess, &loads, &start, element_size, display_factor, emit, live)?;
+    r.seconds = t0.elapsed().as_secs_f64();
+    Ok((r, f))
+}
+
+/// Fingerprint of everything a [`RampSetup`] depends on (supports, material, process,
+/// solver settings; not the loads and not the mesh, which the caller tracks).
+pub fn setup_key(study: &Study) -> u64 {
+    hash_debug(&(&study.material, &study.process, &study.constraints, &study.solver, study.mesh.order))
+}
+
+/// Fingerprint of the loads of a study (what [`RampSetup::loads`] depends on).
+pub fn loads_key(study: &Study) -> u64 {
+    hash_debug(&study.loads)
+}
+
+fn hash_debug(v: &impl std::fmt::Debug) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format!("{v:?}").hash(&mut h);
+    h.finish()
+}
+
+/// What a breaking test needs that does not depend on the loads: the mesh with its
+/// supports and the material zones, from which [`RampSetup::session`] assembles and
+/// preconditions the system. That is most of the start-up time of a test, so the app
+/// builds it ahead of time and keeps it while only the loads change.
+pub struct RampSetup {
+    study: Study,
+    p: crate::Prepared,
+    model: crate::process::ProcessModel,
+    pcg: sv_fem::solver::PcgOptions,
+}
+
+/// Load vectors of one test: the rising loads at factor 1, and own weight.
+pub struct RampLoads {
+    self_load: Vec<f64>,
+    load: Vec<f64>,
+    warnings: Vec<String>,
+}
+
+/// The base state (own weight, preload) and the first unit of load: where every ramp of
+/// these loads starts, and the linear estimate of the failure loads.
+pub struct RampStart {
+    u_base: Vec<f64>,
+    u_unit: Vec<f64>,
+    /// Session state after the unit solve (restored before each run).
+    u_one: Vec<f64>,
+    active_one: Vec<bool>,
+    error_estimate: f64,
+}
+
+impl RampSetup {
+    pub fn new(study: &Study, mesh: Mesh) -> Result<Self> {
+        if study.constraints.is_empty() {
+            bail!("add at least one support first");
+        }
+        if study.mesh.order != 2 {
+            bail!("only quadratic (order = 2) elements are supported for solving");
+        }
+        sv_fem::monitor::stage("Preparing supports", None);
+        let mut s = study.clone();
+        s.study.analysis = Analysis::Static;
+        s.loads.clear();
+        let p = crate::prepare(&s, mesh)?;
+        let model = crate::process::build(&p.mesh, &p.material, study.process.as_ref())?;
+        let pcg = sv_fem::solver::PcgOptions { rel_tol: study.solver.tolerance, max_iter: study.solver.max_iterations };
+        Ok(Self { study: s, p, model, pcg })
+    }
+
+    /// The mesh this setup was built on.
+    pub fn mesh(&self) -> &Mesh {
+        &self.p.mesh
+    }
+
+    /// Assemble and precondition the system (with contacts and tightened bolts).
+    pub fn session(&self) -> Result<crate::contact::Session<'_>> {
+        sv_fem::monitor::stage("Building the solver", None);
+        crate::contact::Session::new(&self.study, &self.p, &self.model.field, &self.pcg)
+    }
+
+    /// Load vectors for the loads of `study` (same supports and material as the setup).
+    pub fn loads(&self, study: &Study) -> Result<RampLoads> {
+        let mut scaled = self.study.clone();
+        scaled.loads = study.loads.iter().filter(|l| !matches!(l, Load::Gravity { .. })).cloned().collect();
+        if scaled.loads.is_empty() {
+            bail!("add a load first");
+        }
+        let p = crate::prepare(&scaled, self.p.mesh.clone())?;
+        let gravity: Vec<Load> = study.loads.iter().filter(|l| matches!(l, Load::Gravity { .. })).cloned().collect();
+        let self_load = if gravity.is_empty() {
+            vec![0.0; p.load.len()]
+        } else {
+            let mut constant = self.study.clone();
+            constant.loads = gravity;
+            crate::prepare(&constant, self.p.mesh.clone())?.load
+        };
+        Ok(RampLoads { self_load, load: p.load, warnings: p.warnings })
+    }
+
+    fn ext(loads: &RampLoads, m: f64) -> Vec<f64> {
+        loads.self_load.iter().zip(&loads.load).map(|(a, b)| a + m * b).collect()
+    }
+
+    /// Solve the base state and the first unit of load.
+    pub fn start(&self, sess: &mut crate::contact::Session, loads: &RampLoads) -> Result<RampStart> {
+        let stopped = || -> Result<()> {
+            if sv_fem::monitor::cancelled() {
+                bail!("stopped");
             }
+            Ok(())
         };
-        // Utilisation peak at load m (solving there); strengths scaled by `scale`. The
-        // criteria are homogeneous in stress / strength, so scaling the strength divides
-        // the utilisation.
-        let peak_at = |sess: &mut crate::contact::Session, m: f64, scale: f64| -> (f64, usize, FailureMode, usize) {
-            let (_, st, _) = sess.solve(&ext(m));
-            let r = crate::process::utilisation(mesh, &model, &sess.u, 1.0);
-            let out = (r.1 / scale, r.2, r.3, st.iterations);
-            *cache.borrow_mut() = Some(r);
-            out
+        sv_fem::monitor::stage("Solving the unloaded state", None);
+        let (_, st0, _) = sess.solve(&Self::ext(loads, 0.0));
+        stopped()?;
+        if !st0.converged {
+            bail!("the solver did not converge: is the part held in every direction?");
+        }
+        let u_base = sess.u.clone();
+        let ext1 = Self::ext(loads, 1.0);
+        sv_fem::monitor::stage("Solving at your loads", None);
+        let (used, st1, _) = sess.solve(&ext1);
+        stopped()?;
+        if !st1.converged {
+            bail!(
+                "the solver did not converge under the loads (residual {:.1e} after {} iterations): \
+                 is every part held in every direction?",
+                st1.rel_residual,
+                st1.iterations
+            );
+        }
+        let u_unit: Vec<f64> = sess.u.iter().zip(&u_base).map(|(a, b)| a - b).collect();
+        let u_one = sess.u.clone();
+        let active_one = sess.active.clone();
+        let post = sess.sys.postprocess(sess.u.clone(), &ext1, &used, st1, 0.0);
+        Ok(RampStart { u_base, u_unit, u_one, active_one, error_estimate: post.error.relative })
+    }
+
+    /// Ramp the loads from `start` until the part fails.
+    ///
+    /// With `live`, every load step is solved and passed to `emit` (which returns `false` to
+    /// stop). Without it, a linear study is answered directly from the start state (exact
+    /// for linear elasticity), and a nonlinear one is stepped silently. `display_factor`
+    /// sets how far to ramp when nothing ever fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        &self,
+        sess: &mut crate::contact::Session,
+        loads: &RampLoads,
+        start: &RampStart,
+        element_size: f64,
+        display_factor: f64,
+        emit: &mut dyn FnMut(Step) -> bool,
+        live: bool,
+    ) -> Result<(TestResult, TestFields)> {
+        let t0 = std::time::Instant::now();
+        sess.u.clone_from(&start.u_one);
+        sess.active.clone_from(&start.active_one);
+        let model = &self.model;
+        let mat = &self.p.material;
+        let mesh = &self.p.mesh;
+        let nonlinear = !sess.setup.is_empty();
+        let ext = |m: f64| Self::ext(loads, m);
+        let ult_scale = match (mat.yield_strength, mat.ultimate) {
+            (Some(y), Some(u)) if y > 0.0 && u > y => u / y,
+            _ => 1.0,
         };
-        // Regula falsi (Illinois) for peak(m) = 1 on [lo, hi]; returns the crossing.
-        let crossing =
-            |sess: &mut crate::contact::Session, lo: (f64, f64), hi: (f64, f64), scale: f64, steps: &mut usize| {
-                let (mut a, mut fa) = (lo.0, lo.1 - 1.0);
-                let (mut b, mut fb) = (hi.0, hi.1 - 1.0);
-                let mut best = (b, 0usize, FailureMode::Strength);
-                let mut side = 0;
-                let mut at = b;
-                for _ in 0..12 {
-                    let m = if (fb - fa).abs() > 1e-300 { b - fb * (b - a) / (fb - fa) } else { 0.5 * (a + b) };
-                    let m = m.clamp(a + 1e-6 * (b - a), b);
-                    let (pk, node, mode, _) = peak_at(sess, m, scale);
-                    if dbg {
-                        eprintln!("    crossing: m {m:.4} peak {pk:.5} [{a:.4} {fa:.4}] [{b:.4} {fb:.4}]");
-                    }
-                    at = m;
-                    *steps += 1;
-                    let f = pk - 1.0;
-                    if f.abs() < 2e-4 {
-                        best = (m, node, mode);
-                        break;
-                    }
-                    if f >= 0.0 {
-                        best = (m, node, mode);
-                        b = m;
-                        fb = f;
-                        if side == 1 {
-                            fa *= 0.5;
-                        }
-                        side = 1;
-                    } else {
-                        a = m;
-                        fa = f;
-                        if side == -1 {
-                            fb *= 0.5;
-                        }
-                        side = -1;
-                    }
-                    if (b - a) < 1e-5 * b {
-                        break;
-                    }
+        let display_kg = display_factor;
+        let dbg = std::env::var_os("STRAINVUE_DEBUG").is_some();
+        let (u_base, u_unit) = (&start.u_base, &start.u_unit);
+        let mut warnings = self.p.warnings.clone();
+        warnings.extend(loads.warnings.iter().cloned());
+
+        // A factor beyond a million means the loads barely stress the part (for example
+        // they sit on held faces): report "does not fail" rather than a silly number.
+        let est_first = critical_multiplier(mesh, model, u_unit, Some(u_base), 1.0, 1e6);
+        let est_break = critical_multiplier(mesh, model, u_unit, Some(u_base), ult_scale, 1e6);
+
+        let mut steps = 0usize;
+        let mut first: Option<(f64, usize, FailureMode)> = None;
+        let mut brk: Option<f64> = None;
+        let base = crate::process::utilisation(mesh, model, u_base, 1.0);
+        let unloaded = (base.1 >= 1.0).then_some(base.1);
+        let base_step = |event: StepEvent| Step {
+            kg: 0.0,
+            u: u_base.iter().map(|v| *v as f32).collect(),
+            utilisation: base.0.clone(),
+            peak: base.1,
+            peak_node: base.2,
+            mode: base.3,
+            contact: sess.contact_fraction(),
+            bolts: sess.bolt_tensions(),
+            iterations: 0,
+            seconds: 0.0,
+            event,
+        };
+        if let Some(peak) = unloaded {
+            // Nothing to ramp: it is already over its strength before any weight is added.
+            first = Some((0.0, base.2, base.3));
+            brk = (peak >= ult_scale).then_some(0.0);
+            if live {
+                let _ = emit(base_step(StepEvent::FirstFailure));
+            }
+        } else if !live && !nonlinear {
+            first = est_first;
+            brk = est_break.map(|b| b.0);
+        } else {
+            let mut go = emit(base_step(StepEvent::Holding));
+            // Utilisation of the session's current state, computed once per solve.
+            let cache: std::cell::RefCell<Option<Utilisation>> = Default::default();
+            let snapshot = |sess: &crate::contact::Session, kg: f64, it: usize, t: f64, event: StepEvent| {
+                let (util, peak, node, mode) =
+                    cache.borrow_mut().take().unwrap_or_else(|| crate::process::utilisation(mesh, model, &sess.u, 1.0));
+                Step {
+                    kg,
+                    u: sess.u.iter().map(|v| *v as f32).collect(),
+                    utilisation: util,
+                    peak,
+                    peak_node: node,
+                    mode,
+                    contact: sess.contact_fraction(),
+                    bolts: sess.bolt_tensions(),
+                    iterations: it,
+                    seconds: t,
+                    event,
                 }
-                // Leave the session at the crossing for the snapshot.
-                if best.0 != at {
-                    peak_at(sess, best.0, scale);
-                }
-                best
             };
-        let t = std::time::Instant::now();
-        let mut go = emit(snapshot(&sess, 0.0, 0, 0.0, StepEvent::Holding));
-        // Step plan: ~18 steps to the estimated first failure, ~8 more to the break.
-        let est1 = est_first.map(|e| e.0);
-        let est2 = est_break.map(|e| e.0);
-        let mut dm = est1.map_or(display_kg.max(1.0) * 1.2 / 18.0, |e| e * 1.000_001 / 18.0);
-        let end_nothing = est1.is_none().then(|| display_kg.max(1.0) * 1.2);
-        let mut m = 0.0;
-        let mut peak_prev = (0.0, crate::process::utilisation(mesh, &model, &sess.u, 1.0).1);
-        let mut peak_prev_b = (0.0, peak_prev.1 / ult_scale);
-        while go && steps < 400 {
-            let mn = m + dm;
-            let (pk, _, _, it) = peak_at(&mut sess, mn, 1.0);
-            let pk_b = pk / ult_scale;
-            steps += 1;
-            if first.is_none() && pk >= 1.0 {
-                let c = crossing(&mut sess, peak_prev, (mn, pk), 1.0, &mut steps);
-                first = Some(c);
-                let ev = if ult_scale > 1.0 { StepEvent::FirstFailure } else { StepEvent::Break };
-                go = emit(snapshot(&sess, c.0, it, t.elapsed().as_secs_f64(), ev));
-                if ult_scale <= 1.0 {
-                    brk = Some(c.0);
+            // Utilisation peak at load m (solving there); strengths scaled by `scale`. The
+            // criteria are homogeneous in stress / strength, so scaling the strength divides
+            // the utilisation.
+            let diverged = std::cell::Cell::new(None::<f64>);
+            let peak_at =
+                |sess: &mut crate::contact::Session, m: f64, scale: f64| -> (f64, usize, FailureMode, usize) {
+                    let ts = std::time::Instant::now();
+                    // Linear model (no contact, no preload): superposition is exact, so a step
+                    // is u_base + m·u_unit, no solve needed. Nonlinear: a real (warm) solve.
+                    let iterations = if nonlinear {
+                        let (_, st, _) = sess.solve(&ext(m));
+                        if !st.converged && diverged.get().is_none() {
+                            diverged.set(Some(m));
+                        }
+                        st.iterations
+                    } else {
+                        for ((u, b), d) in sess.u.iter_mut().zip(u_base).zip(u_unit) {
+                            *u = b + m * d;
+                        }
+                        0
+                    };
+                    let tu = std::time::Instant::now();
+                    let r = crate::process::utilisation(mesh, model, &sess.u, 1.0);
+                    if dbg {
+                        eprintln!(
+                            "    solve {:.1} ms, utilisation {:.1} ms",
+                            (tu - ts).as_secs_f64() * 1e3,
+                            tu.elapsed().as_secs_f64() * 1e3
+                        );
+                    }
+                    let out = (r.1 / scale, r.2, r.3, iterations);
+                    *cache.borrow_mut() = Some(r);
+                    out
+                };
+            // Regula falsi (Illinois) for peak(m) = 1 on [lo, hi]; returns the crossing.
+            let crossing =
+                |sess: &mut crate::contact::Session, lo: (f64, f64), hi: (f64, f64), scale: f64, steps: &mut usize| {
+                    let (mut a, mut fa) = (lo.0, lo.1 - 1.0);
+                    let (mut b, mut fb) = (hi.0, hi.1 - 1.0);
+                    let mut best = (b, 0usize, FailureMode::Strength);
+                    let mut side = 0;
+                    let mut at = b;
+                    for _ in 0..12 {
+                        let m = if (fb - fa).abs() > 1e-300 { b - fb * (b - a) / (fb - fa) } else { 0.5 * (a + b) };
+                        let m = m.clamp(a + 1e-6 * (b - a), b);
+                        let (pk, node, mode, _) = peak_at(sess, m, scale);
+                        if dbg {
+                            eprintln!("    crossing: m {m:.4} peak {pk:.5} [{a:.4} {fa:.4}] [{b:.4} {fb:.4}]");
+                        }
+                        at = m;
+                        *steps += 1;
+                        let f = pk - 1.0;
+                        if f.abs() < 2e-4 {
+                            best = (m, node, mode);
+                            break;
+                        }
+                        if f >= 0.0 {
+                            best = (m, node, mode);
+                            b = m;
+                            fb = f;
+                            if side == 1 {
+                                fa *= 0.5;
+                            }
+                            side = 1;
+                        } else {
+                            a = m;
+                            fa = f;
+                            if side == -1 {
+                                fb *= 0.5;
+                            }
+                            side = -1;
+                        }
+                        if (b - a) < 1e-5 * b {
+                            break;
+                        }
+                    }
+                    // Leave the session at the crossing for the snapshot.
+                    if best.0 != at {
+                        peak_at(sess, best.0, scale);
+                    }
+                    best
+                };
+            let t = std::time::Instant::now();
+            // Step plan: ~18 steps to the estimated first failure, ~8 more to the break.
+            let est1 = est_first.map(|e| e.0);
+            let est2 = est_break.map(|e| e.0);
+            let mut dm = est1.map_or(display_kg.max(1.0) * 1.2 / 18.0, |e| e * 1.000_001 / 18.0);
+            let end_nothing = est1.is_none().then(|| display_kg.max(1.0) * 1.2);
+            let mut m = 0.0;
+            let mut peak_prev = (0.0, base.1);
+            let mut peak_prev_b = (0.0, base.1 / ult_scale);
+            // Where the ramp is expected to end, for the progress bar.
+            let goal = if ult_scale > 1.0 { est2.or(est1) } else { est1 }.or(end_nothing).unwrap_or(1.0);
+            while go && steps < 400 {
+                let mn = m + dm;
+                sv_fem::monitor::stage("Raising the load", Some(mn / goal));
+                let (pk, _, _, it) = peak_at(sess, mn, 1.0);
+                if sv_fem::monitor::cancelled() {
                     break;
                 }
-                m = c.0;
-                peak_prev = (m, 1.0);
-                peak_prev_b = (m, 1.0 / ult_scale);
-                if let Some(e2) = est2.filter(|e| *e > m) {
-                    dm = (e2 * 1.000_001 - m) / 8.0;
+                if let Some(at) = diverged.get() {
+                    bail!(
+                        "the solver stopped converging at {at:.3}× the loads; the results past that point would be meaningless"
+                    );
                 }
-                continue;
-            }
-            if first.is_some() && pk_b >= 1.0 {
-                let c = crossing(&mut sess, peak_prev_b, (mn, pk_b), ult_scale, &mut steps);
-                brk = Some(c.0);
-                let _ = emit(snapshot(&sess, c.0, it, t.elapsed().as_secs_f64(), StepEvent::Break));
-                break;
-            }
-            go = emit(snapshot(&sess, mn, it, t.elapsed().as_secs_f64(), StepEvent::Holding));
-            if dbg {
-                eprintln!("  step {steps}: {mn:.3} kg, peak {pk:.4}, {it} PCG it");
-            }
-            peak_prev = (mn, pk);
-            peak_prev_b = (mn, pk_b);
-            m = mn;
-            if end_nothing.is_some_and(|e| m >= e) {
-                break;
+                let pk_b = pk / ult_scale;
+                steps += 1;
+                if first.is_none() && pk >= 1.0 {
+                    let c = crossing(sess, peak_prev, (mn, pk), 1.0, &mut steps);
+                    first = Some(c);
+                    let ev = if ult_scale > 1.0 { StepEvent::FirstFailure } else { StepEvent::Break };
+                    go = emit(snapshot(sess, c.0, it, t.elapsed().as_secs_f64(), ev));
+                    if ult_scale <= 1.0 {
+                        brk = Some(c.0);
+                        break;
+                    }
+                    m = c.0;
+                    peak_prev = (m, 1.0);
+                    peak_prev_b = (m, 1.0 / ult_scale);
+                    if let Some(e2) = est2.filter(|e| *e > m) {
+                        dm = (e2 * 1.000_001 - m) / 8.0;
+                    }
+                    continue;
+                }
+                if first.is_some() && pk_b >= 1.0 {
+                    let c = crossing(sess, peak_prev_b, (mn, pk_b), ult_scale, &mut steps);
+                    brk = Some(c.0);
+                    let _ = emit(snapshot(sess, c.0, it, t.elapsed().as_secs_f64(), StepEvent::Break));
+                    break;
+                }
+                go = emit(snapshot(sess, mn, it, t.elapsed().as_secs_f64(), StepEvent::Holding));
+                if dbg {
+                    eprintln!("  step {steps}: {mn:.3} kg, peak {pk:.4}, {it} PCG it");
+                }
+                peak_prev = (mn, pk);
+                peak_prev_b = (mn, pk_b);
+                m = mn;
+                if end_nothing.is_some_and(|e| m >= e) {
+                    break;
+                }
             }
         }
-    }
 
-    let part_volume: f64 = (0..mesh.tets.len())
-        .map(|e| {
-            let x = mesh.element_coords(e);
-            sv_fem::tet10::GAUSS4.iter().map(|&(p, w)| w * sv_fem::tet10::gradients(&x, p).1).sum::<f64>()
-        })
-        .sum();
-    let part_mass_kg = mat.density.map_or(0.0, |r| r * part_volume * 1000.0);
-    let gov = first.map(|(m, _, mode)| {
-        (m, if mode == FailureMode::Delamination { Governing::Delamination } else { Governing::Strength })
-    });
-    let result = TestResult {
-        mesh_dofs: 3 * mesh.nodes.len(),
-        element_size,
-        first_failure_kg: first.map(|f| f.0),
-        first_failure_mode: first.map(|f| f.2),
-        first_failure_at: first.map(|f| mesh.nodes[f.1]),
-        break_kg: brk,
-        buckling_kg: None,
-        capacity_kg: gov.map(|g| g.0),
-        governing: gov.map(|g| g.1),
-        part_mass_kg,
-        error_estimate,
-        seconds: t0.elapsed().as_secs_f64(),
-        steps,
-        nonlinear,
-        unloaded_utilisation: unloaded,
-        warnings,
-    };
-    drop(sess);
-    let fields = TestFields { u_unit, u_self: u_base, mesh: p.mesh };
-    Ok((result, fields))
+        let part_volume: f64 = (0..mesh.tets.len())
+            .map(|e| {
+                let x = mesh.element_coords(e);
+                sv_fem::tet10::GAUSS4.iter().map(|&(p, w)| w * sv_fem::tet10::gradients(&x, p).1).sum::<f64>()
+            })
+            .sum();
+        let part_mass_kg = mat.density.map_or(0.0, |r| r * part_volume * 1000.0);
+        let gov = first.map(|(m, _, mode)| {
+            (m, if mode == FailureMode::Delamination { Governing::Delamination } else { Governing::Strength })
+        });
+        let result = TestResult {
+            mesh_dofs: 3 * mesh.nodes.len(),
+            element_size,
+            first_failure_kg: first.map(|f| f.0),
+            first_failure_mode: first.map(|f| f.2),
+            first_failure_at: first.map(|f| mesh.nodes[f.1]),
+            break_kg: brk,
+            buckling_kg: None,
+            capacity_kg: gov.map(|g| g.0),
+            governing: gov.map(|g| g.1),
+            part_mass_kg,
+            error_estimate: start.error_estimate,
+            seconds: t0.elapsed().as_secs_f64(),
+            steps,
+            nonlinear,
+            unloaded_utilisation: unloaded,
+            warnings,
+        };
+        let fields = TestFields { u_unit: u_unit.clone(), u_self: u_base.clone(), mesh: mesh.clone() };
+        Ok((result, fields))
+    }
 }
 
 #[cfg(test)]
@@ -548,5 +730,40 @@ where = { plane = { axis = "x", value = 0.0 } }
         assert!(steps.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 >= w[0].1 - 1e-9));
         assert_eq!(steps.iter().filter(|s| s.2 == StepEvent::FirstFailure).count(), 1);
         assert_eq!(steps.last().unwrap().2, StepEvent::Break);
+    }
+
+    #[test]
+    fn a_second_body_without_support_is_reported_at_once() {
+        // Two bars side by side, as an assembly exported as separate solids: only the
+        // first is held. Before, the solver ground to its iteration limit on a singular
+        // system; now preparing the study says which body floats.
+        let text = r#"
+[geometry]
+type = "box"
+size = [100.0, 10.0, 10.0]
+cells = [10, 2, 2]
+[material]
+name = "steel-1018"
+[[constraint]]
+type = "fixed"
+where = { plane = { axis = "x", value = 0.0 } }
+[[load]]
+type = "force"
+where = { plane = { axis = "x", value = 100.0 } }
+vector = [0.0, 0.0, -100.0]
+"#;
+        let study = Study::from_toml(text).unwrap();
+        let one = crate::build_mesh(&study, Path::new(".")).unwrap();
+        let mut two = one.clone();
+        let off = one.nodes.len() as u32;
+        two.nodes.extend(one.nodes.iter().map(|p| [p[0] + 120.0, p[1], p[2]]));
+        two.tets.extend(one.tets.iter().map(|t| t.map(|v| v + off)));
+        let t = std::time::Instant::now();
+        let err = ramp_loads(&study, two, 0.0, 3.0, &mut |_| true, true).err().expect("must fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("2 separate bodies") && msg.contains("1 of them is not held"), "{msg}");
+        assert!(t.elapsed().as_secs_f64() < 5.0);
+        // The single body still runs.
+        assert!(ramp_loads(&study, one, 0.0, 3.0, &mut |_| true, false).is_ok());
     }
 }

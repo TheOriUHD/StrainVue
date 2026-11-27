@@ -1,4 +1,4 @@
-//! StrainVue project files (`.strainview`): one file holding everything a project
+//! StrainVue project files (`.strainvue`): one file holding everything a project
 //! needs — the study (material, supports, loads, placement, settings), the imported part
 //! file itself, and the meshed part so a project opens without meshing again.
 //!
@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use sv_mesh::{FaceGroup, Mesh};
 
 /// File extension of project files.
-pub const EXTENSION: &str = "strainview";
+pub const EXTENSION: &str = "strainvue";
+/// Extension used by earlier builds; such files still open.
+pub const LEGACY_EXTENSION: &str = "strainview";
 const MAGIC: &str = "STRAINVIEW 1";
 const MESH_MAGIC: &[u8; 8] = b"SVMESH01";
 
@@ -27,10 +29,11 @@ pub struct Project {
     pub mesh: Option<Mesh>,
 }
 
-/// Project name from its path ("bracket.strainview" → "bracket").
+/// Project name from its path ("bracket.strainvue" → "bracket").
 pub fn name_of(path: &Path) -> String {
     let n = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     n.strip_suffix(&format!(".{EXTENSION}"))
+        .or_else(|| n.strip_suffix(&format!(".{LEGACY_EXTENSION}")))
         .or_else(|| n.strip_suffix(".svs.toml"))
         .or_else(|| n.strip_suffix(".toml"))
         .map(str::to_string)
@@ -38,7 +41,7 @@ pub fn name_of(path: &Path) -> String {
 }
 
 pub fn is_project(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION))
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION) || e.eq_ignore_ascii_case(LEGACY_EXTENSION))
 }
 
 /// Open a project file, or a plain `.svs.toml` study (whose paths resolve next to it).
@@ -69,7 +72,14 @@ pub fn open(path: &Path) -> Result<Project> {
         }
     }
     let mesh = match (part, entries.iter().find(|(n, _)| n == "mesh.bin")) {
-        (Some((_, data)), Some((_, m))) => decode_mesh(m, mesh_key(data, study.mesh.size)),
+        // A stored mesh with seams (from an older StrainVue's mesher fallback) is
+        // dropped, so the part is meshed again.
+        (Some((_, data)), Some((_, m))) => decode_mesh(m, mesh_key(data, study.mesh.size, study.mesh.merge_gap))
+            .filter(|m| sv_geom::seam_nodes(m) == 0)
+            .map(|mut m| {
+                crate::straighten_inverted(&mut m);
+                m
+            }),
         _ => None,
     };
     Ok(Project { study, base, mesh })
@@ -105,7 +115,7 @@ pub fn save(path: &Path, study: &Study, base: &Path, mesh: Option<&Mesh>) -> Res
     let toml = study.to_toml()?;
     entries.insert(0, ("project.toml".into(), toml.into_bytes()));
     if let (Some(m), Some(data)) = (mesh, &part_bytes) {
-        entries.push(("mesh.bin".into(), encode_mesh(m, mesh_key(data, study.mesh.size))));
+        entries.push(("mesh.bin".into(), encode_mesh(m, mesh_key(data, study.mesh.size, study.mesh.merge_gap))));
     }
     let mut out = format!("{MAGIC}\n").into_bytes();
     for (name, data) in &entries {
@@ -150,11 +160,12 @@ fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
-fn mesh_key(part: &[u8], size: f64) -> u64 {
-    fnv(part) ^ size.to_bits().rotate_left(17) ^ (crate::FEATURE_ANGLE_DEG.to_bits())
+pub(crate) fn mesh_key(part: &[u8], size: f64, merge_gap: f64) -> u64 {
+    let merge = if merge_gap > 0.0 { merge_gap.to_bits().rotate_left(29) } else { 0 };
+    fnv(part) ^ size.to_bits().rotate_left(17) ^ (crate::FEATURE_ANGLE_DEG.to_bits()) ^ merge
 }
 
-fn encode_mesh(m: &Mesh, key: u64) -> Vec<u8> {
+pub(crate) fn encode_mesh(m: &Mesh, key: u64) -> Vec<u8> {
     let mut b = Vec::with_capacity(16 + m.nodes.len() * 24 + m.tets.len() * 40);
     b.extend_from_slice(MESH_MAGIC);
     b.extend_from_slice(&key.to_le_bytes());
@@ -187,7 +198,7 @@ fn encode_mesh(m: &Mesh, key: u64) -> Vec<u8> {
     b
 }
 
-fn decode_mesh(b: &[u8], key: u64) -> Option<Mesh> {
+pub(crate) fn decode_mesh(b: &[u8], key: u64) -> Option<Mesh> {
     struct R<'a>(&'a [u8]);
     impl R<'_> {
         fn take(&mut self, n: usize) -> Option<&[u8]> {
@@ -250,6 +261,15 @@ mod tests {
     }
 
     #[test]
+    fn new_and_legacy_extensions_are_projects() {
+        for f in ["bracket.strainvue", "bracket.strainview", "bracket.StrainVue"] {
+            assert!(is_project(Path::new(f)), "{f}");
+            assert_eq!(name_of(Path::new(f)).to_ascii_lowercase(), "bracket");
+        }
+        assert!(!is_project(Path::new("bracket.step")));
+    }
+
+    #[test]
     fn project_round_trip_keeps_part_mesh_and_placement() {
         let dir = scratch("roundtrip");
         // A "part" file: any bytes will do for the container; meshing is not exercised.
@@ -272,7 +292,7 @@ name = "al-6061-t6"
             &dir,
         )
         .unwrap();
-        let file = dir.join("My bracket.strainview");
+        let file = dir.join("My bracket.strainvue");
         save(&file, &study, &dir, Some(&mesh)).unwrap();
         // The part is inside: the original can go away.
         std::fs::remove_file(dir.join("widget.stl")).unwrap();

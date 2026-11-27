@@ -132,9 +132,9 @@ fn spectral_radius_dinv_a(a: &Csr, inv_diag: &[f64]) -> f64 {
     let mut lambda = 1.0;
     for _ in 0..20 {
         let nv = dot(&v, &v).sqrt();
-        v.par_iter_mut().for_each(|x| *x /= nv);
+        v.par_iter_mut().with_min_len(crate::solver::PAR_MIN).for_each(|x| *x /= nv);
         a.spmv(&v, &mut w);
-        w.par_iter_mut().zip(inv_diag).for_each(|(x, d)| *x *= d);
+        w.par_iter_mut().zip(inv_diag).with_min_len(crate::solver::PAR_MIN).for_each(|(x, d)| *x *= d);
         lambda = dot(&w, &w).sqrt();
         std::mem::swap(&mut v, &mut w);
     }
@@ -382,18 +382,31 @@ impl Amg {
         let mut rho = 1.0 / sigma;
         l.a.spmv(&l.x, &mut l.tmp);
         let (b, inv) = (&l.b, &l.inv_diag);
-        l.res.par_iter_mut().zip(&l.tmp).zip(b).for_each(|((r, ax), bi)| *r = bi - ax);
-        l.d.par_iter_mut().zip(&l.res).zip(inv).for_each(|((d, r), di)| *d = r * di / theta);
+        l.res
+            .par_iter_mut()
+            .zip(&l.tmp)
+            .zip(b)
+            .with_min_len(crate::solver::PAR_MIN)
+            .for_each(|((r, ax), bi)| *r = bi - ax);
+        l.d.par_iter_mut()
+            .zip(&l.res)
+            .zip(inv)
+            .with_min_len(crate::solver::PAR_MIN)
+            .for_each(|((d, r), di)| *d = r * di / theta);
         for i in 0..degree {
-            l.x.par_iter_mut().zip(&l.d).for_each(|(x, d)| *x += d);
+            l.x.par_iter_mut().zip(&l.d).with_min_len(crate::solver::PAR_MIN).for_each(|(x, d)| *x += d);
             if i + 1 == degree {
                 break;
             }
             l.a.spmv(&l.d, &mut l.tmp);
-            l.res.par_iter_mut().zip(&l.tmp).for_each(|(r, ad)| *r -= ad);
+            l.res.par_iter_mut().zip(&l.tmp).with_min_len(crate::solver::PAR_MIN).for_each(|(r, ad)| *r -= ad);
             let rho_new = 1.0 / (2.0 * sigma - rho);
             let (c1, c2) = (rho_new * rho, 2.0 * rho_new / delta);
-            l.d.par_iter_mut().zip(&l.res).zip(inv).for_each(|((d, r), di)| *d = c1 * *d + c2 * r * di);
+            l.d.par_iter_mut()
+                .zip(&l.res)
+                .zip(inv)
+                .with_min_len(crate::solver::PAR_MIN)
+                .for_each(|((d, r), di)| *d = c1 * *d + c2 * r * di);
             rho = rho_new;
         }
     }
@@ -411,7 +424,12 @@ impl Amg {
             l.x.fill(0.0);
             Self::chebyshev(l, degree);
             l.a.spmv(&l.x, &mut l.tmp);
-            l.res.par_iter_mut().zip(&l.tmp).zip(&l.b).for_each(|((r, ax), b)| *r = b - ax);
+            l.res
+                .par_iter_mut()
+                .zip(&l.tmp)
+                .zip(&l.b)
+                .with_min_len(crate::solver::PAR_MIN)
+                .for_each(|((r, ax), b)| *r = b - ax);
         }
         let (fine, coarse) = self.levels.split_at_mut(k + 1);
         let (lf, lc) = (&mut fine[k], &mut coarse[0]);
