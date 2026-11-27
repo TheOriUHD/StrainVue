@@ -115,6 +115,10 @@ fn rail(ui: &mut egui::Ui, rect: Rect, t: &mut f64) -> (bool, bool) {
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         ui.spacing_mut().slider_width = rect.width() - 4.0;
         let r = ui.add(egui::Slider::new(t, 0.0..=1.0).show_value(false));
+        if let Some(name) = ui.data(|d| d.get_temp::<String>(theme::row_label_id())) {
+            let v = *t;
+            r.widget_info(|| egui::WidgetInfo::slider(true, v, &name));
+        }
         // egui's slider only senses drags; listen for the double-click on top of it.
         let c = ui.interact(r.rect, r.id.with("double"), Sense::click());
         out = (r.changed(), c.double_clicked() || r.double_clicked());
@@ -151,6 +155,14 @@ pub fn number<T: egui::emath::Numeric>(
     build: impl FnOnce(egui::DragValue<'_>) -> egui::DragValue<'_>,
 ) -> bool {
     let r = ui.add(build(egui::DragValue::new(value)));
+    if let Some(name) = ui.data(|d| d.get_temp::<String>(theme::row_label_id())) {
+        let v = value.to_f64();
+        r.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(egui::Role::SpinButton, true, &name);
+            info.value = Some(v);
+            info
+        });
+    }
     let changed = r.changed();
     reset_on_double_click(ui, &r, value, default) || changed
 }

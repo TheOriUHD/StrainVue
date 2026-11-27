@@ -215,9 +215,19 @@ pub fn row<R>(ui: &mut egui::Ui, label: &str, value: impl FnOnce(&mut egui::Ui) 
             FontId::proportional(12.5),
             TEXT_DIM,
         );
-        value(ui)
+        // Controls in the row take its label as their accessible name.
+        let key = row_label_id();
+        ui.data_mut(|d| d.insert_temp(key, label.to_string()));
+        let out = value(ui);
+        ui.data_mut(|d| d.remove::<String>(key));
+        out
     })
     .inner
+}
+
+/// Where [`row`] leaves its label for the controls inside it.
+pub fn row_label_id() -> egui::Id {
+    egui::Id::unique("theme_row_label")
 }
 
 /// Read-only value text.

@@ -1009,14 +1009,33 @@ impl App {
     /// Name tags on the supports and loads, with a leader to the spot.
     fn draw_labels(&self, ui: &egui::Ui, rect: Rect) {
         let painter = ui.painter().with_clip_rect(rect);
-        for (text, color, p) in &self.labels {
-            let Some(sp) = self.to_screen(rect, *p) else { continue };
+        for (text, color, points) in &self.labels {
+            let spots: Vec<Pos2> = points.iter().filter_map(|p| self.to_screen(rect, *p)).collect();
+            if spots.is_empty() {
+                continue;
+            }
             let font = FontId::proportional(12.0);
             let galley = painter.layout_no_wrap(text.clone(), font, Color32::WHITE);
-            let tag = Rect::from_min_size(sp + Vec2::new(14.0, -32.0), galley.size() + Vec2::new(14.0, 8.0));
-            painter.line_segment([sp, Pos2::new(tag.left(), tag.bottom())], Stroke::new(1.5, *color));
-            painter.circle_filled(sp, 3.5, *color);
-            painter.circle_stroke(sp, 3.5, Stroke::new(1.0, Color32::from_black_alpha(160)));
+            // One tag: beside a single spot, or above the middle of several, with a leader to
+            // each so it reads as one item acting in several places.
+            let tag = if spots.len() == 1 {
+                Rect::from_min_size(spots[0] + Vec2::new(14.0, -32.0), galley.size() + Vec2::new(14.0, 8.0))
+            } else {
+                let mid = spots.iter().fold(Vec2::ZERO, |a, p| a + p.to_vec2()) / spots.len() as f32;
+                let top = spots.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+                let size = galley.size() + Vec2::new(14.0, 8.0);
+                Rect::from_center_size(Pos2::new(mid.x, top - 40.0), size)
+            };
+            for sp in &spots {
+                let to = if spots.len() == 1 {
+                    Pos2::new(tag.left(), tag.bottom())
+                } else {
+                    Pos2::new(tag.center().x.clamp(tag.left() + 6.0, tag.right() - 6.0), tag.bottom())
+                };
+                painter.line_segment([*sp, to], Stroke::new(1.5, *color));
+                painter.circle_filled(*sp, 3.5, *color);
+                painter.circle_stroke(*sp, 3.5, Stroke::new(1.0, Color32::from_black_alpha(160)));
+            }
             painter.rect_filled(tag, CornerRadius::same(3), Color32::from_rgba_unmultiplied(0x16, 0x17, 0x1A, 230));
             painter.rect_filled(Rect::from_min_size(tag.min, Vec2::new(3.0, tag.height())), CornerRadius::ZERO, *color);
             painter.galley(tag.min + Vec2::new(8.0, 4.0), galley, Color32::WHITE);

@@ -135,7 +135,8 @@ pub struct App {
     /// Face under the pointer (click target feedback).
     hover: Option<String>,
     /// Words on the model: (text, colour, anchor point).
-    labels: Vec<(String, egui::Color32, [f64; 3])>,
+    /// (text, colour, the points it labels: one per separate area).
+    labels: Vec<(String, egui::Color32, Vec<[f64; 3]>)>,
     /// Faces clicked but not yet used (a hole counts as all its faces).
     face_sel: Vec<String>,
     face_sel_pos: Option<Pos2>,
@@ -203,6 +204,79 @@ fn face_centroid(model: &Model, sel: &Selector) -> Option<([f64; 3], [f64; 3])> 
     }
     let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
     (area > 0.0).then(|| (c.map(|v| v / area), if nl > 0.0 { n.map(|v| v / nl) } else { [0.0; 3] }))
+}
+
+/// One connected area of a selection (faces that touch each other).
+pub(super) struct Patch {
+    pub groups: Vec<String>,
+    pub centroid: [f64; 3],
+    pub area: f64,
+}
+
+/// The separate areas a selection covers: its face groups joined where they share a node.
+/// A load on two hooks is one load on two patches.
+fn patches_of(model: &Model, sel: &Selector) -> Vec<Patch> {
+    let Selector::Groups(groups) = sel else { return Vec::new() };
+    let mut items: Vec<(String, std::collections::HashSet<u32>, [f64; 3], f64)> = Vec::new();
+    for g in groups {
+        let one = Selector::Groups(vec![g.clone()]);
+        let Ok(faces) = select_faces(&model.mesh, &model.surface.faces, &one) else { continue };
+        let nodes: std::collections::HashSet<u32> = faces.iter().flat_map(|f| f.nodes[..3].to_vec()).collect();
+        let (mut c, mut a) = ([0.0; 3], 0.0);
+        for f in &faces {
+            let (t, _) = model.mesh.face_triangle(f);
+            let u = [0, 1, 2].map(|k| t[1][k] - t[0][k]);
+            let v = [0, 1, 2].map(|k| t[2][k] - t[0][k]);
+            let x = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            let ar = 0.5 * (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
+            for k in 0..3 {
+                c[k] += ar * (t[0][k] + t[1][k] + t[2][k]) / 3.0;
+            }
+            a += ar;
+        }
+        items.push((g.clone(), nodes, c, a));
+    }
+    // Union-find over groups that share a node.
+    let n = items.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn root(p: &mut [usize], i: usize) -> usize {
+        let mut r = i;
+        while p[r] != r {
+            r = p[r];
+        }
+        p[i] = r;
+        r
+    }
+    for i in 0..n {
+        for j in i + 1..n {
+            if !items[i].1.is_disjoint(&items[j].1) {
+                let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                parent[a] = b;
+            }
+        }
+    }
+    let mut out: Vec<(usize, Patch)> = Vec::new();
+    for i in 0..n {
+        let r = root(&mut parent, i);
+        let (g, _, c, a) = &items[i];
+        match out.iter_mut().find(|(k, _)| *k == r) {
+            Some((_, p)) => {
+                p.groups.push(g.clone());
+                for k in 0..3 {
+                    p.centroid[k] += c[k];
+                }
+                p.area += a;
+            }
+            None => out.push((r, Patch { groups: vec![g.clone()], centroid: *c, area: *a })),
+        }
+    }
+    out.into_iter()
+        .map(|(_, mut p)| {
+            p.centroid = p.centroid.map(|v| v / p.area.max(1e-300));
+            p
+        })
+        .filter(|p| p.area > 0.0)
+        .collect()
 }
 
 fn demo_study() -> Study {
@@ -937,11 +1011,20 @@ impl App {
                 )
                 .collect();
             for item in items {
-                if let Some(sel) = self.selector_of(item)
-                    && let Some((c, _)) = face_centroid(model, sel)
-                {
-                    let (title, _, color) = self.item_summary(item);
-                    labels.push((title, color, c));
+                let Some(sel) = self.selector_of(item) else { continue };
+                let patches = patches_of(model, sel);
+                let (mut title, _, color) = self.item_summary(item);
+                // One load over separate areas is one load: one label pointing at each.
+                if patches.len() > 1 && matches!(item, Item::Load(_)) {
+                    title = format!("{title} · shared");
+                }
+                let anchors: Vec<[f64; 3]> = if patches.is_empty() {
+                    face_centroid(model, sel).map(|c| vec![c.0]).unwrap_or_default()
+                } else {
+                    patches.iter().map(|p| p.centroid).collect()
+                };
+                if !anchors.is_empty() {
+                    labels.push((title, color, anchors));
                 }
             }
             for b in sv_core::bolt_geometry(&self.study, &model.mesh) {
@@ -984,41 +1067,53 @@ impl App {
                 continue;
             }
             let d = dir.map(|v| v / dl);
-            let Some((c, n)) = face_centroid(model, sel) else { continue };
-            let pulls = !hang && (n[0] * d[0] + n[1] * d[1] + n[2] * d[2]) > 0.2;
-            // Through a bolt: the arrow presses on the bolt head, from outside the part.
-            let start = if hang {
-                let back = select_faces(&model.mesh, &model.surface.faces, sel)
-                    .ok()
-                    .map(|fs| {
-                        fs.iter()
-                            .flat_map(|f| f.nodes.iter().map(|&k| model.mesh.nodes[k as usize]))
-                            .map(|p| (p[0] - c[0]) * d[0] + (p[1] - c[1]) * d[1] + (p[2] - c[2]) * d[2])
-                            .fold(0.0f64, f64::min)
-                    })
-                    .unwrap_or(0.0);
-                // Clear of the bolt head (about 0.9 × hole diameter tall with its washer).
-                let head = self.hole_of(sel).map_or(0.05 * r, |h| 1.8 * h.radius);
-                [0, 1, 2].map(|k| c[k] + (back - head) * d[k])
-            } else if pulls {
-                // Start where the faces end along the direction (a hole: its far mouth).
-                let ext = select_faces(&model.mesh, &model.surface.faces, sel)
-                    .ok()
-                    .map(|fs| {
-                        fs.iter()
-                            .flat_map(|f| f.nodes.iter().map(|&k| model.mesh.nodes[k as usize]))
-                            .map(|p| (p[0] - c[0]) * d[0] + (p[1] - c[1]) * d[1] + (p[2] - c[2]) * d[2])
-                            .fold(0.0f64, f64::max)
-                    })
-                    .unwrap_or(0.0);
-                let tail = [0, 1, 2].map(|k| c[k] + (ext + 0.02 * r) * d[k]);
-                [0, 1, 2].map(|k| tail[k] + len * d[k])
-            } else {
-                c
-            };
-            out.push(sv_render::glyph::arrow(start, d, len, amber));
+            // One arrow on each separate area, sized by the share it carries.
+            let patches = patches_of(model, sel);
+            let biggest = patches.iter().map(|p| p.area).fold(0.0, f64::max);
+            for patch in patches {
+                let len = len * (0.55 + 0.45 * patch.area / biggest.max(1e-12));
+                let sel = &Selector::Groups(patch.groups.clone());
+                let Some((c, n)) = face_centroid(model, sel) else { continue };
+                let pulls = !hang && (n[0] * d[0] + n[1] * d[1] + n[2] * d[2]) > 0.2;
+                // Through a bolt: the arrow presses on the bolt head, from outside the part.
+                let start = if hang {
+                    let back = select_faces(&model.mesh, &model.surface.faces, sel)
+                        .ok()
+                        .map(|fs| {
+                            fs.iter()
+                                .flat_map(|f| f.nodes.iter().map(|&k| model.mesh.nodes[k as usize]))
+                                .map(|p| (p[0] - c[0]) * d[0] + (p[1] - c[1]) * d[1] + (p[2] - c[2]) * d[2])
+                                .fold(0.0f64, f64::min)
+                        })
+                        .unwrap_or(0.0);
+                    // Clear of the bolt head (about 0.9 × hole diameter tall with its washer).
+                    let head = self.hole_of(sel).map_or(0.05 * r, |h| 1.8 * h.radius);
+                    [0, 1, 2].map(|k| c[k] + (back - head) * d[k])
+                } else if pulls {
+                    // Start where the faces end along the direction (a hole: its far mouth).
+                    let ext = select_faces(&model.mesh, &model.surface.faces, sel)
+                        .ok()
+                        .map(|fs| {
+                            fs.iter()
+                                .flat_map(|f| f.nodes.iter().map(|&k| model.mesh.nodes[k as usize]))
+                                .map(|p| (p[0] - c[0]) * d[0] + (p[1] - c[1]) * d[1] + (p[2] - c[2]) * d[2])
+                                .fold(0.0f64, f64::max)
+                        })
+                        .unwrap_or(0.0);
+                    let tail = [0, 1, 2].map(|k| c[k] + (ext + 0.02 * r) * d[k]);
+                    [0, 1, 2].map(|k| tail[k] + len * d[k])
+                } else {
+                    c
+                };
+                out.push(sv_render::glyph::arrow(start, d, len, amber));
+            }
         }
         out
+    }
+
+    /// The separate areas a selection covers (see [`patches_of`]).
+    pub(super) fn patches(&self, sel: &Selector) -> Vec<Patch> {
+        self.model.as_ref().map(|m| patches_of(m, sel)).unwrap_or_default()
     }
 
     fn selector_of(&self, item: Item) -> Option<&Selector> {

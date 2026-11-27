@@ -134,3 +134,28 @@ fn walkthrough() {
     click_label(&mut h, "Analysis");
     shot(&mut h, "w15_analysis_menu");
 }
+
+/// Screenshots of a real project's load display: STRAINVUE_PROJECT=<file.strainvue>.
+/// Selects the first load and shows it shared, then split into one per area.
+#[test]
+#[ignore]
+fn project_loads() {
+    let Some(file) = std::env::var_os("STRAINVUE_PROJECT").map(PathBuf::from) else { return };
+    let mut h = Harness::builder()
+        .with_size([1440.0, 900.0])
+        .with_pixels_per_point(2.0)
+        .with_max_steps(10_000)
+        .wgpu()
+        .build_eframe(move |cc| App::new(cc, Some(file.clone())));
+    settle(&mut h);
+    click_label(&mut h, "Setup");
+    // Select the load by clicking one of its faces in the view.
+    let face = match &h.state().study().loads[0].selector() {
+        Some(sv_core::study::Selector::Groups(g)) => g[0].clone(),
+        _ => panic!("load on named faces"),
+    };
+    click_region(&mut h, &face);
+    shot(&mut h, "p1_load_shared");
+    click_label(&mut h, "Each");
+    shot(&mut h, "p2_load_each");
+}

@@ -702,6 +702,7 @@ impl App {
             }
             Item::Load(i) => {
                 changed |= self.load_details(ui, i, sel.as_ref(), hole);
+                changed |= self.shared_or_each(ui, i);
                 widgets::header(ui, "Type", None);
                 let cur = Kind::of_load(&self.study.loads[i]);
                 let (dir, newtons) = load_dir_newtons(&self.study.loads[i]);
@@ -886,6 +887,57 @@ impl App {
             Load::Gravity { .. } => {}
         }
         changed
+    }
+
+    /// A weight or force on several separate areas (two hooks): one amount shared between
+    /// them, or the full amount on each. "Each" splits it into one load per area.
+    fn shared_or_each(&mut self, ui: &mut egui::Ui, i: usize) -> bool {
+        let l = &self.study.loads[i];
+        if !matches!(l, Load::Weight { .. } | Load::Force { .. } | Load::Bolt { .. }) {
+            return false;
+        }
+        let Some(sel) = l.selector().cloned() else { return false };
+        let patches = self.patches(&sel);
+        if patches.len() < 2 {
+            return false;
+        }
+        widgets::header_help(
+            ui,
+            "Applies",
+            None,
+            Some(
+                "Shared: the amount is the total, spread over the areas by their size (one thing hanging \
+                 on both hooks). Each: every area carries the full amount on its own.",
+            ),
+        );
+        let mut each = false;
+        theme::row(ui, "Amount", |ui| {
+            theme::segmented(ui, &mut each, &[(false, "Shared"), (true, "Each")]);
+        });
+        // How the shared total divides, by area.
+        let total: f64 = patches.iter().map(|p| p.area).sum();
+        let (amount, unit) = match l {
+            Load::Weight { mass, .. } => (*mass, "kg"),
+            Load::Force { vector, .. } | Load::Bolt { vector, .. } => (len3(*vector), "N"),
+            _ => (0.0, ""),
+        };
+        let parts: Vec<String> = patches.iter().map(|p| format!("{:.1}", amount * p.area / total)).collect();
+        theme::row(ui, "Split", |ui| ui.label(theme::value_text(format!("{} {unit}", parts.join(" + ")))));
+        if !each {
+            return false;
+        }
+        // Each: one load per area, every one with the full amount.
+        let template = self.study.loads.remove(i);
+        let first = self.study.loads.len();
+        for p in patches {
+            let mut l = template.clone();
+            if let Some(s) = l.selector_mut() {
+                *s = Selector::Groups(p.groups);
+            }
+            self.study.loads.push(l);
+        }
+        self.selected = Some(Item::Load(first));
+        true
     }
 
     /// Area-weighted outward normal of the faces (for "into face").
