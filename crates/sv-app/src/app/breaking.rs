@@ -253,7 +253,7 @@ impl App {
     /// Right panel while the breaking test is shown.
     pub(super) fn ramp_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Breaking test").strong().size(15.0).color(Color32::WHITE));
+            ui.label(RichText::new("Breaking test").family(theme::semibold()).size(14.0).color(Color32::WHITE));
             if self.ramp.running() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::tool_button(ui, "Stop", false).clicked() {
@@ -263,11 +263,6 @@ impl App {
                 });
             }
         });
-        ui.label(
-            RichText::new("Your loads rise together until the part fails. Own weight stays as it is.")
-                .size(12.5)
-                .color(TEXT_DIM),
-        );
         ui.add_space(6.0);
         if let Some(e) = &self.ramp.error {
             let color = if e == "Stopped." { TEXT_DIM } else { DANGER };
@@ -340,12 +335,19 @@ impl App {
         if let Some(r) = &self.ramp.result {
             for w in &r.warnings {
                 ui.add_space(4.0);
-                ui.label(RichText::new(format!("⚠ {w}")).size(12.5).color(WARN));
+                ui.label(RichText::new(format!("⚠ {w}")).size(12.0).color(WARN));
             }
             theme::section(ui, "Failure loads");
             let f = |v: Option<f64>| v.map_or("—".to_string(), |x| fmt_factor(&study, x));
             theme::row(ui, "First damage", |ui| ui.label(theme::value_text(f(r.first_failure_kg))));
-            theme::row(ui, "Breaks (est.)", |ui| ui.label(theme::value_text(f(r.break_kg))));
+            theme::row(ui, "Breaks (est.)", |ui| {
+                ui.label(theme::value_text(f(r.break_kg)));
+                super::widgets::help(
+                    ui,
+                    "Linear-elastic model with typical material data. Metals carry more after first yield; \
+                     plastics creep under sustained load. Aim for 2× or more.",
+                );
+            });
             theme::row(ui, "Buckles", |ui| {
                 if self.ramp.buckling_done {
                     ui.label(theme::value_text(f(self.ramp.buckling)))
@@ -367,19 +369,11 @@ impl App {
                 theme::row(ui, name, |ui| {
                     let col = if t > proof { DANGER } else { TEXT };
                     ui.label(
-                        RichText::new(format!("{:.2} kN ({:.0} % proof)", t / 1000.0, 100.0 * t / proof))
-                            .monospace()
-                            .color(col),
+                        RichText::new(format!("{:.2} kN ({:.0} % proof)", t / 1000.0, 100.0 * t / proof)).color(col),
                     )
                 });
             }
         }
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new("Elastic material, typical data. Metals carry more after first yield; plastics creep. Aim for 2× or more.")
-                .size(12.0)
-                .color(TEXT_FAINT),
-        );
     }
 
     /// Timeline along the bottom of the view: drag or click to scrub through the solved
@@ -506,9 +500,8 @@ impl App {
                         ui.vertical(|ui| {
                             ui.label(
                                 RichText::new(fmt_factor(&study, self.ramp.show))
-                                    .monospace()
-                                    .strong()
-                                    .size(13.5)
+                                    .family(theme::semibold())
+                                    .size(12.5)
                                     .color(Color32::WHITE),
                             );
                             let follow = self.ramp.running() && self.ramp.scrubbing;
@@ -543,16 +536,17 @@ impl App {
             .show(ui.ctx(), |ui| {
                 theme::overlay_frame().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("LOAD").size(11.0).color(TEXT_DIM).strong());
+                        ui.label(RichText::new("LOAD").size(11.0).color(TEXT_DIM).family(theme::semibold()));
                         if self.ramp.running() {
-                            ui.label(RichText::new("● LIVE").size(11.0).color(DANGER).strong());
+                            ui.label(RichText::new("● LIVE").size(11.0).color(DANGER).family(theme::semibold()));
                         }
                     });
-                    ui.label(RichText::new(fmt_factor(&self.study, m)).size(24.0).strong().color(if failed {
-                        DANGER
-                    } else {
-                        Color32::WHITE
-                    }));
+                    ui.label(
+                        RichText::new(fmt_factor(&self.study, m))
+                            .size(24.0)
+                            .family(theme::semibold())
+                            .color(if failed { DANGER } else { Color32::WHITE }),
+                    );
                     let state = if broken {
                         "BREAKS"
                     } else if failed {
@@ -563,7 +557,11 @@ impl App {
                     } else {
                         "HOLDING"
                     };
-                    ui.label(RichText::new(state).size(12.5).strong().color(if failed { DANGER } else { OK }));
+                    ui.label(RichText::new(state).size(12.0).family(theme::semibold()).color(if failed {
+                        DANGER
+                    } else {
+                        OK
+                    }));
                     ui.add_space(4.0);
                     let (bar, _) = ui.allocate_exact_size(Vec2::new(170.0, 9.0), Sense::hover());
                     for k in 0..34 {
@@ -598,7 +596,7 @@ impl App {
                     sp + Vec2::new(20.0, -18.0),
                     Align2::LEFT_BOTTOM,
                     if broken { "breaks here" } else { "fails here" },
-                    FontId::proportional(13.0),
+                    FontId::proportional(12.5),
                     DANGER,
                 );
                 ui.ctx().request_repaint();
@@ -624,7 +622,7 @@ impl App {
         let p = m.progress();
         let stage = if p.stage.is_empty() { "Starting".to_string() } else { p.stage.clone() };
         ui.horizontal(|ui| {
-            ui.label(RichText::new(&stage).size(12.5).color(TEXT));
+            ui.label(RichText::new(&stage).size(12.0).color(TEXT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let right = match p.overall {
                     Some(f) => format!("{:.0} %", 100.0 * f),
@@ -684,8 +682,11 @@ pub(super) fn verdict(ui: &mut egui::Ui, color: Color32, word: &str, headline: &
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(word).strong().size(13.0).color(color));
-            ui.add(egui::Label::new(RichText::new(headline).size(19.0).strong().color(Color32::WHITE)).wrap());
-            ui.add(egui::Label::new(RichText::new(why).size(12.5).color(TEXT)).wrap());
+            ui.label(RichText::new(word).family(theme::semibold()).size(12.5).color(color));
+            ui.add(
+                egui::Label::new(RichText::new(headline).size(19.0).family(theme::semibold()).color(Color32::WHITE))
+                    .wrap(),
+            );
+            ui.add(egui::Label::new(RichText::new(why).size(12.0).color(TEXT)).wrap());
         });
 }

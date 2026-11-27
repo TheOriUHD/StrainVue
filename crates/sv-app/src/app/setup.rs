@@ -1,10 +1,10 @@
-//! Setup: the top bar, the setup list (left) and the properties of whatever is selected
-//! (right). One workspace; Simple mode shows the everyday choices, Advanced shows all.
+//! Setup: the setup list (left) and the properties of whatever is selected
+//! (right). Everyday choices are in view; finer settings open in sections.
 
 use super::widgets;
 use super::*;
-use crate::theme::{self, BG_BAR, DANGER, TEXT, TEXT_DIM, TEXT_FAINT, WARN};
-use eframe::egui::{Align2, CornerRadius, FontId, Margin, RichText};
+use crate::theme::{self, DANGER, TEXT, TEXT_DIM, TEXT_FAINT, WARN};
+use eframe::egui::{CornerRadius, RichText};
 use sv_core::study::ThermalBcSpec as TB;
 
 pub(super) const C_SUPPORT: Color32 = Color32::from_rgb(0x4C, 0x9A, 0xE6);
@@ -53,7 +53,7 @@ impl Kind {
     pub fn hint(self) -> &'static str {
         match self {
             Kind::Fixed => "Glued, clamped or welded: cannot move",
-            Kind::Screw => "A screw through this hole into a rigid wall",
+            Kind::Screw => "A screw through each hole into a rigid wall",
             Kind::RestsOn => "Sits on a table or wall: pushed, can lift off",
             Kind::Sliding => "Slides along the face, never through it (symmetry)",
             Kind::Moved => "Moved by a set distance",
@@ -124,6 +124,20 @@ impl App {
 
     /// Add a support or load of `kind` on `groups` (empty: the user picks faces next).
     pub(super) fn add_item(&mut self, kind: Kind, groups: Vec<String>) {
+        // Screws and bolt loads go one per hole: several holes picked, several screws.
+        if kind.needs_hole()
+            && let Some(holes) = self.holes_in(&groups).filter(|h| h.len() > 1)
+        {
+            let first = match kind.is_support() {
+                true => Item::Constraint(self.study.constraints.len()),
+                false => Item::Load(self.study.loads.len()),
+            };
+            for h in holes {
+                self.add_item(kind, h);
+            }
+            self.selected = Some(first);
+            return;
+        }
         let on = Selector::Groups(groups.clone());
         let item = if kind.is_support() {
             self.study.constraints.push(Self::constraint_of(kind, None, on));
@@ -139,9 +153,25 @@ impl App {
         };
         self.selected = Some(item);
         self.face_sel.clear();
-        self.picking = groups.is_empty();
+        self.picking = false;
         self.dirty = true;
         self.on_study_changed();
+    }
+
+    /// The groups are whole round holes (one or more): each hole's faces, in order.
+    pub(super) fn holes_in(&self, groups: &[String]) -> Option<Vec<Vec<String>>> {
+        let m = self.model.as_ref()?;
+        if groups.is_empty() {
+            return None;
+        }
+        let mut out: Vec<Vec<String>> = Vec::new();
+        for g in groups {
+            let h = m.holes.iter().find(|h| h.groups.contains(g))?;
+            if !out.iter().any(|o| o == &h.groups) {
+                out.push(h.groups.clone());
+            }
+        }
+        out.iter().all(|h| h.iter().all(|g| groups.contains(g))).then_some(out)
     }
 
     /// The groups form one of the part's round holes.
@@ -241,110 +271,11 @@ impl App {
         sv_core::bolts::fit_hole(&m.mesh, &faces).ok()
     }
 
-    // ---------- top bar ----------
-
-    pub(super) fn top_bar(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            // Logo: back to the home screen.
-            let (mark, resp) = ui.allocate_exact_size(Vec2::new(22.0, 26.0), Sense::click());
-            let m = Rect::from_center_size(mark.center(), Vec2::splat(14.0));
-            ui.painter().rect_filled(m, CornerRadius::ZERO, if resp.hovered() { theme::ACCENT_HOVER } else { theme::ACCENT });
-            ui.painter().rect_filled(m.shrink(4.0), CornerRadius::ZERO, BG_BAR);
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Home"));
-            if resp.on_hover_text("Home: projects and examples").clicked() {
-                self.request(project::Pending::Home, &ctx);
-            }
-            ui.add_space(6.0);
-            ui.label(RichText::new(&self.project_name).strong().size(14.0).color(Color32::WHITE));
-            if self.dirty {
-                ui.label(RichText::new(" •").size(14.0).color(TEXT_DIM)).on_hover_text("Unsaved changes");
-            }
-            ui.add_space(14.0);
-            if theme::tool_button(ui, "New", false).on_hover_text("New project (⌘N)").clicked() {
-                self.request(project::Pending::New, &ctx);
-            }
-            if theme::tool_button(ui, "Open", false).on_hover_text("Open a project (⌘O)").clicked() {
-                self.request(project::Pending::Open(None), &ctx);
-            }
-            if theme::tool_button(ui, "Save", false).on_hover_text("Save the project (⌘S, ⇧⌘S: save as)").clicked() {
-                self.save(false);
-            }
-            if theme::tool_button(ui, "Import", false).on_hover_text("Import a part into this project").clicked() {
-                self.import_dialog(&ctx);
-            }
-            let export = ui.add_enabled_ui(self.model.is_some(), |ui| theme::tool_button(ui, "Export", false)).inner;
-            egui::Popup::menu(&export).show(|ui| {
-                ui.set_min_width(220.0);
-                if ui.button("Image of the view (PNG)…").clicked() {
-                    self.export_png();
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(self.results.is_some() || self.modal.is_some(), egui::Button::new("Results for ParaView (VTU)…"))
-                    .clicked()
-                {
-                    self.export_vtu();
-                    ui.close();
-                }
-                if ui.button("Save as…").clicked() {
-                    self.save(true);
-                    ui.close();
-                }
-            });
-
-            // Centre: the mode switch.
-            let centre = ui.max_rect().center().x;
-            let here = ui.cursor().left();
-            if centre - 70.0 > here {
-                ui.add_space(centre - 70.0 - here);
-            }
-            let mut mode = self.mode;
-            if theme::segmented(ui, &mut mode, &[(Mode::Simple, "Simple"), (Mode::Advanced, "Advanced")]) {
-                self.mode = mode;
-                if mode == Mode::Simple && self.study.study.analysis != Analysis::Static {
-                    self.study.study.analysis = Analysis::Static;
-                }
-                self.scene_key = 0;
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
-                let ready = self.ready_to_test() && !self.busy() && self.study.study.analysis == Analysis::Static;
-                if theme::primary_button(ui, "Breaking test", ready && !self.ramp.running())
-                    .on_hover_text("Raise all loads together until the part breaks, live (B, then ⌘ Return)")
-                    .clicked()
-                {
-                    self.set_tool(Tool::Break, &ctx);
-                    if self.ramp.steps.is_empty() {
-                        self.ramp_run(&ctx);
-                    }
-                }
-                ui.add_space(4.0);
-                let can_check = self.model.is_some() && !self.busy();
-                if ui
-                    .add_enabled_ui(can_check, |ui| theme::tool_button(ui, "Check", self.tool == Tool::Check))
-                    .inner
-                    .on_hover_text("Solve once: does it hold these loads? (C)")
-                    .clicked()
-                {
-                    if self.tool == Tool::Check && self.stale {
-                        self.solve(&ctx);
-                    } else {
-                        self.set_tool(Tool::Check, &ctx);
-                    }
-                }
-            });
-        });
-    }
-
     // ---------- Place step: the part ----------
 
-    /// The part itself: its size, replacing it, and (Advanced) how it is meshed.
+    /// The part itself: its size, replacing it, and (in a section that opens) how it is meshed.
     pub(super) fn part_section(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let adv = self.mode == Mode::Advanced;
         if let Some(r) = widgets::header(ui, "Part", Some(if self.has_part() { "Replace…" } else { "Import…" }))
             && r.clicked()
         {
@@ -359,16 +290,22 @@ impl App {
             None => "No part yet".into(),
         };
         ui.label(RichText::new(text).color(Color32::WHITE));
-        if adv && let Geometry::File { .. } = self.study.geometry {
-            let mut remesh = false;
+        if !matches!(self.study.geometry, Geometry::File { .. }) || self.model.is_none() {
+            return;
+        }
+        let mut remesh = false;
+        let mut merge_to = None;
+        widgets::disclosure(ui, "mesh", "Mesh", |ui| {
             theme::row(ui, "Element size", |ui| {
-                remesh |= ui
-                    .add(egui::DragValue::new(&mut self.study.mesh.size).range(0.0..=1e6).speed(0.05).custom_formatter(
+                let r = ui.add(
+                    egui::DragValue::new(&mut self.study.mesh.size).range(0.0..=1e6).speed(0.05).custom_formatter(
                         |v, _| {
                             if v == 0.0 { "auto".into() } else { format!("{v:.2} mm") }
                         },
-                    ))
-                    .lost_focus();
+                    ),
+                );
+                remesh |= r.lost_focus();
+                remesh |= widgets::reset_on_double_click(ui, &r, &mut self.study.mesh.size, 0.0);
                 if ui.add_enabled(!self.busy(), egui::Button::new("Remesh")).clicked() {
                     remesh = true;
                 }
@@ -379,83 +316,51 @@ impl App {
                     .on_hover_text("Fuse separate solids that sit within 0.2 mm of each other into one part")
             });
             if merge != (self.study.mesh.merge_gap > 0.0) {
-                self.set_merge(merge, &ctx);
+                merge_to = Some(merge);
             }
             if let Some(m) = &self.model {
                 theme::row(ui, "Mesh", |ui| {
                     ui.label(
-                        RichText::new(format!("{} elements · {} faces", m.mesh.tets.len(), m.surface.region_names.len()))
-                            .size(12.5)
-                            .color(TEXT),
+                        RichText::new(format!(
+                            "{} elements · {} faces",
+                            m.mesh.tets.len(),
+                            m.surface.region_names.len()
+                        ))
+                        .size(12.0)
+                        .color(TEXT),
                     )
                 });
             }
-            if remesh {
-                self.rebuild_model(&ctx);
-            }
+        });
+        if let Some(m) = merge_to {
+            self.set_merge(m, &ctx);
+        } else if remesh {
+            self.rebuild_model(&ctx);
         }
     }
 
     // ---------- Setup step: material, supports, loads ----------
 
     pub(super) fn setup_panel(&mut self, ui: &mut egui::Ui) {
-        let adv = self.mode == Mode::Advanced;
-        Self::panel_title(ui, "Setup", "What it is made of, where it is held and what loads it. Click a face on the part to hold or load it there.");
+        Self::panel_title(
+            ui,
+            "Setup",
+            "Analysis, material, supports and loads. Click faces on the part to apply a support or a load to them.",
+        );
         if let Some(e) = self.error.clone() {
-            ui.label(RichText::new(&e).size(12.5).color(DANGER));
+            ui.label(RichText::new(&e).size(12.0).color(DANGER));
             self.merge_offer(ui, &e);
             ui.add_space(4.0);
         }
-        if adv {
-            self.analysis_section(ui);
-        }
+        self.analysis_section(ui);
 
-        // Material: one line, expands to the picker.
+        // Material: how it is made, the family, the grade.
         widgets::header(ui, "Material", None);
-        let mat = self
-            .study
-            .material
-            .name
-            .as_deref()
-            .and_then(sv_core::materials::find)
-            .map_or("Custom material", |m| m.name);
-        let process = match self.study.process.as_ref().map_or(ProcessKind::Generic, |p| p.kind) {
-            ProcessKind::Generic => "Solid material (any process)",
-            k => k.label(),
-        };
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
-        let p = ui.painter();
-        p.rect_filled(
-            rect,
-            CornerRadius::same(theme::RADIUS),
-            if resp.hovered() || self.material_open { theme::BG_HOVER } else { theme::BG_ACTIVE },
-        );
-        p.text(
-            rect.left_top() + Vec2::new(10.0, 5.0),
-            Align2::LEFT_TOP,
-            mat,
-            FontId::proportional(13.5),
-            Color32::WHITE,
-        );
-        p.text(
-            rect.left_top() + Vec2::new(10.0, 22.0),
-            Align2::LEFT_TOP,
-            process,
-            FontId::proportional(12.0),
-            TEXT_DIM,
-        );
-        p.text(
-            rect.right_center() - Vec2::new(10.0, 0.0),
-            Align2::RIGHT_CENTER,
-            if self.material_open { "▾" } else { "▸" },
-            FontId::proportional(13.0),
-            TEXT_DIM,
-        );
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Material: {mat}")));
-        if resp.clicked() {
-            self.material_open = !self.material_open;
+        if self.material_section(ui) {
+            self.on_study_changed();
         }
-        if self.material_open && self.material_picker(ui) {
+        if self.process_settings(ui) {
+            self.dirty = true;
             self.on_study_changed();
         }
 
@@ -463,9 +368,7 @@ impl App {
         let add_s = widgets::header(ui, "Supports", Some("+ Add"));
         self.add_menu(add_s, true);
         if self.study.constraints.is_empty() {
-            ui.label(
-                RichText::new("Where is it held? Click a face on the part, or + Add.").size(12.5).color(TEXT_FAINT),
-            );
+            ui.label(RichText::new("None").size(12.0).color(TEXT_FAINT));
         }
         for i in 0..self.study.constraints.len() {
             self.item_row(ui, Item::Constraint(i));
@@ -475,7 +378,7 @@ impl App {
         let add_l = widgets::header(ui, "Loads", Some("+ Add"));
         self.add_menu(add_l, false);
         if self.study.loads.iter().all(|l| matches!(l, Load::Gravity { .. })) {
-            ui.label(RichText::new("What pushes or pulls on it? Click a face, or + Add.").size(12.5).color(TEXT_FAINT));
+            ui.label(RichText::new("None").size(12.0).color(TEXT_FAINT));
         }
         for i in 0..self.study.loads.len() {
             if !matches!(self.study.loads[i], Load::Gravity { .. }) {
@@ -494,22 +397,20 @@ impl App {
             self.on_study_changed();
         }
 
-        if adv {
-            self.solver_section(ui);
-        }
+        self.solver_section(ui);
+        self.next_step(ui, Tool::Check);
         ui.add_space(16.0);
     }
 
     fn add_menu(&mut self, button: Option<egui::Response>, supports: bool) {
         let Some(button) = button else { return };
-        let adv = self.mode == Mode::Advanced;
         egui::Popup::menu(&button).show(|ui| {
             ui.set_min_width(270.0);
             ui.set_max_width(290.0);
             let kinds: &[Kind] = if supports { &Kind::SUPPORTS } else { &Kind::LOADS };
-            for &k in kinds {
-                if k.advanced_only() && !adv {
-                    continue;
+            for (n, &k) in kinds.iter().enumerate() {
+                if k.advanced_only() && n > 0 && !kinds[n - 1].advanced_only() {
+                    ui.separator();
                 }
                 let color = if supports { C_SUPPORT } else { C_LOAD };
                 if widgets::card(ui, k.title(), k.hint(), color, false).clicked() {
@@ -541,42 +442,50 @@ impl App {
     }
 
     fn analysis_section(&mut self, ui: &mut egui::Ui) {
-        widgets::header(ui, "Analysis", None);
-        let mut analysis = self.study.study.analysis;
-        if theme::segmented(
-            ui,
-            &mut analysis,
-            &[
-                (Analysis::Static, "Stress"),
-                (Analysis::Modal, "Vibration"),
-                (Analysis::Buckling, "Buckling"),
-                (Analysis::Thermal, "Thermal"),
-            ],
-        ) {
-            self.study.study.analysis = analysis;
-            self.dirty = true;
-            self.on_study_changed();
+        let cur = self.study.study.analysis;
+        let mut pick = None;
+        theme::row(ui, "Analysis", |ui| {
+            let label = super::menu::ANALYSES.iter().find(|a| a.0 == cur).map_or("Stress", |a| a.1);
+            egui::ComboBox::from_id_salt("analysis")
+                .truncate()
+                .selected_text(label)
+                .width(ui.available_width() - 4.0)
+                .show_ui(ui, |ui| {
+                    ui.set_min_width(300.0);
+                    for (a, label, hint) in super::menu::ANALYSES {
+                        if ui
+                            .selectable_label(a == cur, RichText::new(label).family(theme::semibold()))
+                            .on_hover_text(hint)
+                            .clicked()
+                        {
+                            pick = Some(a);
+                        }
+                        ui.label(RichText::new(hint).size(11.5).color(TEXT_DIM));
+                        ui.add_space(2.0);
+                    }
+                })
+                .response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, format!("Analysis: {label}")));
+        });
+        if let Some(a) = pick {
+            self.set_analysis(a);
         }
         match self.study.study.analysis {
             Analysis::Modal => {
                 theme::row(ui, "Modes", |ui| {
-                    self.dirty |= ui.add(egui::DragValue::new(&mut self.study.modal.modes).range(1..=30)).changed();
+                    self.dirty |= widgets::number(ui, &mut self.study.modal.modes, 6, |d| d.range(1..=30));
                 });
             }
             Analysis::Buckling => {
                 theme::row(ui, "Modes", |ui| {
-                    self.dirty |= ui.add(egui::DragValue::new(&mut self.study.buckling.modes).range(1..=20)).changed();
+                    self.dirty |= widgets::number(ui, &mut self.study.buckling.modes, 3, |d| d.range(1..=20));
                 });
             }
             Analysis::Thermal => {
                 theme::row(ui, "Stress-free at", |ui| {
-                    self.dirty |= ui
-                        .add(
-                            egui::DragValue::new(&mut self.study.thermal.reference_temperature)
-                                .speed(0.5)
-                                .suffix(" °C"),
-                        )
-                        .changed();
+                    self.dirty |= widgets::number(ui, &mut self.study.thermal.reference_temperature, 20.0, |d| {
+                        d.speed(0.5).suffix(" °C")
+                    });
                 });
                 theme::row(ui, "Thermal stress", |ui| {
                     self.dirty |= ui.checkbox(&mut self.study.thermal.stress, "").changed()
@@ -598,7 +507,6 @@ impl App {
                             if ui.button(label).clicked() {
                                 self.study.thermal_bcs.push(bc);
                                 self.selected = Some(Item::Thermal(self.study.thermal_bcs.len() - 1));
-                                self.picking = true;
                                 self.dirty = true;
                                 self.on_study_changed();
                                 ui.close();
@@ -615,32 +523,34 @@ impl App {
     }
 
     fn solver_section(&mut self, ui: &mut egui::Ui) {
-        widgets::header(ui, "Solver", None);
-        theme::row(ui, "Device", |ui| {
-            egui::ComboBox::from_id_salt("device").selected_text(self.study.solver.device.clone()).show_ui(ui, |ui| {
-                for d in ["auto", "cpu", "gpu", "gpu-resident"] {
-                    ui.selectable_value(&mut self.study.solver.device, d.to_string(), d);
-                }
+        widgets::disclosure(ui, "solver", "Solver", |ui| {
+            theme::row(ui, "Device", |ui| {
+                egui::ComboBox::from_id_salt("device")
+                    .selected_text(self.study.solver.device.clone())
+                    .show_ui(ui, |ui| {
+                        for d in ["auto", "cpu", "gpu", "gpu-resident"] {
+                            ui.selectable_value(&mut self.study.solver.device, d.to_string(), d);
+                        }
+                    })
+                    .response
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Solver device"));
             });
-        });
-        theme::row(ui, "Tolerance", |ui| {
-            ui.add(
-                egui::DragValue::new(&mut self.study.solver.tolerance)
-                    .range(1e-14..=1e-3)
-                    .speed(1e-10)
-                    .custom_formatter(|v, _| format!("{v:.0e}")),
-            );
+            theme::row(ui, "Tolerance", |ui| {
+                let tol = sv_core::study::SolverSettings::default().tolerance;
+                widgets::number(ui, &mut self.study.solver.tolerance, tol, |d| {
+                    d.range(1e-14..=1e-3).speed(1e-10).custom_formatter(|v, _| format!("{v:.0e}"))
+                });
+            });
         });
     }
 
     // ---------- right: the inspector ----------
 
-    /// Whether the right-hand inspector has anything to show: the settings of the
-    /// selected support or load, or the choices for faces just clicked (Setup only).
+    /// The right-hand properties panel shows throughout Setup (it never pops in and out,
+    /// so the view does not jump): the selected support or load, the choices for faces
+    /// just clicked, or what is still missing.
     pub(super) fn has_inspector(&self) -> bool {
-        self.tool == Tool::Setup
-            && self.display == Display::Setup
-            && (self.selected.is_some_and(|i| self.item_exists(i)) || !self.face_sel.is_empty())
+        self.tool == Tool::Setup && self.display == Display::Setup && self.model.is_some()
     }
 
     pub(super) fn inspector_panel(&mut self, ui: &mut egui::Ui) {
@@ -651,11 +561,49 @@ impl App {
             return self.item_properties(ui, item);
         }
         if !self.face_sel.is_empty() {
-            self.face_actions_panel(ui);
+            return self.face_actions_panel(ui);
         }
+        self.nothing_selected(ui);
     }
 
-    fn item_exists(&self, item: Item) -> bool {
+    /// Properties panel with nothing selected: how to start, and what is missing.
+    fn nothing_selected(&mut self, ui: &mut egui::Ui) {
+        Self::panel_title(
+            ui,
+            "No selection",
+            "Click faces on the part to select them; a hole is picked as a whole. Click a support or load to edit it.",
+        );
+        widgets::header(ui, "Status", None);
+        self.missing(ui);
+    }
+
+    /// Cards for the support or load kinds that fit (`hole`: the faces form a hole); the
+    /// rarer kinds sit under "More". Returns the one clicked.
+    fn kind_cards(&self, ui: &mut egui::Ui, id: &str, kinds: &[Kind], hole: bool, cur: Option<Kind>) -> Option<Kind> {
+        let mut pick = None;
+        let fits = |k: Kind| !k.needs_hole() || hole || Some(k) == cur;
+        let mut card = |ui: &mut egui::Ui, k: Kind| {
+            let color = if k.is_support() { C_SUPPORT } else { C_LOAD };
+            if widgets::card(ui, k.title(), k.hint(), color, Some(k) == cur).clicked() && Some(k) != cur {
+                pick = Some(k);
+            }
+        };
+        for &k in kinds.iter().filter(|k| fits(**k) && (!k.advanced_only() || Some(**k) == cur)) {
+            card(ui, k);
+        }
+        let more: Vec<Kind> =
+            kinds.iter().copied().filter(|&k| fits(k) && k.advanced_only() && Some(k) != cur).collect();
+        if !more.is_empty() {
+            widgets::disclosure(ui, id, "More", |ui| {
+                for k in more {
+                    card(ui, k);
+                }
+            });
+        }
+        pick
+    }
+
+    pub(super) fn item_exists(&self, item: Item) -> bool {
         match item {
             Item::Constraint(i) => i < self.study.constraints.len(),
             Item::Load(i) => i < self.study.loads.len(),
@@ -666,39 +614,39 @@ impl App {
     /// Choices for the faces just clicked.
     fn face_actions_panel(&mut self, ui: &mut egui::Ui) {
         let groups = self.face_sel.clone();
-        let hole = self.is_hole(&groups);
-        let title = if hole {
-            let d = self.hole_of(&Selector::Groups(groups.clone())).map_or(0.0, |h| 2.0 * h.radius);
-            format!("Hole Ø{d:.1}")
+        let holes = self.holes_in(&groups);
+        let hole = holes.is_some();
+        let title = if let Some(hs) = &holes {
+            let d: Vec<f64> =
+                hs.iter().filter_map(|h| self.hole_of(&Selector::Groups(h.clone())).map(|h| 2.0 * h.radius)).collect();
+            let same = d.windows(2).all(|w| (w[0] - w[1]).abs() < 0.05);
+            match (hs.len(), d.first()) {
+                (1, Some(d)) => format!("Hole Ø{d:.1}"),
+                (n, Some(d)) if same => format!("{n} holes Ø{d:.1}"),
+                (n, _) => format!("{n} holes"),
+            }
         } else {
             format!("{} face{}", groups.len(), if groups.len() == 1 { "" } else { "s" })
         };
-        ui.label(RichText::new(title).strong().size(15.0).color(Color32::WHITE));
-        ui.label(RichText::new("Click more faces on the part to add them; click one again to drop it.").size(12.5).color(TEXT_DIM));
-        let adv = self.mode == Mode::Advanced;
-        for (label, kinds, color) in
-            [("HOLD IT HERE", &Kind::SUPPORTS, C_SUPPORT), ("LOAD IT HERE", &Kind::LOADS, C_LOAD)]
+        Self::panel_title(ui, &title, "Click more faces to add them, or a selected face to remove it.");
+        let mut pick = None;
+        for (label, kinds, id) in
+            [("Hold it here", &Kind::SUPPORTS, "more_supports"), ("Load it here", &Kind::LOADS, "more_loads")]
         {
-            ui.add_space(8.0);
-            ui.label(RichText::new(label).size(11.5).strong().color(TEXT_DIM));
-            for &k in kinds.iter() {
-                if (k.advanced_only() && !adv) || (k.needs_hole() && !hole) {
-                    continue;
-                }
-                if widgets::card(ui, k.title(), k.hint(), color, false).clicked() {
-                    self.add_item(k, groups.clone());
-                }
-            }
+            widgets::header(ui, label, None);
+            pick = pick.or(self.kind_cards(ui, id, kinds, hole, None));
+        }
+        if let Some(k) = pick {
+            self.add_item(k, groups);
         }
     }
 
     fn item_properties(&mut self, ui: &mut egui::Ui, item: Item) {
         let (title, _, color) = self.item_summary(item);
-        let adv = self.mode == Mode::Advanced;
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
             ui.painter().rect_filled(r, CornerRadius::same(2), color);
-            ui.label(RichText::new(title).strong().size(15.0).color(Color32::WHITE));
+            ui.label(RichText::new(title).family(theme::semibold()).size(14.0).color(Color32::WHITE));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::tool_button(ui, "Delete", false).clicked() {
                     self.remove_item(item);
@@ -722,56 +670,43 @@ impl App {
         };
         let hole = self.is_hole(&groups);
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        {
             let n = groups.len();
             let text = if n == 0 {
-                "No faces yet".to_string()
+                "No faces: click faces on the part".to_string()
             } else if hole {
                 "On a hole".into()
             } else {
                 format!("On {n} face{}", if n == 1 { "" } else { "s" })
             };
-            ui.label(RichText::new(text).color(if n == 0 { WARN } else { TEXT }));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = if self.picking { "Done" } else { "Pick faces" };
-                let r = if self.picking { theme::primary_button(ui, label, true) } else { ui.button(label) };
-                if r.clicked() {
-                    self.picking = !self.picking;
-                    self.face_sel.clear();
-                }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(text).color(if n == 0 { WARN } else { TEXT }));
+                widgets::help(
+                    ui,
+                    "Click faces on the part to add or remove them. A face another support or load uses selects \
+                     that one; ⇧-click shares it instead. Esc deselects.",
+                );
             });
-        });
-        if self.picking {
-            ui.label(
-                RichText::new("Click faces on the part to add or remove them.").size(12.5).color(theme::ACCENT_HOVER),
-            );
         }
 
         match item {
             Item::Constraint(i) => {
+                changed |= self.support_details(ui, i);
                 widgets::header(ui, "Type", None);
                 let cur = Kind::of_constraint(&self.study.constraints[i]);
-                for &k in &Kind::SUPPORTS {
-                    if (k.advanced_only() && !adv && k != cur) || (k.needs_hole() && !hole && k != cur) {
-                        continue;
-                    }
-                    if widgets::card(ui, k.title(), k.hint(), C_SUPPORT, k == cur).clicked() && k != cur {
-                        let c = &self.study.constraints[i];
-                        self.study.constraints[i] = Self::constraint_of(k, c.name().clone(), c.selector().clone());
-                        changed = true;
-                    }
+                if let Some(k) = self.kind_cards(ui, "more_support_types", &Kind::SUPPORTS, hole, Some(cur)) {
+                    let c = &self.study.constraints[i];
+                    self.study.constraints[i] = Self::constraint_of(k, c.name().clone(), c.selector().clone());
+                    changed = true;
                 }
-                changed |= self.support_details(ui, i);
             }
             Item::Load(i) => {
+                changed |= self.load_details(ui, i, sel.as_ref(), hole);
                 widgets::header(ui, "Type", None);
                 let cur = Kind::of_load(&self.study.loads[i]);
                 let (dir, newtons) = load_dir_newtons(&self.study.loads[i]);
-                for &k in &Kind::LOADS {
-                    if (k.advanced_only() && !adv && Some(k) != cur) || (k.needs_hole() && !hole && Some(k) != cur) {
-                        continue;
-                    }
-                    if widgets::card(ui, k.title(), k.hint(), C_LOAD, Some(k) == cur).clicked() && Some(k) != cur {
+                {
+                    if let Some(k) = self.kind_cards(ui, "more_load_types", &Kind::LOADS, hole, cur) {
                         let l = &self.study.loads[i];
                         let mut nl = Self::load_of(
                             k,
@@ -787,14 +722,13 @@ impl App {
                         changed = true;
                     }
                 }
-                changed |= self.load_details(ui, i, sel.as_ref(), hole);
             }
             Item::Thermal(_) => {
                 widgets::header(ui, "Settings", None);
                 self.item_editor(ui, item);
             }
         }
-        if adv && !matches!(item, Item::Thermal(_)) {
+        if !matches!(item, Item::Thermal(_)) {
             widgets::header(ui, "Name", None);
             let name = match item {
                 Item::Constraint(i) => self.study.constraints[i].name_mut(),
@@ -817,7 +751,6 @@ impl App {
     }
 
     fn support_details(&mut self, ui: &mut egui::Ui, i: usize) -> bool {
-        let adv = self.mode == Mode::Advanced;
         let strength = sv_core::resolve_material(&self.study.material)
             .ok()
             .and_then(|m| m.yield_strength.or(m.ultimate))
@@ -826,13 +759,16 @@ impl App {
         let mut changed = false;
         match &mut self.study.constraints[i] {
             Constraint::Bolt { preload, grade, washer_diameter, .. } => {
-                widgets::header(ui, "Screw", None);
                 let d_hole = hole.as_ref().map_or(8.0, |h| 2.0 * h.radius);
                 let (m, _, _) = sv_core::contact::bolt_for_hole(d_hole);
-                ui.label(
-                    RichText::new(format!("M{m:.0} screw in a Ø{d_hole:.1} mm hole, into a rigid wall."))
-                        .size(12.5)
-                        .color(TEXT_DIM),
+                widgets::header_help(
+                    ui,
+                    &format!("Screw M{m:.0} · Ø{d_hole:.1} hole"),
+                    None,
+                    Some(
+                        "A screw through the hole into a rigid support. Snug: holds the hole, the screw itself never \
+                          gives. Tightened: clamps the part with a preload; under load the joint can open.",
+                    ),
                 );
                 let wd = washer_diameter
                     .unwrap_or_else(|| hole.as_ref().map_or(2.0 * d_hole, sv_core::bolts::default_washer));
@@ -848,22 +784,19 @@ impl App {
                 if let Some(p) = preload {
                     let mut kn = *p / 1000.0;
                     theme::row(ui, "Clamp force", |ui| {
-                        if widgets::magnitude(ui, &mut kn, "kN", 0.05, (safe / 1000.0 * 4.0).max(1.0)) {
+                        if widgets::magnitude(ui, &mut kn, safe / 1000.0, "kN", 0.05, (safe / 1000.0 * 4.0).max(1.0)) {
                             *p = kn * 1000.0;
                             changed = true;
                         }
                     });
-                    let over = *p > safe * 1.01;
-                    ui.label(
-                        RichText::new(if over {
-                            format!("Above the {:.1} kN this material takes under the washer.", safe / 1000.0)
-                        } else {
-                            "Clamps the part; under load the joint can open.".to_string()
-                        })
-                        .size(12.5)
-                        .color(if over { WARN } else { TEXT_FAINT }),
-                    );
-                    if adv {
+                    if *p > safe * 1.01 {
+                        ui.label(
+                            RichText::new(format!("Exceeds {:.1} kN washer limit", safe / 1000.0))
+                                .size(12.0)
+                                .color(WARN),
+                        );
+                    }
+                    {
                         theme::row(ui, "Grade", |ui| {
                             let mut gi = match grade.as_deref() {
                                 Some("10.9") => 1,
@@ -876,12 +809,6 @@ impl App {
                             }
                         });
                     }
-                } else {
-                    ui.label(
-                        RichText::new("Holds the hole in place; the screw itself never gives.")
-                            .size(12.5)
-                            .color(TEXT_FAINT),
-                    );
                 }
             }
             Constraint::Displacement { ux, uy, uz, .. } => {
@@ -894,7 +821,7 @@ impl App {
                             changed = true;
                         }
                         if let Some(x) = v {
-                            changed |= ui.add(egui::DragValue::new(x).speed(0.01).suffix(" mm")).changed();
+                            changed |= widgets::number(ui, x, 0.0, |d| d.speed(0.01).suffix(" mm"));
                         } else {
                             ui.label(RichText::new("free").color(TEXT_FAINT));
                         }
@@ -907,20 +834,19 @@ impl App {
     }
 
     fn load_details(&mut self, ui: &mut egui::Ui, i: usize, sel: Option<&Selector>, hole: bool) -> bool {
-        let adv = self.mode == Mode::Advanced;
         let normal = sel.and_then(|s| self.outward_normal(s));
         let mut changed = false;
         match &mut self.study.loads[i] {
             Load::Weight { mass, direction, via_bolt, .. } => {
                 widgets::header(ui, "How heavy", None);
-                changed |= widgets::magnitude(ui, mass, "kg", 0.01, 10_000.0);
+                changed |= widgets::magnitude(ui, mass, 10.0, "kg", 0.01, 10_000.0);
                 ui.label(
                     RichText::new(format!("= {:.0} N", *mass * sv_core::study::STANDARD_GRAVITY))
-                        .size(12.5)
+                        .size(12.0)
                         .color(TEXT_FAINT),
                 );
                 widgets::header(ui, "Pulls towards", None);
-                changed |= widgets::direction(ui, direction, if hole { None } else { normal }, adv);
+                changed |= widgets::direction(ui, direction, if hole { None } else { normal });
                 if hole {
                     changed |= ui.checkbox(via_bolt, "Hangs on a bolt through the hole").changed();
                 }
@@ -929,9 +855,9 @@ impl App {
                 let mut n = len3(*vector);
                 let mut dir = if n > 0.0 { vector.map(|v| v / n) } else { [0.0, 0.0, -1.0] };
                 widgets::header(ui, "How strong", None);
-                let a = widgets::magnitude(ui, &mut n, "N", 0.1, 1e6);
+                let a = widgets::magnitude(ui, &mut n, 100.0, "N", 0.1, 1e6);
                 widgets::header(ui, "Direction", None);
-                let b = widgets::direction(ui, &mut dir, if hole { None } else { normal }, adv);
+                let b = widgets::direction(ui, &mut dir, if hole { None } else { normal });
                 if a || b {
                     *vector = dir.map(|d| d * n);
                     changed = true;
@@ -941,8 +867,8 @@ impl App {
                 widgets::header(ui, "How strong", None);
                 let mut push = *value >= 0.0;
                 let mut mag = value.abs();
-                let a = widgets::magnitude(ui, &mut mag, "MPa", 0.001, 1000.0);
-                ui.label(RichText::new(format!("= {:.1} bar", mag * 10.0)).size(12.5).color(TEXT_FAINT));
+                let a = widgets::magnitude(ui, &mut mag, 1.0, "MPa", 0.001, 1000.0);
+                ui.label(RichText::new(format!("= {:.1} bar", mag * 10.0)).size(12.0).color(TEXT_FAINT));
                 let b = theme::segmented(ui, &mut push, &[(true, "Pushes in"), (false, "Pulls out")]);
                 if a || b {
                     *value = if push { mag } else { -mag };
@@ -953,7 +879,7 @@ impl App {
                 widgets::header(ui, "Force per area", None);
                 for (k, a) in ["x", "y", "z"].iter().enumerate() {
                     theme::row(ui, a, |ui| {
-                        changed |= ui.add(egui::DragValue::new(&mut vector[k]).speed(0.01).suffix(" MPa")).changed()
+                        changed |= widgets::number(ui, &mut vector[k], 0.0, |d| d.speed(0.01).suffix(" MPa"))
                     });
                 }
             }
@@ -977,82 +903,6 @@ impl App {
         }
         let l = len3(n);
         (l > 0.0).then(|| n.map(|x| x / l))
-    }
-
-    /// Docked at the bottom of the view while faces are selected: what to do with them.
-    pub(super) fn action_bar(&mut self, ui: &egui::Ui, rect: Rect) {
-        if self.face_sel.is_empty() || self.display != Display::Setup {
-            return;
-        }
-        let groups = self.face_sel.clone();
-        let hole = self.is_hole(&groups);
-        let adv = self.mode == Mode::Advanced;
-        let what = if hole {
-            let d = self.hole_of(&Selector::Groups(groups.clone())).map_or(0.0, |h| 2.0 * h.radius);
-            format!("Hole Ø{d:.1}")
-        } else {
-            format!("{} face{}", groups.len(), if groups.len() == 1 { "" } else { "s" })
-        };
-        let mut pick = None;
-        let mut clear = false;
-        egui::Area::new(egui::Id::unique("action_bar"))
-            // Bottom right: clear of the axes gizmo in the bottom-left corner.
-            .fixed_pos(rect.right_bottom() + Vec2::new(-12.0, -14.0))
-            .pivot(Align2::RIGHT_BOTTOM)
-            .order(egui::Order::Foreground)
-            .show(ui.ctx(), |ui| {
-                theme::overlay_frame().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(&what).strong().color(Color32::WHITE));
-                            ui.label(RichText::new("click more faces to add").size(11.0).color(TEXT_FAINT));
-                        });
-                        ui.add_space(8.0);
-                        for (title, kinds, color) in
-                            [("Hold", &Kind::SUPPORTS[..], C_SUPPORT), ("Load", &Kind::LOADS[..], C_LOAD)]
-                        {
-                            let (sep, _) = ui.allocate_exact_size(Vec2::new(9.0, 34.0), Sense::hover());
-                            ui.painter().vline(sep.center().x, sep.y_range(), Stroke::new(1.0, theme::BORDER_STRONG));
-                            ui.label(RichText::new(title).size(11.5).strong().color(color));
-                            for &k in kinds {
-                                if (k.advanced_only() && !adv) || (k.needs_hole() && !hole) {
-                                    continue;
-                                }
-                                let font = FontId::proportional(13.0);
-                                let w = ui.painter().layout_no_wrap(k.title().into(), font.clone(), TEXT).size().x + 18.0;
-                                let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
-                                let p = ui.painter();
-                                p.rect_filled(
-                                    r,
-                                    CornerRadius::same(theme::RADIUS),
-                                    if resp.hovered() { theme::ACCENT_DIM } else { theme::BG_ACTIVE },
-                                );
-                                p.rect_filled(
-                                    Rect::from_min_size(r.left_bottom() - Vec2::new(0.0, 2.0), Vec2::new(r.width(), 2.0)),
-                                    CornerRadius::ZERO,
-                                    color,
-                                );
-                                p.text(r.center(), Align2::CENTER_CENTER, k.title(), font, Color32::WHITE);
-                                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, k.title()));
-                                if resp.on_hover_text(k.hint()).clicked() {
-                                    pick = Some(k);
-                                }
-                            }
-                        }
-                        let (sep, _) = ui.allocate_exact_size(Vec2::new(9.0, 34.0), Sense::hover());
-                        ui.painter().vline(sep.center().x, sep.y_range(), Stroke::new(1.0, theme::BORDER_STRONG));
-                        if theme::tool_button(ui, "×", false).on_hover_text("Clear the selection (Esc)").clicked() {
-                            clear = true;
-                        }
-                    });
-                });
-            });
-        if let Some(k) = pick {
-            self.add_item(k, groups);
-        } else if clear {
-            self.face_sel.clear();
-        }
     }
 }
 

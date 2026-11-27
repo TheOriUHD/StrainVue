@@ -21,6 +21,7 @@ fn app_at(path: Option<&Path>, ppp: f32) -> Harness<'static, App> {
     let mut h = Harness::builder()
         .with_size([1400.0, 900.0])
         .with_pixels_per_point(ppp)
+        .with_step_dt(1.0 / 30.0)
         .with_max_steps(10_000)
         .wgpu()
         .build_eframe(move |cc| App::new(cc, path));
@@ -71,6 +72,15 @@ fn click_label(h: &mut Harness<'static, App>, label: &str) {
     h.step();
 }
 
+/// Run something from the Run menu (top right).
+fn run(h: &mut Harness<'static, App>, what: &str) {
+    click_label(h, "Run  ▾");
+    h.step();
+    h.get_all_by_label_contains(what).next().unwrap_or_else(|| panic!("no '{what}' in the Run menu")).click();
+    h.step();
+    h.step();
+}
+
 fn shot(h: &mut Harness<'static, App>, name: &str) {
     if let Some(dir) = std::env::var_os("STRAINVUE_SHOTS") {
         h.step();
@@ -102,6 +112,8 @@ fn bracket_screw_weight_solve_and_break() {
     click_region(&mut h, &wall[0]);
     shot(&mut h, "02_hole_clicked");
     click_label(&mut h, "Screw");
+    // Deselect (empty space), so the next click starts a new selection.
+    click_at(&mut h, Pos2::new(700.0, 120.0), Modifiers::NONE);
     assert!(
         matches!(h.state().study().constraints.as_slice(), [Constraint::Bolt { .. }]),
         "{:?}",
@@ -134,8 +146,8 @@ fn bracket_screw_weight_solve_and_break() {
 
     // Switch to steel: a different answer (stronger material, same stress).
     click_label(&mut h, "Setup");
-    h.get_all_by_label_contains("Material:").next().unwrap().click();
-    h.step();
+    // Machined (the bracket's process) → the Steel family → the 4140 grade.
+    click_label(&mut h, "Steel");
     click_label(&mut h, "Steel AISI 4140, quenched & tempered");
     click_label(&mut h, "Check");
     settle(&mut h);
@@ -145,7 +157,7 @@ fn bracket_screw_weight_solve_and_break() {
     shot(&mut h, "06_results_steel");
 
     // Breaking test: live steps, first damage matching the linear safety factor.
-    click_label(&mut h, "Breaking test");
+    run(&mut h, "Breaking test");
     for _ in 0..20 {
         h.step();
     }
@@ -196,8 +208,9 @@ fn load_on_held_face_is_flagged() {
     h.step();
     shot(&mut h, "09a_add_menu");
     click_label(&mut h, "Force");
-    click_region(&mut h, &face);
-    click_label(&mut h, "Done");
+    // The face is the support's: ⇧-click shares it with the new force.
+    let p = h.state().screen_point_of(&face).expect("face visible");
+    click_at(&mut h, p, Modifiers::SHIFT);
     click_label(&mut h, "Check");
     settle(&mut h);
     let w = h.state().result_warnings();
@@ -211,12 +224,9 @@ fn load_on_held_face_is_flagged() {
 fn advanced_print_force_and_vibration() {
     let mut h = app_with(&examples().join("bracket.step"));
     click_label(&mut h, "Setup");
-    click_label(&mut h, "Advanced");
-    assert_eq!(h.state().mode(), sv_app::app::Mode::Advanced);
     // Printed in PLA.
-    h.get_all_by_label_contains("Material:").next().unwrap().click();
-    h.step();
-    click_label(&mut h, "FDM print");
+    click_label(&mut h, "3D print");
+    assert_eq!(h.state().study().material.name.as_deref(), Some("generic-pla"), "3D print starts on generic PLA");
     shot(&mut h, "10_advanced_fdm");
     // Hold the wall face, push down on the top of the base.
     let wall = h.state().region_extreme(0, false).unwrap();
@@ -235,8 +245,10 @@ fn advanced_print_force_and_vibration() {
     assert!(h.state().result_warnings().iter().all(|w| !w.contains("held face")));
     shot(&mut h, "12_advanced_results");
     // Vibration modes.
-    click_label(&mut h, "Setup");
-    click_label(&mut h, "Vibration");
+    click_label(&mut h, "Analysis");
+    h.get_all_by_label_contains("Vibration").next().expect("Vibration in the Analysis menu").click();
+    h.step();
+    h.step();
     click_label(&mut h, "Check");
     settle(&mut h);
     assert_eq!(h.state().display(), Display::Results);
@@ -274,10 +286,7 @@ fn side_panel_width_is_stable_under_hover() {
     }
     shot(&mut h, "19_home");
     let mut h = app_at(Some(&examples().join("bracket-loadtest.svs.toml")), 2.0);
-    sweep(&mut h, "simple");
-    click_label(&mut h, "Advanced");
-    settle(&mut h);
-    sweep(&mut h, "advanced");
+    sweep(&mut h, "setup");
     let face =
         h.state().regions().into_iter().find(|r| h.state().screen_point_of(r).is_some()).expect("a visible face");
     click_region(&mut h, &face);
@@ -350,7 +359,7 @@ fn project_import_place_save_reopen() {
     assert!(n[2] < -0.99 || n[0].abs() > 0.99 || n[1].abs() > 0.99, "{n:?}");
     shot(&mut h2, "25_reopened");
     // The breaking test runs on the reopened project.
-    click_label(&mut h2, "Breaking test");
+    run(&mut h2, "Breaking test");
     settle(&mut h2);
     assert!(h2.state().breaking_result().is_some());
     shot(&mut h2, "26_reopened_breaking");
@@ -359,12 +368,12 @@ fn project_import_place_save_reopen() {
 /// The start-up splash: logo, name, loading bar and the live demo; a click skips it.
 #[test]
 fn splash_shows_the_demo_then_gets_out_of_the_way() {
-    let mut h = Harness::builder()
-        .with_size([1400.0, 900.0])
-        .with_max_steps(10_000)
-        .wgpu()
-        .build_eframe(|cc| App::new(cc, None).with_splash(cc));
-    h.state_mut().hold_splash();
+    let mut h = Harness::builder().with_size([1400.0, 900.0]).with_max_steps(10_000).wgpu().build_eframe(|cc| {
+        // Held from the first frame: a fast start would otherwise close it at once.
+        let mut app = App::new(cc, None).with_splash(cc);
+        app.hold_splash();
+        app
+    });
     // While it loads, then once the demo has run to the break.
     shot(&mut h, "splash_loading");
     let t = std::time::Instant::now();
@@ -383,4 +392,202 @@ fn splash_shows_the_demo_then_gets_out_of_the_way() {
     }
     h.step();
     h.get_by_label("New project");
+}
+
+/// Double-clicking a slider or a number puts it back to its default: the weight's kg
+/// field returns to 10 kg.
+#[test]
+fn double_click_resets_to_default() {
+    let mut h = app_with(&examples().join("bracket.step"));
+    click_label(&mut h, "Setup");
+    let holes = h.state().holes();
+    let base = holes.iter().find(|x| x.1[2].abs() > 0.9).unwrap().0.clone();
+    click_region(&mut h, &base[0]);
+    click_label(&mut h, "Weight");
+    // The kg slider in the properties panel (right): click near its right end.
+    let rail = h
+        .get_all_by_role(eframe::egui::accesskit::Role::Slider)
+        .map(|n| n.rect())
+        .find(|r| r.left() > 1000.0)
+        .expect("kg slider");
+    let p = eframe::egui::pos2(rail.right() - 6.0, rail.center().y);
+    click_at(&mut h, p, Modifiers::NONE);
+    let mass = |h: &Harness<'static, App>| {
+        h.state()
+            .study()
+            .loads
+            .iter()
+            .find_map(|l| if let Load::Weight { mass, .. } = l { Some(*mass) } else { None })
+            .unwrap()
+    };
+    assert!((mass(&h) - 10.0).abs() > 0.01, "dragging changed the weight: {}", mass(&h));
+    // Double-click: two clicks within egui's 0.3 s window (this harness steps 1/30 s).
+    // Wait past the double-click window, so the drag click and these two are not a triple.
+    for _ in 0..15 {
+        h.step();
+    }
+    h.event(Event::PointerMoved(p));
+    h.step();
+    for pressed in [true, false, true, false] {
+        h.event(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.step();
+    assert!((mass(&h) - 10.0).abs() < 1e-9, "double-click resets to 10 kg: {}", mass(&h));
+}
+
+/// Two holes picked together: Screw puts one screw into each.
+#[test]
+fn two_holes_get_a_screw_each() {
+    let mut h = app_with(&examples().join("bracket.step"));
+    click_label(&mut h, "Setup");
+    let holes = h.state().holes();
+    assert!(holes.len() >= 2, "{holes:?}");
+    click_region(&mut h, &holes[0].0[0]);
+    click_region(&mut h, &holes[1].0[0]);
+    assert!(h.query_by_label_contains("holes").is_some() || h.query_by_label("Screw").is_some());
+    shot(&mut h, "27_two_holes");
+    click_label(&mut h, "Screw");
+    let screws = h.state().study().constraints.iter().filter(|c| matches!(c, Constraint::Bolt { .. })).count();
+    assert_eq!(screws, 2, "{:?}", h.state().study().constraints);
+    shot(&mut h, "28_two_screws");
+}
+
+/// Nothing in the setup panel reaches past its right edge, whatever it shows: a print
+/// with a modified printer preset, long names, the infill slider moved.
+#[test]
+fn setup_panel_never_overflows() {
+    let mut h = app_with(&examples().join("bracket.step"));
+    click_label(&mut h, "Setup");
+    click_label(&mut h, "3D print");
+    h.get_all_by_label_contains("Printer:").next().unwrap().click();
+    h.step();
+    h.step();
+    h.get_all_by_label("Bambu Lab X1 Carbon").next().unwrap().click();
+    h.step();
+    h.step();
+    // Move the infill slider (the panel's first slider) to the middle.
+    let rail = h
+        .get_all_by_role(eframe::egui::accesskit::Role::Slider)
+        .map(|n| n.rect())
+        .find(|r| r.left() < 400.0)
+        .expect("infill slider");
+    click_at(&mut h, rail.center(), Modifiers::NONE);
+    for _ in 0..4 {
+        h.step();
+    }
+    // Narrow the panel to its minimum: drag its right edge to the left.
+    let add0 = h.get_all_by_label("+ Add").next().expect("+ Add").rect().right();
+    let edge_x = add0 + 22.0;
+    h.event(Event::PointerMoved(Pos2::new(edge_x, 600.0)));
+    h.step();
+    h.event(Event::PointerButton {
+        pos: Pos2::new(edge_x, 600.0),
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    h.step();
+    for k in 1..=20 {
+        h.event(Event::PointerMoved(Pos2::new(edge_x - 4.0 * k as f32, 600.0)));
+        h.step();
+    }
+    h.event(Event::PointerButton {
+        pos: Pos2::new(edge_x - 80.0, 600.0),
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    for _ in 0..4 {
+        h.step();
+    }
+    let narrowed = h.get_all_by_label("+ Add").next().unwrap().rect().right();
+    assert!(narrowed < add0 - 20.0, "the panel got narrower: {add0} → {narrowed}");
+    shot(&mut h, "29_print_settings_panel");
+    // The panel's right edge: the Supports "+ Add" sits there and must stay inside the
+    // left side panel (which ends before the viewport at x ≈ 380 by default).
+    let add = h.get_all_by_label("+ Add").next().expect("+ Add").rect();
+    let edge = add.right();
+    let mut over = Vec::new();
+    for n in h
+        .get_all_by_role(eframe::egui::accesskit::Role::ComboBox)
+        .chain(h.get_all_by_role(eframe::egui::accesskit::Role::Slider))
+    {
+        let r = n.rect();
+        if r.left() < 380.0 && r.right() > edge + 0.5 {
+            over.push(format!("{n:?} {r:?}"));
+        }
+    }
+    assert!(edge < 380.0, "+ Add pushed out of the panel: {edge}");
+    assert!(over.is_empty(), "past the panel edge {edge}: {over:?}");
+}
+
+/// A project picked in "Import part…" opens as that project instead of failing as geometry.
+#[test]
+fn importing_a_project_file_opens_it() {
+    let mut h = app_with(&examples().join("bracket.step"));
+    click_label(&mut h, "Setup");
+    let holes = h.state().holes();
+    click_region(&mut h, &holes[0].0[0]);
+    click_label(&mut h, "Screw");
+    let dir = std::env::temp_dir().join(format!("sv-ui-import-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Hook.strainvue");
+    h.state_mut().save_to(&file);
+    let mut h2 = app_at(None, 1.0);
+    let ctx = h2.ctx.clone();
+    h2.state_mut().import(&file, &ctx);
+    settle(&mut h2);
+    assert!(h2.state().error().is_none(), "{:?}", h2.state().error());
+    assert!(h2.state().has_model());
+    assert_eq!(h2.state().project_name(), "Hook");
+    assert_eq!(h2.state().study().constraints.len(), 1);
+}
+
+/// Unsaved work is autosaved in the background; after a crash the next start offers it back.
+#[test]
+fn autosave_restores_after_a_crash() {
+    let dir = std::env::temp_dir().join(format!("sv-ui-autosave-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut h = app_with(&examples().join("bracket.step"));
+    h.state_mut().enable_autosave(Some(dir.clone()));
+    click_label(&mut h, "Setup");
+    let holes = h.state().holes();
+    click_region(&mut h, &holes[0].0[0]);
+    click_label(&mut h, "Screw");
+    assert!(h.state().is_dirty());
+    // The copy is written once the setup has been quiet for a few seconds.
+    let t = std::time::Instant::now();
+    while h.state().autosave_file().is_none() {
+        assert!(t.elapsed().as_secs() < 20, "no autosave written");
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // …and rewritten once the latest edit has settled (a few seconds).
+    let t = std::time::Instant::now();
+    while t.elapsed().as_secs_f32() < 5.5 {
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let copy = h.state().autosave_file().unwrap();
+    // A crash: the app is gone without a clean exit. Mark the copy as left by a dead process.
+    drop(h);
+    let meta = copy.with_extension("json");
+    let text = std::fs::read_to_string(&meta).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    v["pid"] = serde_json::json!(999_999_u32);
+    std::fs::write(&meta, v.to_string()).unwrap();
+    // Next start: the work is offered back, and Restore brings the setup back unsaved.
+    let mut h2 = app_at(None, 1.0);
+    h2.state_mut().enable_autosave(Some(dir.clone()));
+    h2.step();
+    h2.step();
+    assert_eq!(h2.state().recoverable(), vec!["bracket".to_string()]);
+    shot(&mut h2, "30_restore_prompt");
+    click_label(&mut h2, "Restore");
+    settle(&mut h2);
+    assert!(h2.state().in_project() && h2.state().has_model());
+    assert!(h2.state().is_dirty(), "restored work is unsaved");
+    assert_eq!(h2.state().study().constraints.len(), 1);
+    assert!(h2.state().recoverable().is_empty(), "the copy is used up, not offered again");
 }

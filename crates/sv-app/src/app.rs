@@ -1,8 +1,11 @@
 //! Application state and logic. Layout and drawing live in `app/ui.rs`.
 
+mod autosave;
 mod breaking;
 mod engine;
+mod history;
 mod material;
+mod menu;
 mod project;
 mod setup;
 mod splash;
@@ -22,7 +25,7 @@ use sv_core::study::{Analysis, Constraint, Geometry, Load, ProcessKind, Selector
 use sv_core::{ModalOutput, RunOutput, select_faces};
 use sv_mesh::Mesh;
 use sv_render::camera::Camera;
-use sv_render::surface::{Surface, slice};
+use sv_render::surface::Surface;
 use sv_render::{ColorMode, Renderer, ViewParams};
 
 const FEATURE_ANGLE: f64 = sv_core::FEATURE_ANGLE_DEG;
@@ -50,13 +53,6 @@ enum Item {
     Load(usize),
     /// Thermal boundary condition.
     Thermal(usize),
-}
-
-/// Simple shows the everyday choices; Advanced shows everything.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Mode {
-    Simple,
-    Advanced,
 }
 
 /// What the viewport shows.
@@ -131,9 +127,11 @@ pub struct App {
     clip_axis: ClipAxis,
     clip_frac: f32,
     clip_flip: bool,
-    cap_key: Option<(ClipAxis, u32, bool, Field, bool)>,
+    cap_key: Option<(ClipAxis, u32, bool, Field, bool, u64)>,
+    /// Per node: depth into the printed infill (mm, ≤ 0 in the walls), for the section
+    /// view; keyed by the mesh and print settings it was made for.
+    infill_core: Option<(u64, InfillShell)>,
     probe: Option<String>,
-    material_query: String,
     /// Face under the pointer (click target feedback).
     hover: Option<String>,
     /// Words on the model: (text, colour, anchor point).
@@ -141,14 +139,22 @@ pub struct App {
     /// Faces clicked but not yet used (a hole counts as all its faces).
     face_sel: Vec<String>,
     face_sel_pos: Option<Pos2>,
-    material_open: bool,
     status: String,
     error: Option<String>,
     /// Grid environment (ground grid, gradient backdrop) vs free space.
     show_grid: bool,
     /// Bolt display mode.
     hardware: sv_render::HardwareMode,
-    mode: Mode,
+    /// Help → Keyboard shortcuts is open.
+    show_shortcuts: bool,
+    /// Help → About is open.
+    show_about: bool,
+    /// Orthographic projection (View menu).
+    ortho: bool,
+    history: history::History,
+    autosave: autosave::Autosave,
+    /// The window may close (the unsaved-changes question was answered).
+    allow_close: bool,
     display: Display,
     ramp: breaking::RampState,
     /// Background solver that keeps the breaking test's system ready.
@@ -271,18 +277,22 @@ impl App {
             clip_frac: 0.5,
             clip_flip: false,
             cap_key: None,
+            infill_core: None,
             probe: None,
-            material_query: String::new(),
             hover: None,
             labels: Vec::new(),
             face_sel: Vec::new(),
             face_sel_pos: None,
-            material_open: false,
             status: "Ready".into(),
             error: None,
             show_grid: true,
             hardware: sv_render::HardwareMode::Solid,
-            mode: Mode::Simple,
+            show_shortcuts: false,
+            show_about: false,
+            ortho: false,
+            history: Default::default(),
+            autosave: Default::default(),
+            allow_close: false,
             display: Display::Setup,
             ramp: Default::default(),
             engine: Default::default(),
@@ -310,6 +320,8 @@ impl App {
     /// Show the start-up splash (the desktop app; tests start without it).
     pub fn with_splash(mut self, cc: &eframe::CreationContext<'_>) -> App {
         self.splash = Some(splash::Splash::new(&cc.egui_ctx, &self.render_state));
+        // The desktop app (not tests) autosaves and offers to restore work a crash left behind.
+        self.enable_autosave(None);
         self
     }
 
@@ -426,6 +438,7 @@ impl App {
                     self.dirty = true;
                     self.on_study_changed();
                 }
+                self.history.absorb(&self.study);
             }
             JobResult::Model(Err(e), _) => {
                 self.error = Some(format!("{e:#}"));
@@ -758,7 +771,15 @@ impl App {
     }
 
     fn update_cap(&mut self) {
-        let key = (self.clip_axis, (self.clip_frac * 10_000.0) as u32, self.clip_flip, self.field, self.show_results);
+        let infill_key = self.infill_key();
+        let key = (
+            self.clip_axis,
+            (self.clip_frac * 10_000.0) as u32,
+            self.clip_flip,
+            self.field,
+            self.show_results,
+            infill_key.unwrap_or(0),
+        );
         if !self.clip_on {
             if self.cap_key.is_some() {
                 self.renderer.set_cap(None);
@@ -769,9 +790,15 @@ impl App {
         if self.cap_key == Some(key) {
             return;
         }
+        if let Some(k) = infill_key
+            && self.infill_core.as_ref().is_none_or(|c| c.0 != k)
+        {
+            self.infill_core = self.compute_infill_core().map(|v| (k, v));
+        }
         let (Some(model), Some((n, d))) = (&self.model, self.clip_plane()) else {
             return;
         };
+        let shell = infill_key.and(self.infill_core.as_ref()).map(|c| &c.1);
         let (disp, scalar) = match (&self.results, &self.modal, &self.field_values, self.show_results) {
             (Some(r), _, Some(v), true) => (Some(r.solution.displacement.as_slice()), Some(v.as_slice())),
             (_, Some(r), Some(v), true) => {
@@ -779,9 +806,53 @@ impl App {
             }
             _ => (None, None),
         };
-        let s = slice(&model.mesh, n, d, disp, scalar);
+        let mut s = sv_render::surface::slice(&model.mesh, n, d, disp, scalar);
+        if let Some(shell) = shell {
+            // Walls are thinner than the elements: refine the cut and measure the depth into
+            // the infill exactly at every point, so the wall line is crisp and true.
+            s = refine_slice(s, (0.35 * shell.thinnest()).max(0.12));
+            s.core = shell.depth(&s.position).into_iter().map(|v| v as f32).collect();
+        }
         self.renderer.set_cap(Some(&s));
         self.cap_key = Some(key);
+    }
+
+    /// The print settings the section view's infill depends on (None: not a print with infill).
+    pub(super) fn infill_key(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let p = self.study.process.as_ref().filter(|p| p.kind == ProcessKind::Fdm && p.infill_density < 0.999)?;
+        self.model.as_ref()?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.mesh_gen.hash(&mut h);
+        let shell = sv_core::process::Shell::of(p).ok()?;
+        format!("{:?}{:?}", [shell.perimeter, shell.top, shell.bottom], p.build_direction).hash(&mut h);
+        Some(h.finish() | 1)
+    }
+
+    /// The part's outer faces sorted the way the solver splits walls from infill: side
+    /// faces (perimeters), faces looking along the build direction (top skin) and against it
+    /// (bottom skin), each with its thickness.
+    fn compute_infill_core(&self) -> Option<InfillShell> {
+        let p = self.study.process.as_ref()?;
+        let m = self.model.as_ref()?;
+        let shell = sv_core::process::Shell::of(p).ok()?;
+        let d = p.build_direction;
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-12);
+        let axis = d.map(|v| v / l);
+        let mut groups: [Vec<[[f64; 3]; 3]>; 3] = Default::default();
+        for f in &m.mesh.boundary_faces() {
+            let (t, n) = m.mesh.face_triangle(f);
+            let c = n[0] * axis[0] + n[1] * axis[1] + n[2] * axis[2];
+            let k = if c > sv_core::process::SKIN_NORMAL_COS {
+                1
+            } else if c < -sv_core::process::SKIN_NORMAL_COS {
+                2
+            } else {
+                0
+            };
+            groups[k].push(t);
+        }
+        Some(InfillShell { groups, thickness: [shell.perimeter, shell.top, shell.bottom] })
     }
 
     /// Fingerprint of everything the scene annotations depend on; the scene is rebuilt
@@ -791,12 +862,11 @@ impl App {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         serde_json::to_string(&self.study).unwrap_or_default().hash(&mut h);
         format!(
-            "{:?}{:?}{:?}{:?}{:?}{}",
+            "{:?}{:?}{:?}{:?}{}",
             self.selected.map(item_key),
             self.face_sel,
             self.hover,
             self.display,
-            self.mode,
             self.picking
         )
         .hash(&mut h);
@@ -817,7 +887,8 @@ impl App {
                 for (t, &f) in model.surface.triangles.iter().zip(&model.surface.triangle_face) {
                     if keys.contains(&model.surface.faces[f as usize].key()) {
                         for &v in t {
-                            h[v as usize] = if value == 1.0 { 1.0 } else { h[v as usize].max(value) };
+                            // Hover and selection paint over the support/load colours.
+                            h[v as usize] = if value == 1.0 || value == 5.0 { value } else { h[v as usize].max(value) };
                         }
                     }
                 }
@@ -841,12 +912,6 @@ impl App {
                     }
                 }
             }
-            if let Some(sel) = self.selected.and_then(|i| self.selector_of(i).cloned()) {
-                tint(&sel, 1.0, &mut h);
-            }
-            if !self.face_sel.is_empty() {
-                tint(&Selector::Groups(self.face_sel.clone()), 1.0, &mut h);
-            }
             if let Some(r) = &self.hover {
                 let groups = model
                     .holes
@@ -854,6 +919,12 @@ impl App {
                     .find(|hl| hl.groups.contains(r))
                     .map_or_else(|| vec![r.clone()], |hl| hl.groups.clone());
                 tint(&Selector::Groups(groups), 1.0, &mut h);
+            }
+            if let Some(sel) = self.selected.and_then(|i| self.selector_of(i).cloned()) {
+                tint(&sel, 5.0, &mut h);
+            }
+            if !self.face_sel.is_empty() {
+                tint(&Selector::Groups(self.face_sel.clone()), 5.0, &mut h);
             }
             glyphs.extend(self.load_arrows(model));
             // Labels: every support and load in words.
@@ -1007,9 +1078,6 @@ impl App {
     pub fn has_model(&self) -> bool {
         self.model.is_some()
     }
-    pub fn mode(&self) -> Mode {
-        self.mode
-    }
     pub fn display(&self) -> Display {
         self.display
     }
@@ -1150,7 +1218,80 @@ impl App {
     }
 }
 
-fn recent_file() -> Option<PathBuf> {
+/// Outer faces of a print by kind (sides, top, bottom) and the wall thickness on each.
+struct InfillShell {
+    groups: [Vec<[[f64; 3]; 3]>; 3],
+    thickness: [f64; 3],
+}
+
+impl InfillShell {
+    fn thinnest(&self) -> f64 {
+        self.thickness.iter().copied().filter(|t| *t > 0.0).fold(f64::INFINITY, f64::min).min(5.0)
+    }
+
+    /// Depth past the walls (mm) at each point: ≤ 0 inside a wall or skin.
+    fn depth(&self, points: &[[f64; 3]]) -> Vec<f64> {
+        let mut core = vec![1.0f64; points.len()];
+        for (tris, t) in self.groups.iter().zip(self.thickness) {
+            if t <= 0.0 || tris.is_empty() {
+                continue;
+            }
+            // Only the sign near the wall matters: search a little past it.
+            let dist = sv_mesh::distance_to_triangles(points, tris, 2.0 * t + 1.0);
+            for (c, d) in core.iter_mut().zip(dist) {
+                if d.is_finite() {
+                    *c = c.min(d - t);
+                }
+            }
+        }
+        core
+    }
+}
+
+/// Split every triangle of a section cut until no edge is longer than `h`, interpolating
+/// displacement and field values (positions stay on the cut plane).
+fn refine_slice(s: sv_render::surface::Slice, h: f64) -> sv_render::surface::Slice {
+    let mut out = sv_render::surface::Slice::default();
+    let budget = 1_500_000usize;
+    for t in &s.triangles {
+        let [a, b, c] = t.map(|i| i as usize);
+        let len = |i: usize, j: usize| {
+            let (p, q) = (s.position[i], s.position[j]);
+            ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+        };
+        let longest = len(a, b).max(len(b, c)).max(len(c, a));
+        let n = ((longest / h).ceil() as usize).clamp(1, 64);
+        if out.triangles.len() + n * n > budget {
+            break;
+        }
+        let base = out.position.len() as u32;
+        // Barycentric grid: vertex (i, j) at a + i/n (b - a) + j/n (c - a).
+        let index = |i: usize, j: usize| base + (j * (2 * n + 3 - j) / 2 + i) as u32;
+        for j in 0..=n {
+            for i in 0..=(n - j) {
+                let (u, v) = (i as f64 / n as f64, j as f64 / n as f64);
+                let w = 1.0 - u - v;
+                let mix3 = |x: [f64; 3], y: [f64; 3], z: [f64; 3]| [0, 1, 2].map(|k| w * x[k] + u * y[k] + v * z[k]);
+                out.position.push(mix3(s.position[a], s.position[b], s.position[c]));
+                let (uf, vf, wf) = (u as f32, v as f32, w as f32);
+                let (da, db, dc) = (s.displacement[a], s.displacement[b], s.displacement[c]);
+                out.displacement.push([0, 1, 2].map(|k| wf * da[k] + uf * db[k] + vf * dc[k]));
+                out.scalar.push(wf * s.scalar[a] + uf * s.scalar[b] + vf * s.scalar[c]);
+            }
+        }
+        for j in 0..n {
+            for i in 0..(n - j) {
+                out.triangles.push([index(i, j), index(i + 1, j), index(i, j + 1)]);
+                if i + 1 < n - j {
+                    out.triangles.push([index(i + 1, j), index(i + 1, j + 1), index(i, j + 1)]);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn recent_file() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("APPDATA"))?;
     let base = PathBuf::from(home);
     let dir = if cfg!(target_os = "macos") {
@@ -1163,16 +1304,27 @@ fn recent_file() -> Option<PathBuf> {
     Some(dir.join("recent.txt"))
 }
 
+/// Files in the system's temporary folder (test runs, unpacked downloads) are not worth
+/// offering again: they vanish, and a list of them crowds out real projects.
+fn is_temporary(p: &Path) -> bool {
+    let tmp = std::env::temp_dir();
+    let tmp = tmp.canonicalize().unwrap_or(tmp);
+    p.canonicalize().unwrap_or_else(|_| p.to_path_buf()).starts_with(&tmp)
+}
+
 fn load_recent() -> Vec<PathBuf> {
     recent_file()
         .and_then(|f| std::fs::read_to_string(f).ok())
-        .map(|t| t.lines().map(PathBuf::from).filter(|p| p.exists()).take(8).collect())
+        .map(|t| t.lines().map(PathBuf::from).filter(|p| p.exists() && !is_temporary(p)).take(8).collect())
         .unwrap_or_default()
 }
 
 impl App {
     fn remember(&mut self, path: &Path) {
         let p = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if is_temporary(&p) {
+            return;
+        }
         self.recent.retain(|r| r != &p);
         self.recent.insert(0, p);
         self.recent.truncate(8);

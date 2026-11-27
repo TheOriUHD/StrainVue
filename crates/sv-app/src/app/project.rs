@@ -11,6 +11,8 @@ pub(super) enum Pending {
     New,
     Open(Option<PathBuf>),
     Home,
+    /// Close the window.
+    Quit,
 }
 
 /// A project with no part yet: a material, nothing held, nothing loaded.
@@ -68,7 +70,13 @@ impl App {
     }
 
     fn run_pending(&mut self, what: Pending, ctx: &egui::Context) {
+        // Whatever happens next, the open project's changes were saved or let go.
+        self.autosave_clear();
         match what {
+            Pending::Quit => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             Pending::New => self.new_project(),
             Pending::Home => self.close_project(),
             Pending::Open(Some(p)) => self.open_path(&p, ctx),
@@ -113,6 +121,7 @@ impl App {
         self.in_project = true;
         self.dirty = false;
         self.status = "New project: import a part".into();
+        self.history.reset(&self.study);
     }
 
     fn close_project(&mut self) {
@@ -161,9 +170,6 @@ impl App {
                 s.loads.push(Load::Gravity { name: Some("own weight".into()), vector: [0.0, 0.0, -9806.65] });
             }
         }
-        if s.study.analysis != Analysis::Static || !s.thermal_bcs.is_empty() {
-            self.mode = Mode::Advanced;
-        }
         self.study = s;
         self.base_dir = project.base;
         // Only real project files are saved back in place; a study opened from elsewhere
@@ -173,6 +179,7 @@ impl App {
         self.in_project = true;
         self.dirty = false;
         self.model = None;
+        self.history.reset(&self.study);
         match project.mesh {
             Some(mesh) => {
                 self.status = format!("Opened {}", self.project_name);
@@ -186,6 +193,10 @@ impl App {
     /// Bring a part into the project: it is copied in, meshed, set on the floor, and the
     /// Place tool opens so it can be turned the right way up.
     pub(super) fn import_part(&mut self, path: &Path, ctx: &egui::Context) {
+        // A project or study picked here is opened as a project, not read as geometry.
+        if is_study(path) {
+            return self.request(Pending::Open(Some(path.to_path_buf())), ctx);
+        }
         let (base, file) = match proj::stage_part(path) {
             Ok(v) => v,
             Err(e) => {
@@ -211,6 +222,7 @@ impl App {
         self.dirty = true;
         self.autoplace = true;
         self.tool = Tool::Place;
+        self.history.reset(&self.study);
         self.rebuild_model(ctx);
     }
 
@@ -247,6 +259,7 @@ impl App {
                 self.project_name = proj::name_of(path);
                 self.project_path = Some(path.to_path_buf());
                 self.dirty = false;
+                self.autosave_clear();
                 self.status = format!("Saved {}", path.display());
                 self.remember(path);
             }
@@ -322,7 +335,10 @@ impl App {
         egui::Modal::new(egui::Id::unique("unsaved")).show(ctx, |ui| {
             ui.set_width(360.0);
             ui.label(
-                RichText::new(format!("Save changes to “{}”?", self.project_name)).size(15.0).strong().color(Color32::WHITE),
+                RichText::new(format!("Save changes to “{}”?", self.project_name))
+                    .size(14.0)
+                    .family(theme::semibold())
+                    .color(Color32::WHITE),
             );
             ui.add_space(4.0);
             ui.label(RichText::new("Your changes are lost if you don't save them.").color(TEXT_DIM));
@@ -366,7 +382,10 @@ impl App {
         let ctx = ui.ctx().clone();
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, theme::BG_APP);
-        let card = Rect::from_center_size(rect.center(), Vec2::new(760.0f32.min(rect.width() - 40.0), 460.0f32.min(rect.height() - 40.0)));
+        let card = Rect::from_center_size(
+            rect.center(),
+            Vec2::new(760.0f32.min(rect.width() - 40.0), 460.0f32.min(rect.height() - 40.0)),
+        );
         ui.painter().rect_filled(card, CornerRadius::same(6), theme::BG_BAR);
         ui.painter().rect_stroke(card, CornerRadius::same(6), Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
         let split = card.left() + 300.0;
@@ -375,7 +394,10 @@ impl App {
         // Left: start.
         let mut left = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(Rect::from_min_max(card.min + Vec2::splat(28.0), Pos2::new(split - 24.0, card.bottom() - 24.0)))
+                .max_rect(Rect::from_min_max(
+                    card.min + Vec2::splat(28.0),
+                    Pos2::new(split - 24.0, card.bottom() - 24.0),
+                ))
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         left.horizontal(|ui| {
@@ -383,9 +405,9 @@ impl App {
             ui.painter().rect_filled(mark, CornerRadius::ZERO, theme::ACCENT);
             ui.painter().rect_filled(mark.shrink(6.0), CornerRadius::ZERO, theme::BG_BAR);
             ui.add_space(4.0);
-            ui.label(RichText::new("StrainVue").size(22.0).strong().color(Color32::WHITE));
+            ui.label(RichText::new("StrainVue").size(22.0).family(theme::semibold()).color(Color32::WHITE));
         });
-        left.label(RichText::new("Will it hold? Find out before you make it.").color(TEXT_DIM));
+        left.label(RichText::new("Structural simulation for real parts").color(TEXT_DIM));
         left.add_space(22.0);
         let big = |ui: &mut egui::Ui, title: &str, hint: &str, primary: bool| {
             let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::click());
@@ -397,7 +419,13 @@ impl App {
             };
             let p = ui.painter();
             p.rect_filled(r, CornerRadius::same(theme::RADIUS), fill);
-            p.text(r.left_top() + Vec2::new(14.0, 9.0), Align2::LEFT_TOP, title, FontId::proportional(14.5), Color32::WHITE);
+            p.text(
+                r.left_top() + Vec2::new(14.0, 9.0),
+                Align2::LEFT_TOP,
+                title,
+                FontId::proportional(14.5),
+                Color32::WHITE,
+            );
             p.text(
                 r.left_top() + Vec2::new(14.0, 29.0),
                 Align2::LEFT_TOP,
@@ -409,17 +437,30 @@ impl App {
             ui.add_space(8.0);
             resp
         };
-        if big(&mut left, "New project", "Start empty, then import a part", true).clicked() {
+        if big(&mut left, "New project", "Empty project", true).clicked() {
             self.new_project();
         }
-        if big(&mut left, "Import part…", "STEP, IGES, STL: a new project around it", false).clicked() {
+        if big(&mut left, "Import part…", "STEP, IGES, STL", false).clicked() {
             self.import_dialog(&ctx);
         }
         if big(&mut left, "Open project…", ".strainvue files", false).clicked() {
             self.run_pending(Pending::Open(None), &ctx);
         }
         left.add_space(6.0);
-        left.label(RichText::new("Or drop a file anywhere.").size(12.0).color(TEXT_FAINT));
+        left.label(RichText::new("Drop a file to open it.").size(12.0).color(TEXT_FAINT));
+        let foot = Pos2::new(card.left() + 28.0, card.bottom() - 18.0);
+        let r = ui.painter().text(
+            foot,
+            Align2::LEFT_BOTTOM,
+            super::splash::COPYRIGHT,
+            FontId::proportional(11.5),
+            TEXT_FAINT,
+        );
+        let resp = ui.interact(r, egui::Id::unique("home_about"), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, "About StrainVue"));
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("About StrainVue").clicked() {
+            self.show_about = true;
+        }
 
         // Right: recent projects and examples.
         let right_rect = Rect::from_min_max(Pos2::new(split + 24.0, card.top() + 28.0), card.max - Vec2::splat(24.0));
@@ -433,7 +474,7 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut right, |ui| {
             theme::section(ui, "Recent projects");
             if recent.is_empty() {
-                ui.label(RichText::new("Projects you save show up here.").size(12.5).color(TEXT_FAINT));
+                ui.label(RichText::new("Projects you save show up here.").size(12.0).color(TEXT_FAINT));
             }
             for p in &recent {
                 let dir = p.parent().map(|d| d.display().to_string()).unwrap_or_default();
@@ -444,7 +485,9 @@ impl App {
             ui.add_space(10.0);
             theme::section(ui, "Examples");
             for p in examples.iter().filter(|p| is_study(p)) {
-                if theme::list_row(ui, false, &proj::name_of(p), "example", Color32::from_rgb(0x6B, 0x70, 0x78)).clicked() {
+                if theme::list_row(ui, false, &proj::name_of(p), "example", Color32::from_rgb(0x6B, 0x70, 0x78))
+                    .clicked()
+                {
                     open = Some(p.clone());
                 }
             }
@@ -469,9 +512,9 @@ impl App {
         let mut c = ui.new_child(
             egui::UiBuilder::new().max_rect(card.shrink(26.0)).layout(egui::Layout::top_down(egui::Align::Center)),
         );
-        c.label(RichText::new("Import a part").size(18.0).strong().color(Color32::WHITE));
+        c.label(RichText::new("Import a part").size(18.0).family(theme::semibold()).color(Color32::WHITE));
         c.add_space(4.0);
-        c.label(RichText::new("Drop a STEP, IGES or STL file here. You can turn it the right way up next.").color(TEXT_DIM));
+        c.label(RichText::new("Drop a STEP, IGES or STL file here.").color(TEXT_DIM));
         c.add_space(14.0);
         if theme::primary_button(&mut c, "Import part…", true).clicked() {
             self.import_dialog(&ctx);

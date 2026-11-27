@@ -12,11 +12,13 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 use sv_core::loadtest::{Step, StepEvent};
 
-/// Shortest time the splash stays up (long enough to read, and for the demo to break).
-const MIN_SHOW: f32 = 2.4;
-/// Longest wait for the start-up tasks before the app shows anyway.
-const MAX_SHOW: f32 = 6.0;
-const FADE: f32 = 0.35;
+/// Shortest time the splash stays up, so a fast start does not flash it.
+const MIN_SHOW: f32 = 0.6;
+const FADE: f32 = 0.25;
+
+pub(super) const COPYRIGHT: &str = "© 2026 Philipp Henning Buß";
+pub(super) const AUTHOR_URL: &str = "https://github.com/TheOriUHD";
+pub(super) const PROJECT_URL: &str = "https://github.com/TheOriUHD/StrainVue";
 /// How long the demo takes to ramp from no load to the break.
 const DEMO_RAMP: f32 = 1.7;
 
@@ -93,10 +95,9 @@ impl Splash {
         }
         let t = self.start.elapsed().as_secs_f32();
         let all_done = self.done.iter().all(|d| *d);
-        // Let the demo reach its break before leaving (unless start-up is slow anyway).
-        let demo_shown = self.demo.as_ref().is_some_and(|d| d.2.elapsed().as_secs_f32() > DEMO_RAMP + 0.5);
+        // Gone as soon as start-up is done: the demo plays only while there is loading to wait for.
         let skip = ctx.input(|i| i.pointer.any_click() || i.key_pressed(egui::Key::Escape));
-        let ready = !self.hold && all_done && t >= MIN_SHOW && (demo_shown || t > MAX_SHOW);
+        let ready = !self.hold && all_done && t >= MIN_SHOW;
         if self.closing.is_none() && (skip || ready) {
             self.closing = Some(Instant::now());
         }
@@ -151,8 +152,8 @@ impl Splash {
             p.text(
                 Pos2::new(mark.right() + 17.0, mark.bottom() + 2.0),
                 Align2::LEFT_BOTTOM,
-                "Will it hold? Find out before you make it.",
-                FontId::proportional(13.5),
+                "Structural simulation for real parts",
+                FontId::proportional(12.5),
                 TEXT_DIM,
             );
             p.text(
@@ -173,7 +174,7 @@ impl Splash {
                 Some(i) => format!("{}…", TASKS[i]),
                 None => "Ready".to_string(),
             };
-            p.text(bar.left_top() - Vec2::new(0.0, 9.0), Align2::LEFT_BOTTOM, label, FontId::proportional(12.5), TEXT);
+            p.text(bar.left_top() - Vec2::new(0.0, 9.0), Align2::LEFT_BOTTOM, label, FontId::proportional(12.0), TEXT);
             let note = self.notes.iter().rev().flatten().next().cloned().unwrap_or_default();
             p.text(
                 bar.right_top() - Vec2::new(0.0, 9.0),
@@ -194,6 +195,13 @@ impl Splash {
                     p.rect_filled(glint, CornerRadius::same(2), Color32::from_white_alpha(70));
                 }
             }
+            p.text(
+                Pos2::new(inner.right(), mark.bottom() + 2.0),
+                Align2::RIGHT_BOTTOM,
+                COPYRIGHT,
+                FontId::proportional(11.5),
+                TEXT_FAINT,
+            );
             p.rect_stroke(card, r, Stroke::new(1.0, theme::BORDER_STRONG), egui::StrokeKind::Inside);
         });
         ctx.request_repaint();
@@ -207,7 +215,7 @@ impl Splash {
         let Some((demo, surface, since, scale)) = &self.demo else {
             // The solver is still warming up: the backdrop, and a quiet note.
             p.rect_filled(view, CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, Color32::from_rgb(0x23, 0x25, 0x29));
-            p.text(view.center(), Align2::CENTER_CENTER, "Preparing demo…", FontId::proportional(12.5), TEXT_FAINT);
+            p.text(view.center(), Align2::CENTER_CENTER, "Preparing demo…", FontId::proportional(12.0), TEXT_FAINT);
             return;
         };
         let steps = &demo.steps;
@@ -254,6 +262,7 @@ impl Splash {
             show_grid: true,
             hardware: sv_render::HardwareMode::Solid,
             layers: None,
+            infill: None,
         };
         let tex = self.renderer.render(px, &params).clone();
         let mut er = rs.renderer.write();

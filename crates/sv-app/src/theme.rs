@@ -68,14 +68,44 @@ fn install_fonts(ctx: &egui::Context) {
             ],
         ),
     ];
+    // Variable system fonts default to their lightest-looking instance, and egui draws
+    // glyphs without the platform's font smoothing, so text reads thin. Pick the weights:
+    // Medium for text, Semibold for titles and headings (a real heavier face, not just a
+    // brighter colour).
+    let weight = |w: f32| egui::FontTweak {
+        coords: egui::epaint::text::VariationCoords::new([(b"wght", w)]),
+        ..Default::default()
+    };
     for (name, paths) in candidates {
         if let Some(bytes) = paths.iter().find_map(|p| std::fs::read(p).ok()) {
-            fonts.font_data.insert((*name).into(), Arc::new(FontData::from_owned(bytes)));
-            let family = if *name == "ui" { FontFamily::Proportional } else { FontFamily::Monospace };
-            fonts.families.entry(family).or_default().insert(0, (*name).into());
+            let bytes: Arc<[u8]> = bytes.into();
+            let data = |w: f32| Arc::new(FontData::from_owned(bytes.to_vec()).tweak(weight(w)));
+            if *name == "ui" {
+                fonts.font_data.insert("ui".into(), data(510.0));
+                fonts.font_data.insert("ui-semibold".into(), data(650.0));
+                fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "ui".into());
+                let mut bold = vec!["ui-semibold".to_string()];
+                bold.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
+                fonts.families.insert(FontFamily::Name(SEMIBOLD.into()), bold);
+            } else {
+                fonts.font_data.insert("mono".into(), data(500.0));
+                fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "mono".into());
+            }
         }
     }
+    // Without the system font, "semibold" falls back to the regular face.
+    fonts
+        .families
+        .entry(FontFamily::Name(SEMIBOLD.into()))
+        .or_insert_with(|| vec!["Ubuntu-Light".into(), "NotoEmoji-Regular".into(), "emoji-icon-font".into()]);
     ctx.set_fonts(fonts);
+}
+
+const SEMIBOLD: &str = "semibold";
+
+/// The heavier face for titles, headings and emphasis.
+pub fn semibold() -> FontFamily {
+    FontFamily::Name(SEMIBOLD.into())
 }
 
 pub fn apply(ctx: &egui::Context) {
@@ -83,18 +113,18 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         style.text_styles = [
-            (TextStyle::Heading, FontId::proportional(16.0)),
-            (TextStyle::Body, FontId::proportional(13.5)),
-            (TextStyle::Button, FontId::proportional(13.5)),
-            (TextStyle::Small, FontId::proportional(11.5)),
-            (TextStyle::Monospace, FontId::monospace(12.5)),
+            (TextStyle::Heading, FontId::new(15.0, semibold())),
+            (TextStyle::Body, FontId::proportional(12.0)),
+            (TextStyle::Button, FontId::proportional(12.0)),
+            (TextStyle::Small, FontId::proportional(11.0)),
+            (TextStyle::Monospace, FontId::monospace(12.0)),
         ]
         .into();
 
         let sp = &mut style.spacing;
         sp.item_spacing = Vec2::new(6.0, 3.0);
-        sp.button_padding = Vec2::new(8.0, 3.0);
-        sp.interact_size = Vec2::new(40.0, 24.0);
+        sp.button_padding = Vec2::new(7.0, 2.0);
+        sp.interact_size = Vec2::new(40.0, 22.0);
         sp.indent = 12.0;
         sp.slider_width = 140.0;
         sp.combo_width = 190.0;
@@ -164,9 +194,9 @@ pub fn apply(ctx: &egui::Context) {
 
 /// Uppercase section header with a hairline, as used in property panels.
 pub fn section(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(9.0);
+    ui.add_space(7.0);
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(title.to_uppercase()).size(11.5).color(TEXT_DIM).strong());
+        ui.label(egui::RichText::new(title.to_uppercase()).size(11.5).color(TEXT_DIM).family(semibold()));
         let rect = ui.available_rect_before_wrap();
         let y = rect.center().y;
         ui.painter().hline(rect.left() + 4.0..=rect.right(), y, Stroke::new(1.0, BORDER));
@@ -177,12 +207,12 @@ pub fn section(ui: &mut egui::Ui, title: &str) {
 /// Two-column property row: dim label on the left, value widget on the right.
 pub fn row<R>(ui: &mut egui::Ui, label: &str, value: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ROW_LABEL, 24.0), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ROW_LABEL, 22.0), egui::Sense::hover());
         ui.painter().with_clip_rect(rect).text(
             rect.left_center(),
             egui::Align2::LEFT_CENTER,
             label,
-            FontId::proportional(13.0),
+            FontId::proportional(12.5),
             TEXT_DIM,
         );
         value(ui)
@@ -190,9 +220,10 @@ pub fn row<R>(ui: &mut egui::Ui, label: &str, value: impl FnOnce(&mut egui::Ui) 
     .inner
 }
 
-/// Read-only value text in the tabular monospace face.
+/// Read-only value text.
 pub fn value_text(text: impl Into<String>) -> egui::RichText {
-    egui::RichText::new(text.into()).monospace().color(TEXT)
+    // The UI face, not monospace: numbers read as part of the interface, not as code.
+    egui::RichText::new(text.into()).color(TEXT)
 }
 
 /// Flat toolbar button: no fill until hovered; accent fill when `on`.
@@ -206,8 +237,8 @@ pub fn toggle_button(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response 
 }
 
 fn flat_button(ui: &mut egui::Ui, text: &str, on: bool, toggle: bool) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(13.5), TEXT);
-    let size = Vec2::new(galley.size().x + 14.0, 26.0);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(12.5), TEXT);
+    let size = Vec2::new(galley.size().x + 14.0, 22.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let fill = if on {
         ACCENT_DIM
@@ -218,7 +249,7 @@ fn flat_button(ui: &mut egui::Ui, text: &str, on: bool, toggle: bool) -> egui::R
     };
     ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), fill);
     let color = if on || resp.hovered() { Color32::WHITE } else { TEXT };
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, FontId::proportional(13.5), color);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, FontId::proportional(12.5), color);
     let enabled = ui.is_enabled();
     if toggle {
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, on, text));
@@ -230,9 +261,9 @@ fn flat_button(ui: &mut egui::Ui, text: &str, on: bool, toggle: bool) -> egui::R
 
 /// Filled accent button for the one primary action.
 pub fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
-    let font = FontId::proportional(13.5);
+    let font = FontId::proportional(12.5);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
-    let size = Vec2::new(galley.size().x + 28.0, 28.0);
+    let size = Vec2::new(galley.size().x + 24.0, 24.0);
     let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
     let fill = if !enabled {
@@ -252,13 +283,13 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Res
 /// Segmented control: equal-height adjacent options sharing one border.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let mut changed = false;
-    let font = FontId::proportional(13.0);
+    let font = FontId::proportional(12.5);
     let widths: Vec<f32> = options
         .iter()
         .map(|(_, t)| ui.painter().layout_no_wrap((*t).to_owned(), font.clone(), TEXT).size().x + 16.0)
         .collect();
     let total: f32 = widths.iter().sum();
-    let (outer, _) = ui.allocate_exact_size(Vec2::new(total, 24.0), egui::Sense::hover());
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(total, 22.0), egui::Sense::hover());
     ui.painter().rect_filled(outer, CornerRadius::same(RADIUS), BG_FIELD);
     let mut x = outer.left();
     for ((opt, label), w) in options.iter().zip(&widths) {
@@ -286,7 +317,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options:
 /// Selectable list row for the model browser: full-width, left accent bar when selected.
 pub fn list_row(ui: &mut egui::Ui, selected: bool, title: &str, detail: &str, tag_color: Color32) -> egui::Response {
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 23.0), egui::Sense::click());
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, CornerRadius::ZERO, ACCENT_DIM);
@@ -305,7 +336,7 @@ pub fn list_row(ui: &mut egui::Ui, selected: bool, title: &str, detail: &str, ta
         egui::pos2(rect.left() + 24.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         title,
-        FontId::proportional(13.5),
+        FontId::proportional(12.5),
         if selected { Color32::WHITE } else { TEXT },
     );
     p.text(

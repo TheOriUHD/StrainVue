@@ -33,6 +33,8 @@ struct Uniforms {
     bg_bottom: [f32; 4],
     grid: [f32; 4],
     layers: [f32; 4],
+    infill: [f32; 4],
+    infill_axis: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,6 +62,50 @@ pub struct ViewParams {
     pub hardware: HardwareMode,
     /// 3D-print layer lines: build direction (unit) and layer height (mm).
     pub layers: Option<([f64; 3], f64)>,
+    /// Printed infill drawn on the section cap (where the cap's core value is > 0).
+    pub infill: Option<Infill>,
+}
+
+/// Infill patterns the section view can draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InfillPattern {
+    Grid = 1,
+    Lines = 2,
+    Triangles = 3,
+    Cubic = 4,
+    Gyroid = 5,
+    Honeycomb = 6,
+    Lightning = 7,
+}
+
+impl InfillPattern {
+    /// From a slicer pattern name (PrusaSlicer / Orca / Bambu Studio spellings).
+    pub fn from_name(name: &str) -> InfillPattern {
+        let n = name.to_ascii_lowercase().replace(['-', '_', ' '], "");
+        match n.as_str() {
+            "grid" | "crosshatch" => InfillPattern::Grid,
+            "rectilinear" | "lines" | "line" | "alignedrectilinear" | "zigzag" | "monotonic" => InfillPattern::Lines,
+            "triangles" | "triangle" | "stars" | "tritriangles" => InfillPattern::Triangles,
+            "cubic" | "adaptivecubic" | "supportcubic" | "quartercubic" => InfillPattern::Cubic,
+            "honeycomb" | "3dhoneycomb" | "honeycomb3d" => InfillPattern::Honeycomb,
+            "lightning" => InfillPattern::Lightning,
+            _ => InfillPattern::Gyroid,
+        }
+    }
+}
+
+/// How to draw printed infill on a section cut.
+#[derive(Clone, Copy, Debug)]
+pub struct Infill {
+    pub pattern: InfillPattern,
+    /// Pattern repeat (mm).
+    pub spacing: f64,
+    /// Extrusion line width (mm).
+    pub line_width: f64,
+    /// Build direction (unit).
+    pub axis: [f64; 3],
+    /// Layer height (mm), for patterns that alternate per layer.
+    pub layer_height: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -498,6 +544,9 @@ impl Renderer {
             let m = self.upload("cap", &pos, &idx);
             self.write(&m.disp, bytemuck::cast_slice(&s.displacement));
             self.write(&m.scalar, bytemuck::cast_slice(&s.scalar));
+            if s.core.len() == s.position.len() {
+                self.write(&m.highlight, bytemuck::cast_slice(&s.core));
+            }
             m
         });
     }
@@ -562,7 +611,10 @@ impl Renderer {
         };
         // Key light above and to the left of the eye, in camera space.
         let light = (p.camera.back() + 0.45 * p.camera.up() - 0.35 * p.camera.right()).normalize();
-        let eye = p.camera.eye() - c;
+        // Orthographic: every view ray is parallel, so light the part as if seen from far away.
+        let eye =
+            if p.camera.ortho { p.camera.target + 1e3 * p.camera.distance * p.camera.back() } else { p.camera.eye() }
+                - c;
         let f = |v: [f64; 4]| [v[0] as f32, v[1] as f32, v[2] as f32, v[3] as f32];
         Uniforms {
             view_proj: vp.as_mat4().to_cols_array_2d(),
@@ -587,6 +639,20 @@ impl Renderer {
                 Some((d, h)) => [d[0] as f32, d[1] as f32, d[2] as f32, h as f32],
                 None => [0.0; 4],
             },
+            infill: p.infill.map_or([0.0; 4], |i| {
+                [
+                    i.pattern as u32 as f32,
+                    i.spacing.max(0.05) as f32,
+                    i.line_width as f32,
+                    i.layer_height.max(0.01) as f32,
+                ]
+            }),
+            infill_axis: p.infill.map_or([0.0, 0.0, 1.0, 0.0], |i| {
+                let a = i.axis;
+                // Pattern phase so it stays put on the part as the view is re-centred.
+                let ph = a[0] * c.x + a[1] * c.y + a[2] * c.z;
+                [a[0] as f32, a[1] as f32, a[2] as f32, ph as f32]
+            }),
         }
     }
 
@@ -803,6 +869,7 @@ impl Renderer {
             show_grid: false,
             hardware: HardwareMode::Solid,
             layers: None,
+            infill: None,
         };
         self.render(s.size, &params);
         self.read_rgba()

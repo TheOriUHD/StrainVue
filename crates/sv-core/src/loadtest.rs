@@ -311,7 +311,8 @@ impl RampSetup {
         s.study.analysis = Analysis::Static;
         s.loads.clear();
         let p = crate::prepare(&s, mesh)?;
-        let model = crate::process::build(&p.mesh, &p.material, study.process.as_ref())?;
+        let mut model = crate::process::build(&p.mesh, &p.material, study.process.as_ref())?;
+        model.exclude_rigid_supports(&p.mesh, &p.dirichlet);
         let pcg = sv_fem::solver::PcgOptions { rel_tol: study.solver.tolerance, max_iter: study.solver.max_iterations };
         Ok(Self { study: s, p, model, pcg })
     }
@@ -658,7 +659,9 @@ mod tests {
     fn cantilever_capacity_matches_hand_calculation() {
         // Steel 1018 bar 100×10×10 clamped at x = 0, mass hung at the free end.
         // Max bending stress at the root M c / I = (m g L)(5)/833.3 = yield 370 MPa
-        // → m ≈ 370·833.3/(5·100·9.81) ≈ 62.9 kg (beam theory; 3D root stresses are a bit higher).
+        // → m ≈ 370·833.3/(5·100·9.81) ≈ 62.9 kg (beam theory). Strength is judged from about
+        // one element away from the clamp (its edge spike is a singularity), where the moment is
+        // a few percent lower: within ±6 % of beam theory.
         let text = r#"
 [geometry]
 type = "box"
@@ -679,7 +682,7 @@ where = { plane = { axis = "x", value = 0.0 } }
         };
         let (r, _) = run(&study, mesh, &spec, 0.0).unwrap();
         let m = r.first_failure_kg.unwrap();
-        assert!(m > 45.0 && m < 63.0, "first failure {m} kg");
+        assert!((m / 62.9 - 1.0).abs() < 0.06, "first failure {m} kg vs 62.9 kg beam theory");
         // Ductile steel breaks later (UTS/yield = 440/370).
         assert!((r.break_kg.unwrap() / m - 440.0 / 370.0).abs() < 1e-3);
         // A short stocky bar does not buckle in bending: buckling (if any) is far above.

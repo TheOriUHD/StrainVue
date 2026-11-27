@@ -147,10 +147,25 @@ pub struct Slice {
     pub position: Vec<Point>,
     pub displacement: Vec<[f32; 3]>,
     pub scalar: Vec<f32>,
+    /// Per vertex: depth into the printed infill (mm, ≤ 0 inside the solid walls), when
+    /// a core field was given; drives the infill drawing on the cap.
+    pub core: Vec<f32>,
     pub triangles: Vec<[u32; 3]>,
 }
 
 pub fn slice(mesh: &Mesh, normal: Point, offset: f64, displacement: Option<&[f64]>, scalar: Option<&[f64]>) -> Slice {
+    slice_with_core(mesh, normal, offset, displacement, scalar, None)
+}
+
+/// [`slice`], also carrying a per-node core field (see [`Slice::core`]).
+pub fn slice_with_core(
+    mesh: &Mesh,
+    normal: Point,
+    offset: f64,
+    displacement: Option<&[f64]>,
+    scalar: Option<&[f64]>,
+    core: Option<&[f64]>,
+) -> Slice {
     let mut out = Slice::default();
     let dist = |p: Point| normal[0] * p[0] + normal[1] * p[1] + normal[2] * p[2] - offset;
     const EDGES: [(usize, usize); 6] = [(0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3)];
@@ -161,7 +176,7 @@ pub fn slice(mesh: &Mesh, normal: Point, offset: f64, displacement: Option<&[f64
         if above == 0 || above == 4 {
             continue;
         }
-        let mut pts: Vec<(Point, [f32; 3], f32)> = Vec::with_capacity(4);
+        let mut pts: Vec<(Point, [f32; 3], f32, f32)> = Vec::with_capacity(4);
         for (a, b) in EDGES {
             if (s[a] > 0.0) != (s[b] > 0.0) {
                 let w = s[a] / (s[a] - s[b]);
@@ -172,7 +187,8 @@ pub fn slice(mesh: &Mesh, normal: Point, offset: f64, displacement: Option<&[f64
                 let p = [0, 1, 2].map(|i| lerp(pa[i], pb[i]));
                 let u = displacement.map_or([0.0; 3], |u| [0, 1, 2].map(|i| lerp(u[3 * na + i], u[3 * nb + i]) as f32));
                 let v = scalar.map_or(0.0, |v| lerp(v[na], v[nb]) as f32);
-                pts.push((p, u, v));
+                let k = core.map_or(0.0, |v| lerp(v[na], v[nb]) as f32);
+                pts.push((p, u, v, k));
             }
         }
         if pts.len() < 3 {
@@ -189,10 +205,13 @@ pub fn slice(mesh: &Mesh, normal: Point, offset: f64, displacement: Option<&[f64
             ang(&x.0).total_cmp(&ang(&y.0))
         });
         let base = out.position.len() as u32;
-        for (p, u, v) in &pts {
+        for (p, u, v, k) in &pts {
             out.position.push(*p);
             out.displacement.push(*u);
             out.scalar.push(*v);
+            if core.is_some() {
+                out.core.push(*k);
+            }
         }
         for k in 1..pts.len() as u32 - 1 {
             out.triangles.push([base, base + k, base + k + 1]);

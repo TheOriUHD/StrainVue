@@ -2,5 +2,5 @@
 
 pub mod app;
 mod fields;
-mod theme;
 pub mod open_files;
+mod theme;

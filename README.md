@@ -48,13 +48,17 @@ cargo build --release
 ### Using the desktop app
 
 - **Projects.** The home screen starts a new project, imports a part (a new project around it) or opens a recent one. A project is one `.strainvue` file holding the part itself, its placement, the material, supports, loads, settings and the meshed part, so it reopens instantly and never depends on the original CAD file. On macOS, double-clicking a `.strainvue` file (or an older `.strainview` one) in Finder opens it in StrainVue. Save with ⌘S; exports are named after the project ("bracket - breaking test.png").
-- **Tools** down the left edge, one at a time:
-  - **Place** (P): turn the part the way it is used. Lay a face flat on the floor with one click, turn 90° about any axis, or (Advanced) type a position and angles. Re-align any time; supports and loads stay on their faces.
-  - **Setup** (S): click faces on the part to select them (click again to drop one); a bar at the bottom of the view offers hold it (Fixed, Screw for holes, Rests on) or load it (Weight in kg, Force, Pressure). Material and process sit in the panel on the left.
+- **Menu bar:** File, Edit, View, Analysis and Help. Every command is in a menu with its shortcut; Help → Keyboard shortcuts (?) lists them all. Undo and redo (⌘Z / ⇧⌘Z) cover every setup change.
+- **Run menu** (top right): Check (⌘Return) and the breaking test (⇧⌘Return), each saying what it still needs.
+- **View:** perspective or orthographic projection (5), standard views (0 home, 1 front, 3 right, 7 top; with ⌘ the opposite side).
+- **Prints like a slicer:** pick the printer preset (Bambu Lab, Prusa, Creality, Voron, …) and set nozzle, layer height, line width, wall loops, top and bottom layers, infill density and pattern. Walls are wall loops × line width, skins are layers × layer height. Over 140 materials, with filaments from Bambu Lab, Prusament, Polymaker, eSUN and other vendors. The section cut shows the walls and the infill pattern inside the part.
+- **Steps** down the left edge, one at a time. Each step's panel ends with a button to the next one.
+  - **Place** (P): turn the part the way it is used. Lay a face flat on the floor with one click, or turn 90° about any axis. Exact position holds typed offsets and angles. Re-align any time; supports and loads stay on their faces.
+  - **Setup** (S): pick the analysis (stress by default; vibration, buckling and thermal from the list or the Analysis menu), the material and process, then click faces on the part. The properties panel on the right offers to hold them (Fixed, Screw for holes, Rests on) or load them (Weight in kg, Force, Pressure). Rarer kinds sit under More.
   - **Measure** (M): distances between two points, part size and mass, hole diameters and face areas.
-  - **Check** (C): one solve with a verdict: how much of the strength is used, and at how many times your loads the first damage happens.
-  - **Break** (B): the breaking test. All loads rise together, live, until the part breaks; a timeline along the bottom of the view scrubs through it.
-- **Simple and Advanced.** Simple shows the everyday choices; Advanced adds the analysis type (vibration, buckling, thermal), mesh and solver settings, more support and load kinds, and the full results tools.
+  - **Check** (C, ⌘Return): one solve with a verdict. It shows how much of the strength is used, and at how many times your loads the first damage happens. Display options, "what if the loads change?" and solver details open below.
+  - **Break** (B, ⇧⌘Return): the breaking test. All loads rise together, live, until the part breaks; a timeline along the bottom of the view scrubs through it.
+- **Everyday first:** finer settings (mesh size, solver, exact direction, display options) sit in sections that open with a click. The everyday controls stay in view.
 - The UI is covered by end-to-end tests that click the real app (`cargo test -p sv-app --test ui_flows`); set `STRAINVUE_SHOTS=<dir>` to save screenshots of each step.
 
 ### Requirements

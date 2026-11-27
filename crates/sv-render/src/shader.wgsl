@@ -21,6 +21,10 @@ struct Uniforms {
     grid: vec4<f32>,
     // xyz: print build direction, w: layer height (0 = no layer lines)
     layers: vec4<f32>,
+    // Section-cap infill: x pattern (0 none), y spacing, z line width, w layer height (mm)
+    infill: vec4<f32>,
+    // xyz: build direction, w: phase along it
+    infill_axis: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -57,6 +61,73 @@ fn turbo(x_in: f32) -> vec3<f32> {
     return clamp(vec3<f32>(dot(v4, r4) + dot(v2, r2), dot(v4, g4) + dot(v2, g2), dot(v4, b4) + dot(v2, b2)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// Distance (in units of `s`) to the nearest of a family of parallel lines spaced `s` apart.
+fn line_dist(t: f32, s: f32) -> f32 {
+    let f = t / s;
+    return abs(f - floor(f + 0.5)) * s;
+}
+
+// Distance (mm) from p (in-plane coordinates, cell size s) to the nearest hexagon edge.
+fn hex_dist(p: vec2<f32>, s: f32) -> f32 {
+    let r = vec2<f32>(1.0, 1.7320508) * s;
+    let h = 0.5 * r;
+    let a = p - r * floor(p / r) - h;
+    let b = (p - h) - r * floor((p - h) / r) - h;
+    var g = b;
+    if (dot(a, a) < dot(b, b)) { g = a; }
+    let q = abs(g);
+    let d = max(dot(q, vec2<f32>(0.5, 0.8660254)), q.x);
+    return abs(0.5 * s - d);
+}
+
+// How much of this pixel is air between the infill lines (0 on a line, 1 in a cell), at
+// model point p (model-centred); the edges are anti-aliased over one pixel.
+fn infill_air(p: vec3<f32>) -> f32 {
+    let d = normalize(u.infill_axis.xyz);
+    var t = vec3<f32>(1.0, 0.0, 0.0);
+    if (abs(d.x) > 0.9) { t = vec3<f32>(0.0, 1.0, 0.0); }
+    let a = normalize(cross(d, t));
+    let b = cross(d, a);
+    let x = dot(p, a);
+    let y = dot(p, b);
+    let z = dot(p, d) + u.infill_axis.w;
+    let s = u.infill.y;
+    let half = 0.5 * u.infill.z;
+    let id = u.infill.x;
+    // Slicers lay lines at ±45° to the bed axes.
+    let x45 = 0.70710678 * (x + y);
+    let y45 = 0.70710678 * (x - y);
+    var dist = 1e9;
+    if (id < 1.5) {
+        dist = min(line_dist(x45, s), line_dist(y45, s));
+    } else if (id < 2.5) {
+        let layer = floor(z / u.infill.w);
+        if (layer - 2.0 * floor(layer / 2.0) < 0.5) { dist = line_dist(x45, s); } else { dist = line_dist(y45, s); }
+    } else if (id < 3.5) {
+        let c = 0.5; let sn = 0.8660254;
+        dist = min(line_dist(x, s), min(line_dist(c * x + sn * y, s), line_dist(c * x - sn * y, s)));
+    } else if (id < 4.5) {
+        // Cubes standing on a corner: three plane families, each tilted 54.7° from the bed.
+        let k = 0.81649658; let v = 0.57735027;
+        let n1 = k * x + v * z;
+        let n2 = k * (-0.5 * x + 0.8660254 * y) + v * z;
+        let n3 = k * (-0.5 * x - 0.8660254 * y) + v * z;
+        dist = min(line_dist(n1, s), min(line_dist(n2, s), line_dist(n3, s)));
+    } else if (id < 5.5) {
+        let w = 6.2831853 / s;
+        let g = sin(w * x) * cos(w * y) + sin(w * y) * cos(w * z) + sin(w * z) * cos(w * x);
+        // |∇g| is about 1.2 w near the surface: turn the level-set value into millimetres.
+        dist = abs(g) / (1.2 * w);
+    } else if (id < 6.5) {
+        dist = hex_dist(vec2<f32>(x, y), s);
+    } else {
+        // Lightning: only the thin tree under top skins; across a cut it is mostly air.
+        dist = min(line_dist(x45, 4.0 * s), line_dist(y45, 6.0 * s));
+    }
+    let aa = max(fwidth(dist), 1e-4);
+    return smoothstep(half - aa, half + aa, dist);
+}
+
 fn clipped(p: vec3<f32>) -> bool {
     return u.flags.x > 0.5 && dot(u.clip.xyz, p) > u.clip.w;
 }
@@ -77,17 +148,19 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
         }
         base = turbo(t);
     }
-    // Highlight: 1 = selected / hovered (white lift), 2 = support (blue), 3 = load (amber), 4 = bolt contact (teal).
+    // Highlight: 1 = hovered (white lift), 2 = support (blue), 3 = load (amber), 4 = heat (teal), 5 = selected.
     // Categories are per vertex; only tint where the interpolated value is near a whole
     // category so borders between categories stay clean (no blended "in-between" colour).
     let hcat = round(in.highlight);
-    if (hcat > 0.5 && abs(in.highlight - hcat) < 0.2) {
+    if (u.flags.y < 0.5 && hcat > 0.5 && abs(in.highlight - hcat) < 0.2) {
         // 1 = hovered / selected: a light lift towards white.
         var tint = vec3<f32>(0.95, 0.97, 1.0);
         var amount = 0.42;
         if (hcat > 1.5 && hcat < 2.5) { tint = vec3<f32>(0.25, 0.55, 0.95); amount = 0.55; }
         if (hcat > 2.5 && hcat < 3.5) { tint = vec3<f32>(0.95, 0.62, 0.22); amount = 0.45; }
-        if (hcat > 3.5) { tint = vec3<f32>(0.25, 0.80, 0.75); amount = 0.55; }
+        if (hcat > 3.5 && hcat < 4.5) { tint = vec3<f32>(0.25, 0.80, 0.75); amount = 0.55; }
+        // 5 = the faces of what is selected: strong, so it reads at a glance.
+        if (hcat > 4.5) { tint = vec3<f32>(0.20, 0.62, 1.0); amount = 0.78; }
         base = mix(base, tint, amount);
     }
     // 3D-print layer lines: a shallow groove every layer height along the build direction,
@@ -115,6 +188,15 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let h = normalize(l + v);
     let spec = pow(max(dot(n, h), 0.0), 48.0) * 0.18;
     var color = base * (hemi + diffuse) * (1.0 - groove) + vec3<f32>(spec);
+    // Section cap through a print: the highlight channel carries the depth into the infill
+    // (> 0 past the walls). Between the extrusion lines the cut looks into dark cells.
+    if (u.flags.y > 0.5 && u.infill.x > 0.5) {
+        let inside = smoothstep(-0.05, 0.05, in.highlight);
+        let air = infill_air(in.world) * inside;
+        // Line edges catch a little light, so the lines read as cut extrusions.
+        let rim = air * (1.0 - air) * 4.0;
+        color = mix(color * (1.0 + 0.25 * rim), vec3<f32>(0.035, 0.038, 0.045), air);
+    }
     if (!front && u.flags.y < 0.5) {
         // Inside of the shell seen through a cut: darken.
         color = color * 0.45;

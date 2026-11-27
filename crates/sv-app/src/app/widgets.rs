@@ -16,7 +16,7 @@ fn close(a: [f64; 3], b: [f64; 3]) -> bool {
 /// Direction picker: six axis buttons arranged around a centre (up/down for Z, left/right
 /// for X, front/back for Y), the current direction highlighted. `normal` adds an
 /// "into the face" choice. Returns true when changed.
-pub fn direction(ui: &mut egui::Ui, dir: &mut [f64; 3], normal: Option<[f64; 3]>, advanced: bool) -> bool {
+pub fn direction(ui: &mut egui::Ui, dir: &mut [f64; 3], normal: Option<[f64; 3]>) -> bool {
     let cur = unit(*dir);
     let mut changed = false;
     let size = Vec2::new(ui.available_width().min(250.0), 92.0);
@@ -52,7 +52,7 @@ pub fn direction(ui: &mut egui::Ui, dir: &mut [f64; 3], normal: Option<[f64; 3]>
             r.center(),
             Align2::CENTER_CENTER,
             label,
-            FontId::proportional(12.5),
+            FontId::proportional(12.0),
             if on { Color32::WHITE } else { TEXT },
         );
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, label));
@@ -82,7 +82,7 @@ pub fn direction(ui: &mut egui::Ui, dir: &mut [f64; 3], normal: Option<[f64; 3]>
             r.center(),
             Align2::CENTER_CENTER,
             "Into face",
-            FontId::proportional(12.5),
+            FontId::proportional(12.0),
             if on { Color32::WHITE } else { TEXT },
         );
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, "Into face"));
@@ -91,34 +91,68 @@ pub fn direction(ui: &mut egui::Ui, dir: &mut [f64; 3], normal: Option<[f64; 3]>
             changed = true;
         }
     }
-    if advanced {
+    disclosure(ui, "exact_direction", "Exact direction", |ui| {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Custom").size(12.5).color(TEXT_DIM));
             let mut v = *dir;
+            let mut edited = false;
             for (k, a) in ["x", "y", "z"].iter().enumerate() {
-                if ui
+                edited |= ui
                     .add(egui::DragValue::new(&mut v[k]).speed(0.01).range(-1.0..=1.0).prefix(format!("{a} ")))
-                    .changed()
-                {
-                    changed = true;
-                }
+                    .changed();
             }
-            if changed && v.iter().any(|x| *x != 0.0) {
+            if edited && v.iter().any(|x| *x != 0.0) {
                 *dir = unit(v);
+                changed = true;
             }
         });
-    }
+    });
     changed
 }
 
-/// A bare slider rail filling `rect` (no value text). Returns true when dragged.
-fn rail(ui: &mut egui::Ui, rect: Rect, t: &mut f64) -> bool {
-    let mut changed = false;
+/// A bare slider rail filling `rect` (no value text). Returns (dragged, double-clicked).
+fn rail(ui: &mut egui::Ui, rect: Rect, t: &mut f64) -> (bool, bool) {
+    let mut out = (false, false);
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         ui.spacing_mut().slider_width = rect.width() - 4.0;
-        changed = ui.add(egui::Slider::new(t, 0.0..=1.0).show_value(false)).changed();
+        let r = ui.add(egui::Slider::new(t, 0.0..=1.0).show_value(false));
+        // egui's slider only senses drags; listen for the double-click on top of it.
+        let c = ui.interact(r.rect, r.id.with("double"), Sense::click());
+        out = (r.changed(), c.double_clicked() || r.double_clicked());
     });
-    changed
+    out
+}
+
+/// Double-clicking any number control puts it back to its default. Call with the
+/// control's response; true when the value was reset.
+pub fn reset_on_double_click<T: PartialEq + Copy>(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    value: &mut T,
+    default: T,
+) -> bool {
+    if !resp.double_clicked() {
+        return false;
+    }
+    // A click turns a number field into a text box: leave it, showing the default.
+    ui.memory_mut(|m| m.surrender_focus(resp.id));
+    if *value == default {
+        return false;
+    }
+    *value = default;
+    true
+}
+
+/// A number field (configured by `build`) that double-clicks back to `default`.
+/// Returns true when the value changed.
+pub fn number<T: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    default: T,
+    build: impl FnOnce(egui::DragValue<'_>) -> egui::DragValue<'_>,
+) -> bool {
+    let r = ui.add(build(egui::DragValue::new(value)));
+    let changed = r.changed();
+    reset_on_double_click(ui, &r, value, default) || changed
 }
 
 /// Slider filling the row, its value in a fixed box at the end: nothing on the row moves
@@ -126,6 +160,7 @@ fn rail(ui: &mut egui::Ui, rect: Rect, t: &mut f64) -> bool {
 pub fn slider(
     ui: &mut egui::Ui,
     value: &mut f64,
+    default: f64,
     range: std::ops::RangeInclusive<f64>,
     step: f64,
     fmt: impl Fn(f64) -> String,
@@ -136,7 +171,8 @@ pub fn slider(
     let track = Rect::from_min_max(row.min, Pos2::new(row.right() - value_w - 6.0, row.bottom()));
     let mut t = ((*value - lo) / (hi - lo)).clamp(0.0, 1.0);
     let mut changed = false;
-    if rail(ui, track, &mut t) {
+    let (dragged, double) = rail(ui, track, &mut t);
+    if dragged {
         let mut v = lo + t * (hi - lo);
         if step > 0.0 {
             v = (v / step).round() * step;
@@ -147,34 +183,45 @@ pub fn slider(
         }
     }
     let vr = Rect::from_min_max(Pos2::new(row.right() - value_w, row.top()), row.max);
+    let box_resp =
+        ui.interact(vr, ui.scope_id().with(("slider_value", row.min.x as i32, row.min.y as i32)), Sense::click());
+    if (double || box_resp.double_clicked()) && *value != default {
+        *value = default;
+        changed = true;
+    }
     ui.painter().rect_filled(vr, CornerRadius::same(theme::RADIUS), theme::BG_FIELD);
-    ui.painter().text(vr.center(), Align2::CENTER_CENTER, fmt(*value), FontId::monospace(12.0), TEXT);
+    ui.painter().text(vr.center(), Align2::CENTER_CENTER, fmt(*value), FontId::proportional(12.0), TEXT);
     changed
 }
 
 /// Magnitude: a number field with unit (fixed width) plus a logarithmic slider over
 /// [lo, hi] that takes the rest of the row.
-pub fn magnitude(ui: &mut egui::Ui, value: &mut f64, unit_label: &str, lo: f64, hi: f64) -> bool {
+pub fn magnitude(ui: &mut egui::Ui, value: &mut f64, default: f64, unit_label: &str, lo: f64, hi: f64) -> bool {
     let mut changed = false;
     let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
     let field_w = 104.0f32.min(row.width() * 0.5);
     let field = Rect::from_min_size(row.min, Vec2::new(field_w, row.height()));
     let speed = (*value * 0.01).max(lo * 0.1);
     ui.scope_builder(egui::UiBuilder::new().max_rect(field), |ui| {
-        changed |= ui
-            .add_sized(
-                field.size(),
-                egui::DragValue::new(value)
-                    .range(0.0..=hi * 100.0)
-                    .speed(speed)
-                    .suffix(format!(" {unit_label}"))
-                    .max_decimals(3),
-            )
-            .changed();
+        let r = ui.add_sized(
+            field.size(),
+            egui::DragValue::new(value)
+                .range(0.0..=hi * 100.0)
+                .speed(speed)
+                .suffix(format!(" {unit_label}"))
+                .max_decimals(3),
+        );
+        changed |= r.changed();
+        changed |= reset_on_double_click(ui, &r, value, default);
     });
     let track = Rect::from_min_max(Pos2::new(field.right() + 8.0, row.top()), row.max);
     let mut t = ((value.max(lo) / lo).ln() / (hi / lo).ln()).clamp(0.0, 1.0);
-    if track.width() > 30.0 && rail(ui, track, &mut t) {
+    let (dragged, double) = if track.width() > 30.0 { rail(ui, track, &mut t) } else { (false, false) };
+    if double && *value != default {
+        *value = default;
+        return true;
+    }
+    if dragged {
         let v = lo * (hi / lo).powf(t);
         // Round to two significant digits so slider values read cleanly.
         let mag = 10f64.powf(v.log10().floor() - 1.0);
@@ -187,7 +234,7 @@ pub fn magnitude(ui: &mut egui::Ui, value: &mut f64, unit_label: &str, lo: f64, 
 /// A choice card: title and one line of description; accent border when selected.
 pub fn card(ui: &mut egui::Ui, title: &str, hint: &str, color: Color32, on: bool) -> egui::Response {
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 42.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::click());
     let p = ui.painter();
     let fill = if on {
         theme::ACCENT_DIM
@@ -206,22 +253,82 @@ pub fn card(ui: &mut egui::Ui, title: &str, hint: &str, color: Color32, on: bool
         );
     }
     p.rect_filled(
-        Rect::from_min_size(rect.min + Vec2::new(8.0, 10.0), Vec2::new(4.0, 22.0)),
+        Rect::from_min_size(rect.min + Vec2::new(8.0, 8.0), Vec2::new(3.0, 20.0)),
         CornerRadius::same(1),
         color,
     );
-    p.text(rect.left_top() + Vec2::new(20.0, 6.0), Align2::LEFT_TOP, title, FontId::proportional(13.5), Color32::WHITE);
-    p.text(rect.left_top() + Vec2::new(20.0, 24.0), Align2::LEFT_TOP, hint, FontId::proportional(12.0), TEXT_DIM);
+    p.text(rect.left_top() + Vec2::new(18.0, 4.0), Align2::LEFT_TOP, title, FontId::proportional(12.5), Color32::WHITE);
+    p.text(rect.left_top() + Vec2::new(18.0, 20.0), Align2::LEFT_TOP, hint, FontId::proportional(11.0), TEXT_DIM);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, title));
     resp
 }
 
+/// A small round "?" that explains something on hover. Explanations live here, never as
+/// running text in the panels.
+pub fn help(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+    let hovered = resp.hovered();
+    let p = ui.painter();
+    let c = rect.center();
+    p.circle_stroke(c, 6.5, Stroke::new(1.0, if hovered { TEXT } else { theme::BORDER_STRONG }));
+    p.text(c, Align2::CENTER_CENTER, "?", FontId::proportional(10.0), if hovered { TEXT } else { TEXT_DIM });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("Help: {text}")));
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(280.0);
+        ui.label(egui::RichText::new(text).size(12.0));
+    })
+}
+
+/// A section that opens and closes: a header like [`header`] with a disclosure triangle.
+/// Everyday controls sit outside these; finer settings sit inside, closed at first. The
+/// open state is remembered per `id` for the session.
+pub fn disclosure(ui: &mut egui::Ui, id: &str, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let key = egui::Id::unique(("disclosure", id));
+    let mut open = ui.data_mut(|d| *d.get_temp_mut_or(key, false));
+    ui.add_space(8.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::click());
+    let color = if resp.hovered() { TEXT } else { TEXT_DIM };
+    let p = ui.painter();
+    p.text(rect.left_center(), Align2::LEFT_CENTER, if open { "▾" } else { "▸" }, FontId::proportional(11.5), color);
+    p.text(
+        rect.left_center() + Vec2::new(14.0, 0.0),
+        Align2::LEFT_CENTER,
+        title.to_uppercase(),
+        FontId::proportional(11.5),
+        color,
+    );
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, title));
+    if resp.clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(key, open));
+    }
+    let r = ui.available_rect_before_wrap();
+    ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, BORDER));
+    ui.add_space(4.0);
+    if open {
+        add(ui);
+    }
+}
+
 /// Section header with an optional "+ Add" button on the right; returns the button response.
 pub fn header(ui: &mut egui::Ui, title: &str, add: Option<&str>) -> Option<egui::Response> {
-    ui.add_space(10.0);
+    header_help(ui, title, add, None)
+}
+
+/// [`header`] with a "?" explaining the section.
+pub fn header_help(
+    ui: &mut egui::Ui,
+    title: &str,
+    add: Option<&str>,
+    help_text: Option<&str>,
+) -> Option<egui::Response> {
+    ui.add_space(8.0);
     let mut out = None;
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(title.to_uppercase()).size(11.5).strong().color(TEXT_DIM));
+        ui.label(egui::RichText::new(title.to_uppercase()).size(11.5).family(theme::semibold()).color(TEXT_DIM));
+        if let Some(t) = help_text {
+            help(ui, t);
+        }
         if let Some(a) = add {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 out = Some(theme::tool_button(ui, a, false));

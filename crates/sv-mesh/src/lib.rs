@@ -530,3 +530,127 @@ mod distance_tests {
         assert!(d[2].abs() < 1e-9);
     }
 }
+
+/// Closest point to `p` on triangle (a, b, c) (Ericson, Real-Time Collision Detection §5.1.5).
+pub fn closest_point_on_triangle(p: Point, a: Point, b: Point, c: Point) -> Point {
+    let along = |o: Point, d: Point, s: f64| [o[0] + s * d[0], o[1] + s * d[1], o[2] + s * d[2]];
+    let (ab, ac, ap) = (sub(b, a), sub(c, a), sub(p, a));
+    let (d1, d2) = (dot(ab, ap), dot(ac, ap));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = sub(p, b);
+    let (d3, d4) = (dot(ab, bp), dot(ac, bp));
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return along(a, ab, d1 / (d1 - d3));
+    }
+    let cp = sub(p, c);
+    let (d5, d6) = (dot(ab, cp), dot(ac, cp));
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return along(a, ac, d2 / (d2 - d6));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        return along(b, sub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let (v, w) = (vb * denom, vc * denom);
+    [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w]
+}
+
+/// Exact distance from each point to the nearest of `tris`, where only distances up to
+/// `max_dist` matter: points farther than `max_dist` from every triangle get `f64::INFINITY`.
+///
+/// Uses a uniform hash grid: each triangle is entered in every cell that its bounding box,
+/// grown by `max_dist`, overlaps, so a point only tests the triangles listed in its own cell.
+/// The cell size is at least `max_dist` and half the median triangle extent, which bounds the
+/// number of cells per triangle; the cost is about linear in points + triangles.
+pub fn distance_to_triangles(points: &[Point], tris: &[[Point; 3]], max_dist: f64) -> Vec<f64> {
+    if tris.is_empty() || max_dist.is_nan() || max_dist < 0.0 {
+        return vec![f64::INFINITY; points.len()];
+    }
+    let lo_of = |t: &[Point; 3]| -> Point { [0, 1, 2].map(|a| t[0][a].min(t[1][a]).min(t[2][a])) };
+    let hi_of = |t: &[Point; 3]| -> Point { [0, 1, 2].map(|a| t[0][a].max(t[1][a]).max(t[2][a])) };
+    let mut ext: Vec<f64> = tris
+        .iter()
+        .map(|t| {
+            let (l, h) = (lo_of(t), hi_of(t));
+            (h[0] - l[0]).max(h[1] - l[1]).max(h[2] - l[2])
+        })
+        .collect();
+    let mid = ext.len() / 2;
+    let median = *ext.select_nth_unstable_by(mid, f64::total_cmp).1;
+    let cell = max_dist.max(0.5 * median).max(1e-9);
+    let key = |p: &Point| [0, 1, 2].map(|a| (p[a] / cell).floor() as i64);
+    let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+    for (i, t) in tris.iter().enumerate() {
+        let (l, h) = (lo_of(t), hi_of(t));
+        let kl = key(&l.map(|v| v - max_dist));
+        let kh = key(&h.map(|v| v + max_dist));
+        for x in kl[0]..=kh[0] {
+            for y in kl[1]..=kh[1] {
+                for z in kl[2]..=kh[2] {
+                    grid.entry([x, y, z]).or_default().push(i as u32);
+                }
+            }
+        }
+    }
+    points
+        .iter()
+        .map(|p| {
+            let mut best = f64::INFINITY;
+            if let Some(ids) = grid.get(&key(p)) {
+                for &i in ids {
+                    let t = &tris[i as usize];
+                    let d = sub(*p, closest_point_on_triangle(*p, t[0], t[1], t[2]));
+                    best = best.min(dot(d, d));
+                }
+            }
+            let best = best.sqrt();
+            if best <= max_dist { best } else { f64::INFINITY }
+        })
+        .collect()
+}
+
+impl Mesh {
+    /// Corner triangle of a boundary face and its outward unit normal.
+    pub fn face_triangle(&self, f: &BoundaryFace) -> ([Point; 3], Point) {
+        let t = [0, 1, 2].map(|i| self.nodes[f.nodes[i] as usize]);
+        let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+        let l = dot(n, n).sqrt();
+        (t, if l > 0.0 { n.map(|v| v / l) } else { [0.0; 3] })
+    }
+}
+
+#[cfg(test)]
+mod triangle_distance_tests {
+    use super::*;
+
+    #[test]
+    fn exact_distance_to_selected_faces() {
+        let m = to_tet10(&box_tet4([10.0, 4.0, 4.0], [5, 2, 2]));
+        let faces = m.boundary_faces();
+        // Only the top face (z = 4, normal +z).
+        let tris: Vec<[Point; 3]> =
+            faces.iter().map(|f| m.face_triangle(f)).filter(|(_, n)| n[2] > 0.9).map(|(t, _)| t).collect();
+        assert_eq!(tris.len(), 5 * 2 * 2);
+        let d = distance_to_triangles(&[[3.3, 1.7, 3.5], [3.3, 1.7, 1.0], [5.0, 2.0, 4.0]], &tris, 1.0);
+        assert!((d[0] - 0.5).abs() < 1e-12, "{}", d[0]);
+        assert!(d[1].is_infinite());
+        assert!(d[2].abs() < 1e-12);
+        // Outside the triangle: distance to an edge / the hypotenuse.
+        let one = [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
+        let e = distance_to_triangles(&[[0.5, -1.0, 0.0], [2.0, 2.0, 0.0], [0.2, 0.2, 3.0]], &one, 10.0);
+        assert!((e[0] - 1.0).abs() < 1e-12);
+        assert!((e[1] - 4.5f64.sqrt()).abs() < 1e-12);
+        assert!((e[2] - 3.0).abs() < 1e-12);
+    }
+}

@@ -8,6 +8,7 @@ pub mod loadtest;
 pub mod materials;
 pub mod mesh_cache;
 pub mod orient;
+pub mod printers;
 pub mod process;
 pub mod project;
 pub mod study;
@@ -114,7 +115,8 @@ fn build_raw_mesh(study: &Study, base: &Path) -> Result<Mesh> {
         }
         Geometry::File { path } => {
             let p = if path.is_absolute() { path.clone() } else { base.join(path) };
-            load_geometry_merged(&p, study.mesh.size, study.mesh.merge_gap).with_context(|| format!("loading geometry {}", p.display()))
+            load_geometry_merged(&p, study.mesh.size, study.mesh.merge_gap)
+                .with_context(|| format!("loading geometry {}", p.display()))
         }
     }
 }
@@ -757,6 +759,7 @@ pub fn run_static_inner(study: &Study, mesh: Mesh, delta_t: Option<Vec<f64>>) ->
     let mut device_error: Option<anyhow::Error> = None;
     let _ = mat;
     let mut process = process::build(&prepared.mesh, &prepared.material, study.process.as_ref())?;
+    let support_band = process.exclude_rigid_supports(&prepared.mesh, &prepared.dirichlet);
     if let Some(dt) = delta_t {
         let alpha = prepared.material.expansion.context("thermal stress needs a material expansion coefficient")?;
         let zones = process.zones.len();
@@ -771,6 +774,7 @@ pub fn run_static_inner(study: &Study, mesh: Mesh, delta_t: Option<Vec<f64>>) ->
         let (sol, contacts, bolts_res, warnings) = contact::solve(study, &mut prepared, &field, &opts.pcg)?;
         let (safety, interlayer) = process::nodal_safety(&prepared.mesh, &process, &sol.displacement, &sol.stress);
         let mut summary = summarize(study, &prepared, &sol, &process, &safety, interlayer.as_deref());
+        note_support_band(&mut summary, support_band);
         summary.warnings.extend(warnings);
         if bolts_res.iter().any(|b| b.utilisation > 1.0) {
             summary.pass = false;
@@ -809,6 +813,7 @@ pub fn run_static_inner(study: &Study, mesh: Mesh, delta_t: Option<Vec<f64>>) ->
     )?;
     let (safety, interlayer) = process::nodal_safety(&prepared.mesh, &process, &sol.displacement, &sol.stress);
     let mut summary = summarize(study, &prepared, &sol, &process, &safety, interlayer.as_deref());
+    note_support_band(&mut summary, support_band);
     if let Some(e) = device_error {
         summary.warnings.push(format!("accelerator {} failed, used the CPU instead: {e:#}", study.solver.device));
     }
@@ -910,6 +915,16 @@ fn plugin_linear_solve(
     })
 }
 
+/// Say how far from rigid supports strength is judged.
+fn note_support_band(summary: &mut Summary, band: Option<f64>) {
+    if let Some(b) = band {
+        summary.warnings.push(format!(
+            "stresses within {b:.1} mm of rigid supports (Fixed, snug screws) are not judged: a perfectly \
+             rigid support's edge spike is a modelling artifact"
+        ));
+    }
+}
+
 pub fn summarize(
     study: &Study,
     p: &Prepared,
@@ -922,8 +937,10 @@ pub fn summarize(
     let ext = |(node, value): (usize, f64)| Extremum { value, node, location: mesh.nodes[node] };
     let max_vm = ext(argmax(sol.von_mises.iter().copied()));
     let max_u = ext(argmax(sol.displacement.chunks(3).map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())));
+    // Strength is judged away from rigid supports (see `exclude_rigid_supports`).
     let argmin = |v: &[f64]| {
-        let (i, x) = argmax(v.iter().map(|x| -x));
+        let (i, x) =
+            argmax(v.iter().enumerate().map(|(n, x)| if process.is_judged(n) { -x } else { f64::NEG_INFINITY }));
         Extremum { value: -x, node: i, location: mesh.nodes[i] }
     };
     let has_strength = process.zones.iter().any(|z| z.strength_plane.is_finite());
@@ -964,7 +981,8 @@ pub fn summarize(
             100.0 * sol.error.relative
         ));
     }
-    if p.dirichlet.value[3 * max_vm.node..3 * max_vm.node + 3].iter().any(|v| v.is_some()) {
+    if p.dirichlet.value[3 * max_vm.node..3 * max_vm.node + 3].iter().any(|v| v.is_some()) && process.judged.is_empty()
+    {
         warnings.push(
             "peak von Mises stress is on a constrained node: likely a support singularity, not a real stress. \
              Judge strength away from supports or model the support more realistically."

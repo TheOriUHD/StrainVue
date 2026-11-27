@@ -305,14 +305,34 @@ pub struct ProcessSpec {
     /// FDM infill relative density in (0, 1]; 1 = solid.
     #[serde(default = "one")]
     pub infill_density: f64,
+    /// Infill pattern id (see `process::INFILL_PATTERNS`; slicer names are accepted).
     #[serde(default = "gyroid")]
     pub infill_pattern: String,
-    /// FDM solid wall/skin thickness (mm).
-    #[serde(default = "wall")]
-    pub wall_thickness: f64,
-    /// FDM layer height (mm), for display.
+    /// Legacy: solid wall thickness (mm). When set it overrides the perimeter thickness
+    /// (`wall_loops × line_width`); top/bottom skins still follow the layer counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_thickness: Option<f64>,
+    /// FDM layer height (mm).
     #[serde(default = "layer")]
     pub layer_height: f64,
+    /// Printer preset id (`printers::PRINTERS`), informational.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printer: Option<String>,
+    /// Nozzle diameter (mm).
+    #[serde(default = "nozzle")]
+    pub nozzle: f64,
+    /// Extrusion line width (mm).
+    #[serde(default = "line_width")]
+    pub line_width: f64,
+    /// Perimeters (wall loops).
+    #[serde(default = "wall_loops")]
+    pub wall_loops: u32,
+    /// Solid top layers.
+    #[serde(default = "top_layers")]
+    pub top_layers: u32,
+    /// Solid bottom layers.
+    #[serde(default = "bottom_layers")]
+    pub bottom_layers: u32,
     /// Override the Z/XY strength ratio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub z_strength_factor: Option<f64>,
@@ -331,12 +351,51 @@ impl Default for ProcessSpec {
             build_direction: z_up(),
             infill_density: 1.0,
             infill_pattern: gyroid(),
-            wall_thickness: wall(),
+            wall_thickness: None,
             layer_height: layer(),
+            printer: None,
+            nozzle: nozzle(),
+            line_width: line_width(),
+            wall_loops: wall_loops(),
+            top_layers: top_layers(),
+            bottom_layers: bottom_layers(),
             z_strength_factor: None,
             z_stiffness_factor: None,
             casting_quality: casting_q(),
         }
+    }
+}
+
+impl ProcessSpec {
+    /// Solid perimeter thickness on side walls (mm): `wall_thickness` if set (old files),
+    /// else `wall_loops × line_width`.
+    pub fn perimeter_thickness(&self) -> f64 {
+        self.wall_thickness.unwrap_or(self.wall_loops as f64 * self.line_width)
+    }
+
+    /// Solid top skin thickness (mm): `top_layers × layer_height`.
+    pub fn top_skin_thickness(&self) -> f64 {
+        self.top_layers as f64 * self.layer_height
+    }
+
+    /// Solid bottom skin thickness (mm): `bottom_layers × layer_height`.
+    pub fn bottom_skin_thickness(&self) -> f64 {
+        self.bottom_layers as f64 * self.layer_height
+    }
+
+    /// Copy a printer preset's slicer defaults (nozzle, layer height, line width, walls,
+    /// top/bottom layers, infill density and pattern). Clears a legacy `wall_thickness`.
+    pub fn apply_printer(&mut self, p: &crate::printers::Printer) {
+        self.printer = Some(p.id.to_string());
+        self.nozzle = p.nozzle;
+        self.layer_height = p.layer_height;
+        self.line_width = p.line_width;
+        self.wall_loops = p.wall_loops;
+        self.top_layers = p.top_layers;
+        self.bottom_layers = p.bottom_layers;
+        self.infill_density = p.infill_density;
+        self.infill_pattern = p.infill_pattern.to_string();
+        self.wall_thickness = None;
     }
 }
 
@@ -352,8 +411,20 @@ fn one() -> f64 {
 fn gyroid() -> String {
     "gyroid".into()
 }
-fn wall() -> f64 {
-    1.2
+fn nozzle() -> f64 {
+    0.4
+}
+fn line_width() -> f64 {
+    0.42
+}
+fn wall_loops() -> u32 {
+    2
+}
+fn top_layers() -> u32 {
+    5
+}
+fn bottom_layers() -> u32 {
+    3
 }
 fn casting_q() -> f64 {
     0.8

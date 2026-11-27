@@ -10,6 +10,9 @@ pub struct Camera {
     pub rotation: DQuat,
     pub distance: f64,
     pub fov_y: f64,
+    /// Orthographic (parallel) projection instead of perspective. The visible height is
+    /// what the perspective view shows at the target, so switching keeps the framing.
+    pub ortho: bool,
 }
 
 /// Rotation for a camera at `yaw` (about world Z) and `pitch` (elevation), in radians.
@@ -26,9 +29,10 @@ impl Camera {
         let fov_y = 30f64.to_radians();
         Camera {
             target: DVec3::from(center),
-            rotation: yaw_pitch((-135f64).to_radians(), 30f64.to_radians()),
+            rotation: yaw_pitch((-135f64).to_radians(), 35.264f64.to_radians()),
             distance: 1.15 * radius / (0.5 * fov_y).sin(),
             fov_y,
+            ortho: false,
         }
     }
 
@@ -60,8 +64,12 @@ impl Camera {
 
     /// Projection with a depth range that encloses a sphere of `radius` around the target.
     pub fn proj(&self, aspect: f64, radius: f64) -> DMat4 {
-        let near = (self.distance - 2.0 * radius).max(self.distance * 1e-3);
         let far = self.distance + 2.0 * radius;
+        if self.ortho {
+            let half_h = self.distance * (0.5 * self.fov_y).tan();
+            return orthographic_rh(half_h * aspect.max(1e-6), half_h, self.distance - 2.0 * radius, far);
+        }
+        let near = (self.distance - 2.0 * radius).max(self.distance * 1e-3);
         perspective_rh(self.fov_y, aspect.max(1e-6), near, far)
     }
 
@@ -110,6 +118,18 @@ pub fn look_at_rh(eye: DVec3, target: DVec3, up: DVec3) -> DMat4 {
     )
 }
 
+/// Right-handed orthographic projection with depth in [0, 1] (wgpu convention), for a
+/// view volume `±half_w × ±half_h` from `near` to `far` in front of the eye.
+pub fn orthographic_rh(half_w: f64, half_h: f64, near: f64, far: f64) -> DMat4 {
+    let r = 1.0 / (near - far);
+    DMat4::from_cols(
+        DVec4::new(1.0 / half_w, 0.0, 0.0, 0.0),
+        DVec4::new(0.0, 1.0 / half_h, 0.0, 0.0),
+        DVec4::new(0.0, 0.0, r, 0.0),
+        DVec4::new(0.0, 0.0, near * r, 1.0),
+    )
+}
+
 /// Right-handed perspective projection with depth in [0, 1] (wgpu convention).
 pub fn perspective_rh(fov_y: f64, aspect: f64, near: f64, far: f64) -> DMat4 {
     let f = 1.0 / (0.5 * fov_y).tan();
@@ -143,6 +163,21 @@ mod tests {
             c.orbit(1f64.to_radians(), 0.0);
         }
         assert!((c.eye() - start.eye()).length() < 1e-9);
+    }
+
+    #[test]
+    fn orthographic_rays_are_parallel_and_hit_the_target() {
+        let mut cam = Camera::fit([1.0, 2.0, 3.0], 5.0);
+        cam.ortho = true;
+        let (o, d) = cam.ray([0.0, 0.0], 1.5, 5.0);
+        let (o2, d2) = cam.ray([0.5, -0.5], 1.5, 5.0);
+        assert!((DVec3::from(d) - DVec3::from(d2)).length() < 1e-9, "parallel rays");
+        assert!((DVec3::from(d) + cam.back()).length() < 1e-9);
+        let to_target = DVec3::new(1.0, 2.0, 3.0) - DVec3::from(o);
+        assert!(to_target.cross(DVec3::from(d)).length() < 1e-6);
+        assert!((DVec3::from(o2) - DVec3::from(o)).length() > 1.0);
+        let clip = cam.proj(1.5, 5.0) * cam.view() * DVec4::new(1.0, 2.0, 3.0, 1.0);
+        assert!((0.0..1.0).contains(&(clip.z / clip.w)));
     }
 
     #[test]

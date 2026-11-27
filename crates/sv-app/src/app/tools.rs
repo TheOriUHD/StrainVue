@@ -135,7 +135,8 @@ fn volume(mesh: &Mesh) -> f64 {
             let a = [0, 1, 2].map(|k| p[1][k] - p[0][k]);
             let b = [0, 1, 2].map(|k| p[2][k] - p[0][k]);
             let c = [0, 1, 2].map(|k| p[3][k] - p[0][k]);
-            (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]))
+            (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+                + a[2] * (b[0] * c[1] - b[1] * c[0]))
                 .abs()
                 / 6.0
         })
@@ -180,7 +181,8 @@ impl App {
                     if self.display != Display::Setup {
                         self.set_display(Display::Setup);
                     }
-                    let ready = self.ready_to_test() || (self.model.is_some() && self.study.study.analysis == Analysis::Modal);
+                    let ready =
+                        self.ready_to_test() || (self.model.is_some() && self.study.study.analysis == Analysis::Modal);
                     if ready && !self.busy() {
                         self.solve(ctx);
                     }
@@ -219,7 +221,7 @@ impl App {
                 ui.painter().hline(r.x_range().shrink(10.0), r.top(), Stroke::new(1.0, BORDER));
                 ui.add_space(6.0);
             }
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::click());
             let on = self.tool == t;
             let p = ui.painter();
             if on {
@@ -242,7 +244,13 @@ impl App {
                 TEXT_DIM
             };
             icon(p, Rect::from_center_size(r.center() - Vec2::new(0.0, 7.0), Vec2::splat(24.0)), t, color);
-            p.text(r.center() + Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, t.label(), FontId::proportional(11.0), color);
+            p.text(
+                r.center() + Vec2::new(0.0, 14.0),
+                Align2::CENTER_CENTER,
+                t.label(),
+                FontId::proportional(11.0),
+                color,
+            );
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, t.label()));
             if resp.on_hover_text(t.hint()).clicked() {
                 self.set_tool(t, &ctx);
@@ -262,20 +270,23 @@ impl App {
         }
     }
 
+    /// A panel's title, with its explanation behind a "?".
     pub(super) fn panel_title(ui: &mut egui::Ui, title: &str, hint: &str) {
-        ui.label(RichText::new(title).strong().size(15.0).color(Color32::WHITE));
-        if !hint.is_empty() {
-            ui.label(RichText::new(hint).size(12.5).color(TEXT_DIM));
-        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).family(theme::semibold()).size(14.0).color(Color32::WHITE));
+            if !hint.is_empty() {
+                widgets::help(ui, hint);
+            }
+        });
         ui.add_space(4.0);
     }
 
     /// What is still missing before a load test can run.
-    fn missing(&self, ui: &mut egui::Ui) {
+    pub(super) fn missing(&self, ui: &mut egui::Ui) {
         for (done, text) in [
-            (self.model.is_some(), "Import a part"),
-            (!self.study.constraints.is_empty(), "Hold it somewhere (Setup: click a face)"),
-            (self.study.loads.iter().any(|l| !matches!(l, Load::Gravity { .. })), "Load it somewhere (Setup: click a face)"),
+            (self.model.is_some(), "Part"),
+            (!self.study.constraints.is_empty(), "Support"),
+            (self.study.loads.iter().any(|l| !matches!(l, Load::Gravity { .. })), "Load"),
         ] {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(if done { "✓" } else { "○" }).color(if done { OK } else { WARN }));
@@ -287,20 +298,19 @@ impl App {
     // ---------- Place ----------
 
     fn place_panel(&mut self, ui: &mut egui::Ui) {
-        Self::panel_title(ui, "Place", "Turn the part the way it is used. Down is −Z: weights and gravity pull that way.");
+        Self::panel_title(ui, "Place", "Orient the part as it is used. Gravity and weights act along −Z.");
         self.part_section(ui);
         let Some(m) = &self.model else { return };
         let (lo, hi) = bbox(&m.mesh);
         let pivot = [0, 1, 2].map(|k| 0.5 * (lo[k] + hi[k]));
         let mut turned = None;
 
-        widgets::header(ui, "Lay flat", None);
+        widgets::header_help(ui, "Lay flat", None, Some("Turns the part so the face you pick rests on the floor."));
         let label = if self.lay_flat { "Click the face to put down…" } else { "Pick a face to put down" };
         let resp = if self.lay_flat { theme::primary_button(ui, label, true) } else { ui.button(label) };
         if resp.clicked() {
             self.lay_flat = !self.lay_flat;
         }
-        ui.label(RichText::new("The face you click ends up on the floor.").size(12.0).color(TEXT_FAINT));
 
         widgets::header(ui, "Turn 90°", None);
         for (axis, name, color) in [
@@ -337,19 +347,20 @@ impl App {
                 self.rest_on_floor();
             }
         });
-        if self.mode == Mode::Advanced {
+        let mut exact = None;
+        widgets::disclosure(ui, "exact_position", "Exact position", |ui| {
             let mut pl = self.study.placement;
             let mut changed = false;
             theme::row(ui, "Move (mm)", |ui| {
                 for k in 0..3 {
-                    changed |= ui.add(egui::DragValue::new(&mut pl.offset[k]).speed(0.5).max_decimals(2)).changed();
+                    changed |= widgets::number(ui, &mut pl.offset[k], 0.0, |d| d.speed(0.5).max_decimals(2));
                 }
             });
             let mut e = pl.euler_deg();
             let mut turned = false;
             theme::row(ui, "Turn (°)", |ui| {
                 for v in &mut e {
-                    turned |= ui.add(egui::DragValue::new(v).speed(1.0).range(-180.0..=180.0).max_decimals(1)).changed();
+                    turned |= widgets::number(ui, v, 0.0, |d| d.speed(1.0).range(-180.0..=180.0).max_decimals(1));
                 }
             });
             if turned {
@@ -357,19 +368,36 @@ impl App {
                 changed = true;
             }
             if changed {
-                self.study.placement = pl;
-                self.apply_placement();
+                exact = Some(pl);
             }
+        });
+        if let Some(pl) = exact {
+            self.study.placement = pl;
+            self.apply_placement();
         }
-        if !self.study.constraints.is_empty() || self.study.loads.iter().any(|l| !matches!(l, Load::Gravity { .. })) {
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("Supports and loads stay on their faces. Their directions stay as set: down stays down.")
-                    .size(12.0)
-                    .color(TEXT_FAINT),
-            );
-        }
+        self.next_step(ui, Tool::Setup);
         ui.add_space(16.0);
+    }
+
+    /// The button at the end of a step's panel that goes on to the next step.
+    pub(super) fn next_step(&mut self, ui: &mut egui::Ui, next: Tool) {
+        let ctx = ui.ctx().clone();
+        let (label, ready) = match next {
+            Tool::Setup => ("Next: Setup", self.model.is_some()),
+            Tool::Check => {
+                let modal = self.study.study.analysis == Analysis::Modal;
+                ("Next: Check", (self.ready_to_test() || (modal && self.model.is_some())) && !self.busy())
+            }
+            _ => return,
+        };
+        ui.add_space(14.0);
+        let r = ui.available_rect_before_wrap();
+        ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, BORDER));
+        ui.add_space(10.0);
+        let key = if next == Tool::Setup { "S" } else { "C" };
+        if theme::primary_button(ui, &format!("{label}  →"), ready).on_hover_text(key).clicked() {
+            self.set_tool(next, &ctx);
+        }
     }
 
     /// Keep the turn, put the part on the floor, centred.
@@ -396,7 +424,11 @@ impl App {
     // ---------- Measure ----------
 
     fn measure_panel(&mut self, ui: &mut egui::Ui) {
-        Self::panel_title(ui, "Measure", "Click two points on the part for the distance between them. A click on a face shows its size.");
+        Self::panel_title(
+            ui,
+            "Measure",
+            "Click two points for the distance between them. The last face clicked shows its area, or its diameter for a hole.",
+        );
         let Some(m) = &self.model else { return };
         let (lo, hi) = bbox(&m.mesh);
         theme::section(ui, "Part");
@@ -409,7 +441,7 @@ impl App {
         }
         theme::section(ui, "Points");
         if self.measure.is_empty() {
-            ui.label(RichText::new("Click a point on the part.").color(TEXT_FAINT));
+            ui.label(RichText::new("None").color(TEXT_FAINT));
         }
         for (i, p) in self.measure.iter().enumerate() {
             theme::row(ui, if i == 0 { "A" } else { "B" }, |ui| {
@@ -420,10 +452,15 @@ impl App {
             let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
             let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
             theme::row(ui, "Distance", |ui| {
-                ui.label(RichText::new(format!("{} mm", fmt_mm(l))).monospace().strong().color(Color32::WHITE))
+                ui.label(RichText::new(format!("{} mm", fmt_mm(l))).family(theme::semibold()).color(Color32::WHITE))
             });
             theme::row(ui, "ΔX ΔY ΔZ", |ui| {
-                ui.label(theme::value_text(format!("{}, {}, {}", fmt_mm(d[0].abs()), fmt_mm(d[1].abs()), fmt_mm(d[2].abs()))))
+                ui.label(theme::value_text(format!(
+                    "{}, {}, {}",
+                    fmt_mm(d[0].abs()),
+                    fmt_mm(d[1].abs()),
+                    fmt_mm(d[2].abs())
+                )))
             });
         }
         if let Some(face) = self.measure_face.clone() {
@@ -481,7 +518,7 @@ impl App {
             let [a, b] = [self.measure[0], self.measure[1]];
             let l = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
             let mid = pts[0] + (pts[1] - pts[0]) * 0.5;
-            let galley = painter.layout_no_wrap(format!("{} mm", fmt_mm(l)), FontId::monospace(12.5), Color32::WHITE);
+            let galley = painter.layout_no_wrap(format!("{} mm", fmt_mm(l)), FontId::monospace(12.0), Color32::WHITE);
             let tag = Rect::from_center_size(mid + Vec2::new(0.0, -16.0), galley.size() + Vec2::new(12.0, 6.0));
             painter.rect_filled(tag, CornerRadius::same(3), Color32::from_rgba_unmultiplied(0x16, 0x17, 0x1A, 235));
             painter.galley(tag.min + Vec2::new(6.0, 3.0), galley, Color32::WHITE);
@@ -489,7 +526,13 @@ impl App {
         for (i, p) in pts.iter().enumerate() {
             painter.circle_filled(*p, 5.0, Color32::from_rgb(0xFF, 0xD2, 0x4A));
             painter.circle_stroke(*p, 5.0, Stroke::new(1.5, Color32::BLACK));
-            painter.text(*p + Vec2::new(8.0, -8.0), Align2::LEFT_BOTTOM, ["A", "B"][i], FontId::proportional(12.0), Color32::WHITE);
+            painter.text(
+                *p + Vec2::new(8.0, -8.0),
+                Align2::LEFT_BOTTOM,
+                ["A", "B"][i],
+                FontId::proportional(12.0),
+                Color32::WHITE,
+            );
         }
     }
 
@@ -502,7 +545,11 @@ impl App {
             Self::panel_title(ui, "Check", "");
             return self.results_inspector(ui);
         }
-        Self::panel_title(ui, "Check", "Solves once with your loads and shows how much of the part's strength they use.");
+        Self::panel_title(
+            ui,
+            "Check",
+            "One solve with the current loads: stresses, deflection and the share of the strength used.",
+        );
         if self.busy() {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -511,7 +558,7 @@ impl App {
             return;
         }
         if self.stale && has {
-            ui.label(RichText::new("The setup changed since the last check.").color(WARN));
+            ui.label(RichText::new("Out of date").color(WARN));
             ui.add_space(4.0);
         }
         let modal = self.study.study.analysis == Analysis::Modal && self.model.is_some();
@@ -520,7 +567,7 @@ impl App {
         }
         ui.add_space(8.0);
         let ready = (self.ready_to_test() || modal) && !self.busy();
-        if theme::primary_button(ui, if has { "Check again" } else { "Run check" }, ready).clicked() {
+        if theme::primary_button(ui, "Run check", ready).clicked() {
             self.solve(&ctx);
         }
     }
@@ -543,11 +590,11 @@ impl App {
         Self::panel_title(
             ui,
             "Breaking test",
-            "Your loads rise together until the part breaks, live. Then scrub the timeline to see where and when it gives.",
+            "All loads rise together, one solve per step, until the part fails. Scrub the timeline to replay it.",
         );
         let static_study = self.study.study.analysis == Analysis::Static;
         if !static_study {
-            ui.label(RichText::new("The breaking test runs on stress setups (switch Analysis to Stress).").color(WARN));
+            ui.label(RichText::new("Requires a Stress analysis").color(WARN));
         }
         self.missing(ui);
         ui.add_space(10.0);
@@ -556,12 +603,7 @@ impl App {
         {
             self.ramp_run(&ctx);
         }
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new("Takes a few seconds to a minute. You can watch it bend while it runs and stop it any time.")
-                .size(12.0)
-                .color(TEXT_FAINT),
-        );
+
         let _ = (DANGER, Margin::ZERO);
     }
 }
