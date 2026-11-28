@@ -2,6 +2,9 @@
 ;   iscc /DVersion=0.0.1 /DStage=<folder with the files> /DOut=<output folder> strainvue.iss
 ; The stage folder holds strainvue.exe, sv.exe, gmsh.exe, the licences and examples\.
 
+#ifndef Icon
+  #define Icon "..\icons\strainvue.ico"
+#endif
 #ifndef Version
   #define Version "0.0.0"
 #endif
@@ -27,6 +30,7 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\strainvue.exe
+SetupIconFile={#Icon}
 ChangesAssociations=yes
 
 [Tasks]

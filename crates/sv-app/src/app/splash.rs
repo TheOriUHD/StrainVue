@@ -353,23 +353,23 @@ impl Splash {
 
 /// The StrainVue mark: a cantilever bending under load, held by a wall, with the hot
 /// spot where it is strained most (at the wall), on the app's blue.
+/// The app icon ("Sv" in the stress colours), as shipped with the app.
+pub const ICON_PNG: &[u8] = include_bytes!("../../../../packaging/icons/icon-256.png");
+
+/// The StrainVue mark: the app icon, drawn in `r`.
 pub(super) fn logo(p: &egui::Painter, r: Rect) {
-    let w = r.width();
-    let at = |x: f32, y: f32| Pos2::new(r.left() + x * w, r.top() + y * w);
-    p.rect_filled(r, CornerRadius::same((w * 0.22) as u8), theme::ACCENT);
-    // Wall.
-    p.rect_filled(
-        Rect::from_min_max(at(0.20, 0.20), at(0.29, 0.80)),
-        CornerRadius::same((w * 0.03) as u8),
-        Color32::WHITE,
-    );
-    // The bent beam: level at the wall, drooping towards the tip.
-    let stroke = Stroke::new(w * 0.11, Color32::WHITE);
-    let (a, c, b) = (at(0.29, 0.40), at(0.58, 0.40), at(0.80, 0.66));
-    p.add(egui::epaint::QuadraticBezierShape::from_points_stroke([a, c, b], false, Color32::TRANSPARENT, stroke));
-    p.circle_filled(b, w * 0.055, Color32::WHITE);
-    // Strain hot spot at the root.
-    p.circle_filled(at(0.335, 0.40), w * 0.075, super::ui::turbo_pub(0.88));
+    let ctx = p.ctx();
+    let id = Id::unique("strainvue_logo");
+    let tex = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)).or_else(|| {
+        let icon = eframe::icon_data::from_png_bytes(ICON_PNG).ok()?;
+        let img = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
+        let t = ctx.load_texture("strainvue_logo", img, egui::TextureOptions::LINEAR);
+        ctx.data_mut(|d| d.insert_temp(id, t.clone()));
+        Some(t)
+    });
+    if let Some(t) = tex {
+        p.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+    }
 }
 
 /// The start-up tasks, in order, on their own thread.

@@ -3,8 +3,8 @@
 //! only reachable through a hidden key or a floating button.
 
 use super::*;
-use crate::theme::{self, BG_BAR, TEXT_DIM, TEXT_FAINT};
-use eframe::egui::{CornerRadius, RichText};
+use crate::theme::{self, TEXT_DIM, TEXT_FAINT};
+use eframe::egui::RichText;
 
 /// "⌘S" on macOS, "Ctrl+S" elsewhere.
 fn cmd(key: &str) -> String {
@@ -96,13 +96,8 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 // Logo: back to the home screen.
                 let (mark, resp) = ui.allocate_exact_size(Vec2::new(22.0, 26.0), Sense::click());
-                let m = Rect::from_center_size(mark.center(), Vec2::splat(14.0));
-                ui.painter().rect_filled(
-                    m,
-                    CornerRadius::ZERO,
-                    if resp.hovered() { theme::ACCENT_HOVER } else { theme::ACCENT },
-                );
-                ui.painter().rect_filled(m.shrink(4.0), CornerRadius::ZERO, BG_BAR);
+                let m = Rect::from_center_size(mark.center(), Vec2::splat(if resp.hovered() { 21.0 } else { 19.0 }));
+                super::splash::logo(ui.painter(), m);
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Home"));
                 if resp.on_hover_text("Home: projects and examples").clicked() {
                     self.request(project::Pending::Home, &ctx);

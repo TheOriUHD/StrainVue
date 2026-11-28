@@ -154,6 +154,7 @@ impl NativeMenu {
 
         let _ = menu.append_items(&[&app, &file, &edit, &view, &analysis, &window, &help]);
         menu.init_for_nsapp();
+        set_dock_icon();
         window.set_as_windows_menu_for_nsapp();
         help.set_as_help_menu_for_nsapp();
 
@@ -331,5 +332,17 @@ impl App {
         if let Some(nm) = &mut self.native_menu {
             nm.state.clear();
         }
+    }
+}
+
+/// The Dock icon. A packaged StrainVue.app gets it from its bundle; this also covers
+/// running the bare program (a development build), which would show a blank placeholder.
+fn set_dock_icon() {
+    use objc2::AllocAnyThread;
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+    let data = objc2_foundation::NSData::with_bytes(include_bytes!("../../../../packaging/icons/icon-1024.png"));
+    if let Some(img) = objc2_app_kit::NSImage::initWithData(objc2_app_kit::NSImage::alloc(), &data) {
+        // SAFETY: called on the main thread with a valid image.
+        unsafe { objc2_app_kit::NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&img)) };
     }
 }

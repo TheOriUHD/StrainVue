@@ -57,7 +57,7 @@ jobs:
           Copy-Item LICENSE "$stage/LICENSE.txt"
           Copy-Item examples/*.svs.toml, examples/bracket.step "$stage/examples"
           New-Item -ItemType Directory -Force dist | Out-Null
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$env:VERSION" "/DStage=$PWD\$stage" "/DOut=$PWD\dist" packaging/windows/strainvue.iss
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$env:VERSION" "/DStage=$PWD\$stage" "/DOut=$PWD\dist" "/DIcon=$PWD\packaging\icons\strainvue.ico" packaging/windows/strainvue.iss
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Portable build (Gmsh built in)

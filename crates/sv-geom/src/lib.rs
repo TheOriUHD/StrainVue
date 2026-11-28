@@ -45,7 +45,7 @@ pub fn find_gmsh() -> Option<PathBuf> {
     if let Ok(me) = std::env::current_exe()
         && let Some(dir) = me.parent()
     {
-        for p in [dir.join(exe), dir.join("gmsh").join(exe), dir.join("../Resources/gmsh").join(exe)] {
+        for p in [dir.join(exe), dir.join("gmsh").join(exe), dir.join("../Resources/gmsh/bin").join(exe)] {
             if p.is_file() {
                 return Some(p);
             }

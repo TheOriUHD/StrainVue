@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#232A36"/><stop offset="1" stop-color="#0D1016"/>
+    </linearGradient>
+    <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="250.0" y1="260.0" x2="780.0" y2="740.0"><stop offset="0.0" stop-color="#4145AB"/><stop offset="0.07692307692307693" stop-color="#4145AB"/><stop offset="0.07692307692307693" stop-color="#4675ED"/><stop offset="0.15384615384615385" stop-color="#4675ED"/><stop offset="0.15384615384615385" stop-color="#39A2FC"/><stop offset="0.23076923076923078" stop-color="#39A2FC"/><stop offset="0.23076923076923078" stop-color="#1BCFD4"/><stop offset="0.3076923076923077" stop-color="#1BCFD4"/><stop offset="0.3076923076923077" stop-color="#24ECA6"/><stop offset="0.38461538461538464" stop-color="#24ECA6"/><stop offset="0.38461538461538464" stop-color="#61FC6C"/><stop offset="0.46153846153846156" stop-color="#61FC6C"/><stop offset="0.46153846153846156" stop-color="#A4FC3B"/><stop offset="0.5384615384615384" stop-color="#A4FC3B"/><stop offset="0.5384615384615384" stop-color="#D1E834"/><stop offset="0.6153846153846154" stop-color="#D1E834"/><stop offset="0.6153846153846154" stop-color="#F3C63A"/><stop offset="0.6923076923076923" stop-color="#F3C63A"/><stop offset="0.6923076923076923" stop-color="#FE9B2D"/><stop offset="0.7692307692307693" stop-color="#FE9B2D"/><stop offset="0.7692307692307693" stop-color="#F36315"/><stop offset="0.8461538461538461" stop-color="#F36315"/><stop offset="0.8461538461538461" stop-color="#D93806"/><stop offset="0.9230769230769231" stop-color="#D93806"/><stop offset="0.9230769230769231" stop-color="#B11901"/><stop offset="1.0" stop-color="#B11901"/></linearGradient>
+    <filter id="sh" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000" flood-opacity="0.35"/></filter>
+  </defs>
+  <g filter="url(#sh)"><rect x="100" y="100" width="824" height="824" rx="185.0" fill="url(#bg)"/></g>
+  <rect x="103" y="103" width="818" height="818" rx="182.0" fill="none" stroke="#fff" stroke-opacity="0.10" stroke-width="5"/>
+  <text x="512.0" y="712.0" text-anchor="middle" font-family="Helvetica Neue, Arial" font-weight="800"
+        font-size="560.0" letter-spacing="-14.0" fill="url(#g)">Sv</text>
+</svg>

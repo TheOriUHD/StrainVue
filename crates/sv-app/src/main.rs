@@ -13,7 +13,10 @@ fn main() -> eframe::Result {
             .with_inner_size(app::splash::SIZE)
             .with_decorations(false)
             .with_transparent(true)
-            .with_resizable(false),
+            .with_resizable(false)
+            .with_icon(std::sync::Arc::new(
+                eframe::icon_data::from_png_bytes(app::splash::ICON_PNG).unwrap_or_default(),
+            )),
         centered: true,
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
