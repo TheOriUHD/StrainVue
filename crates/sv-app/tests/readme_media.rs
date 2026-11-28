@@ -12,8 +12,8 @@ use sv_app::app::{App, Tool};
 
 const SIZE: [f32; 2] = [1440.0, 900.0];
 const FPS: f32 = 30.0;
-/// The view of the test part: from below, where its hooks are (its flat back faces up).
-const VIEW: (f64, f64) = (-125.0, -28.0);
+/// The view of the test part: its front, where the hooks are, from above.
+const VIEW: (f64, f64) = (55.0, 28.0);
 
 fn out(scene: &str) -> Option<PathBuf> {
     let d = Path::new(&std::env::var_os("STRAINVUE_MEDIA")?).join(scene);
