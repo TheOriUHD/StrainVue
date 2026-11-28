@@ -1,19 +1,67 @@
-# Build a portable Windows zip: dist\strainvue-<version>-windows-x64.zip
-# Contains strainvue.exe (desktop app), sv.exe (CLI) and backends\.
-# Gmsh is a separate GPL program: install it from https://gmsh.info and put it on PATH
-# (or next to sv.exe, or set STRAINVUE_GMSH).
-# STATUS: written for Windows but not yet run on a Windows machine.
+# Build StrainVue for Windows on this machine, everything shipped with it:
+#   dist\StrainVue-<version>-Setup.exe     installer (needs Inno Setup 6; skipped without it)
+#   dist\StrainVue-<version>-portable.exe  one file, Gmsh built in
+# Run from the repository root:  pwsh packaging\windows\build.ps1
 $ErrorActionPreference = "Stop"
-cargo build --release -p sv-app -p sv-cli
+$GmshVersion = "4.15.2"
+$root = (Get-Location).Path
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
-$dir = "dist\strainvue-$version-windows-x64"
-if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
-New-Item -ItemType Directory -Force "$dir\backends" | Out-Null
-Copy-Item target\release\strainvue.exe, target\release\sv.exe, LICENSE, README.md $dir
-if (Get-Command cmake -ErrorAction SilentlyContinue) {
-  cmake -S backends -B build\backends -DCMAKE_BUILD_TYPE=Release | Out-Null
-  cmake --build build\backends --config Release | Out-Null
-  Get-ChildItem build\backends -Recurse -Filter "sv_backend_*.dll" | Copy-Item -Destination "$dir\backends"
+
+# Gmsh: downloaded once into build\gmsh-windows.
+$gdir = "build\gmsh-windows"
+$gexe = "$gdir\gmsh-$GmshVersion-Windows64\gmsh.exe"
+if (-not (Test-Path $gexe)) {
+    New-Item -ItemType Directory -Force $gdir | Out-Null
+    Invoke-WebRequest "https://gmsh.info/bin/Windows/gmsh-$GmshVersion-Windows64.zip" -OutFile "$gdir\gmsh.zip"
+    Expand-Archive -Force "$gdir\gmsh.zip" -DestinationPath $gdir
 }
-Compress-Archive -Force -Path $dir -DestinationPath "$dir.zip"
-Write-Host "built $dir.zip"
+$ggz = "$gdir\gmsh.exe.gz"
+if (-not (Test-Path $ggz)) {
+    python -c "import gzip,shutil,sys; shutil.copyfileobj(open(sys.argv[1],'rb'), gzip.open(sys.argv[2],'wb',9))" $gexe $ggz
+}
+
+# Installer build: gmsh.exe sits beside strainvue.exe.
+cargo build --release -p sv-app -p sv-cli
+if ($LASTEXITCODE -ne 0) { throw "build failed" }
+New-Item -ItemType Directory -Force dist | Out-Null
+$stage = "build\stage"
+if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+New-Item -ItemType Directory -Force "$stage\examples" | Out-Null
+Copy-Item target\release\strainvue.exe, target\release\sv.exe, $gexe, README.md $stage
+Copy-Item "$gdir\gmsh-$GmshVersion-Windows64\LICENSE.txt" "$stage\gmsh-LICENSE.txt"
+Copy-Item LICENSE "$stage\LICENSE.txt"
+Copy-Item examples\*.svs.toml, examples\bracket.step "$stage\examples"
+
+# Smoke test: the staged sv.exe meshes the example with the staged Gmsh.
+$env:STRAINVUE_CACHE = "off"
+& "$stage\sv.exe" mesh examples\bracket.step
+if ($LASTEXITCODE -ne 0) { throw "meshing with the shipped Gmsh failed" }
+
+$iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+if (-not (Test-Path $iscc)) { $iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" }
+if (Test-Path $iscc) {
+    & $iscc /Q "/DVersion=$version" "/DStage=$root\$stage" "/DOut=$root\dist" "/DIcon=$root\packaging\icons\strainvue.ico" packaging\windows\strainvue.iss
+    if ($LASTEXITCODE -ne 0) { throw "installer failed" }
+} else {
+    Write-Warning "Inno Setup 6 not found: no installer built"
+}
+
+# Portable build: Gmsh and the examples built into one exe.
+$env:STRAINVUE_EMBED_GMSH = "$root\$ggz"
+cargo build --release -p sv-app -p sv-cli --target-dir target-portable
+if ($LASTEXITCODE -ne 0) { throw "portable build failed" }
+Remove-Item Env:STRAINVUE_EMBED_GMSH
+Copy-Item target-portable\release\strainvue.exe "dist\StrainVue-$version-portable.exe"
+
+# Smoke test: the portable CLI meshes with no Gmsh anywhere on the PATH.
+$clean = "build\clean"
+New-Item -ItemType Directory -Force $clean | Out-Null
+Copy-Item target-portable\release\sv.exe "$clean\sv.exe"
+$oldPath = $env:PATH
+$env:PATH = "C:\Windows\system32;C:\Windows"
+& "$clean\sv.exe" mesh examples\bracket.step
+$ok = $LASTEXITCODE -eq 0
+$env:PATH = $oldPath
+if (-not $ok) { throw "portable meshing failed" }
+
+Get-ChildItem dist | Format-Table Name, Length

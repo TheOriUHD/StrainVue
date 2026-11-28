@@ -2,7 +2,12 @@
 # Build StrainVue.app: the desktop app, the `sv` CLI, Gmsh and the examples in one bundle
 # that runs on a Mac with nothing else installed. Also writes a .dmg and a .zip.
 # Usage (from the repository root):  packaging/macos/make-app.sh
-#   OUT=<folder>   where to put StrainVue.app, the .dmg and the .zip (default: dist)
+#   OUT=<folder>        where to put StrainVue.app, the .dmg and the .zip (default: dist)
+#   SIGN_ID=<identity>  code-signing identity, e.g. "Developer ID Application: Name (TEAM)";
+#                       default "-" (ad hoc: runs here, Gatekeeper warns on other Macs)
+#   NOTARY_PROFILE=<p>  notarytool keychain profile: notarise the .dmg and staple the
+#                       ticket, so other Macs open it without a warning. Make the profile
+#                       once with:  xcrun notarytool store-credentials <p> --apple-id <id> --team-id <team>
 # Gmsh (GPL, see gmsh-LICENSE.txt in the bundle) is downloaded once into build/gmsh-macos.
 set -eu
 GMSH_VERSION=4.15.2
@@ -75,20 +80,43 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Sign everything inside out (ad hoc: Apple silicon only runs signed code).
-codesign --force --sign - "$APP/Contents/Resources/gmsh/lib/libgmsh.4.15.dylib"
-codesign --force --sign - "$APP/Contents/Resources/gmsh/bin/gmsh"
-codesign --force --sign - "$APP/Contents/MacOS/sv"
-codesign --force --sign - "$APP"
+# Sign everything inside out. With a Developer ID: hardened runtime and a secure timestamp,
+# as notarisation requires. Ad hoc otherwise (Apple silicon only runs signed code).
+SIGN_ID=${SIGN_ID:--}
+if [ "$SIGN_ID" = "-" ]; then
+  SIGN="codesign --force --sign -"
+else
+  SIGN="codesign --force --options runtime --timestamp --sign"
+fi
+for f in "$APP/Contents/Resources/gmsh/lib/libgmsh.4.15.dylib" "$APP/Contents/Resources/gmsh/bin/gmsh" \
+         "$APP/Contents/MacOS/sv" "$APP"; do
+  $SIGN "$SIGN_ID" "$f"
+done
+codesign --verify --deep --strict "$APP"
 
 # The downloads: a disk image (drag to Applications) and a zip.
-DMG_DIR=$(mktemp -d)
-cp -R "$APP" "$DMG_DIR/"
-ln -s /Applications "$DMG_DIR/Applications"
-rm -f "$OUT/StrainVue-$VERSION-macOS.dmg" "$OUT/StrainVue-$VERSION-macOS.zip"
-hdiutil create -quiet -volname StrainVue -srcfolder "$DMG_DIR" -ov -format UDZO "$OUT/StrainVue-$VERSION-macOS.dmg"
-rm -rf "$DMG_DIR"
-ditto -c -k --keepParent "$APP" "$OUT/StrainVue-$VERSION-macOS.zip"
+DMG="$OUT/StrainVue-$VERSION-macOS.dmg"
+ZIP="$OUT/StrainVue-$VERSION-macOS.zip"
+make_dmg() {
+  DMG_DIR=$(mktemp -d)
+  cp -R "$APP" "$DMG_DIR/"
+  ln -s /Applications "$DMG_DIR/Applications"
+  rm -f "$DMG"
+  hdiutil create -quiet -volname StrainVue -srcfolder "$DMG_DIR" -ov -format UDZO "$DMG"
+  rm -rf "$DMG_DIR"
+  [ "$SIGN_ID" = "-" ] || codesign --force --timestamp --sign "$SIGN_ID" "$DMG"
+}
+make_dmg
+if [ -n "${NOTARY_PROFILE:-}" ]; then
+  # Apple checks the whole image, app inside included; the ticket is stapled to the image
+  # and to the app (the zip is made from it), so both open without a warning, offline too.
+  xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$DMG"
+  xcrun stapler staple "$APP"
+  spctl --assess --type execute --verbose "$APP"
+fi
+rm -f "$ZIP"
+ditto -c -k --keepParent "$APP" "$ZIP"
 
 # Tell Launch Services about the new build (file types, icon) right away.
 LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
