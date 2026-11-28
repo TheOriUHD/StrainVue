@@ -294,11 +294,22 @@ impl<'a> Session<'a> {
         pcg: &sv_fem::solver::PcgOptions,
     ) -> Result<Self> {
         let mut sys = StaticSystem::new(&p.mesh, field, p.dirichlet.clone())?;
+        // The device chosen for the study (or in the app's settings): a GPU runs the
+        // preconditioner, the expensive part of every iteration.
+        let ndof = p.load.len();
+        if let Ok(crate::Device::Gpu(i, _)) = crate::resolve_device(&study.solver.device, ndof, study.solver.method) {
+            sys.set_accelerator(Box::new(sv_gpu::GpuAccelerator::new(i)));
+        }
         let setup = build(study, p, &sys)?;
         let springs = setup.springs();
         let mut all: Vec<Spring> = springs.clone();
         all.extend(setup.contacts.iter().map(|c| Spring { node: c.node, dir: c.normal, k: c.k }));
         sys.prepare_preconditioner(&all, &Default::default());
+        let device = sys.accelerator().unwrap_or_else(|| format!("CPU · {} threads", rayon::current_num_threads()));
+        if std::env::var_os("STRAINVUE_DEBUG").is_some() {
+            eprintln!("[sv-core] solves run on {device} ({ndof} unknowns)");
+        }
+        sv_fem::monitor::device(&device);
         let mut u = vec![0.0; p.load.len()];
         let mut active = Vec::new();
         // Tightening: solve the preload alone, then take that state as the bolts' reference so

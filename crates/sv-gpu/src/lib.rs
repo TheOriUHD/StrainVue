@@ -588,6 +588,47 @@ pub enum GpuMode {
     Resident,
 }
 
+/// The AMG preconditioner of a reusable static system (`sv_fem::system::StaticSystem`)
+/// on a GPU: used by the breaking test and contact solves, which solve the same system
+/// many times.
+pub struct GpuAccelerator {
+    index: usize,
+    gpu: Option<GpuSolver>,
+    name: String,
+}
+
+impl GpuAccelerator {
+    pub fn new(index: usize) -> Self {
+        let name = devices().into_iter().find(|d| d.index == index).map_or_else(
+            || format!("GPU {index}"),
+            |d| format!("GPU · {} ({})", d.name, d.backend),
+        );
+        Self { index, gpu: None, name }
+    }
+}
+
+impl sv_fem::system::Accelerator for GpuAccelerator {
+    fn load(&mut self, amg: &Amg) -> bool {
+        self.gpu = GpuSolver::new(self.index, amg).ok();
+        self.gpu.is_some()
+    }
+    fn apply(&mut self, r: &[f64], z: &mut [f64]) -> bool {
+        let Some(gpu) = &self.gpu else { return false };
+        let scale = r.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(f64::MIN_POSITIVE);
+        let rf: Vec<f32> = r.par_iter().map(|v| (v / scale) as f32).collect();
+        match gpu.apply_vcycle(&rf) {
+            Ok(zf) => {
+                z.par_iter_mut().zip(&zf).for_each(|(zi, v)| *zi = scale * *v as f64);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+}
+
 /// Full GPU linear solve for [`sv_fem::solve_linear_static_with`].
 pub fn gpu_linear_solve(
     device: usize,

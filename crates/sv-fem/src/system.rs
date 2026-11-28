@@ -10,9 +10,37 @@ use crate::amg::{Amg, AmgOptions, build_elasticity_amg};
 use crate::assembly::{Coloring, Csr, NodeGraph, assemble_stiffness};
 use crate::bc::{Dirichlet, apply_dirichlet};
 use crate::material::{MaterialField, von_mises};
-use crate::solver::{PcgOptions, SolveStats, pcg};
+use crate::solver::{PcgOptions, Preconditioner, SolveStats, pcg, pcg_flexible};
 use crate::{AssemblyError, StaticSolution, Timings, error, internal_force, nodal_stress};
 use sv_mesh::Mesh;
+
+/// Runs the AMG preconditioner, the expensive part of every iteration, somewhere
+/// faster than the CPU (a GPU). The CG iterations stay on the CPU in FP64.
+pub trait Accelerator {
+    /// Take a new AMG hierarchy (upload it). False when it cannot be used: the CPU runs it.
+    fn load(&mut self, amg: &Amg) -> bool;
+    /// z = M⁻¹ r. False on failure (the solve then finishes on the CPU).
+    fn apply(&mut self, r: &[f64], z: &mut [f64]) -> bool;
+    /// Where it runs, e.g. "GPU · Apple M4 Pro (Metal)".
+    fn name(&self) -> String;
+}
+
+struct Accelerated<'a> {
+    accel: &'a mut dyn Accelerator,
+    failed: bool,
+}
+
+impl Preconditioner for Accelerated<'_> {
+    fn apply(&mut self, r: &[f64], z: &mut [f64]) {
+        if self.failed || !self.accel.apply(r, z) {
+            self.failed = true;
+            z.copy_from_slice(r);
+        }
+    }
+    fn name(&self) -> &'static str {
+        "accelerated SA-AMG"
+    }
+}
 
 /// A spring from a node to ground along `dir`: force on the node −k (dir·u) dir.
 #[derive(Clone, Copy, Debug)]
@@ -41,6 +69,9 @@ pub struct StaticSystem<'a> {
     pub assembly_s: f64,
     /// Contact set the preconditioner was last built for (by `solve_with_contact`).
     built_for: Option<(usize, Vec<bool>)>,
+    /// Runs the preconditioner on a GPU, when one is set and took the hierarchy.
+    accel: Option<Box<dyn Accelerator>>,
+    accel_ready: bool,
 }
 
 impl<'a> StaticSystem<'a> {
@@ -62,7 +93,20 @@ impl<'a> StaticSystem<'a> {
             node_stiffness,
             assembly_s: t.elapsed().as_secs_f64(),
             built_for: None,
+            accel: None,
+            accel_ready: false,
         })
+    }
+
+    /// Run the preconditioner on `accel` from now on (the CPU stays the fallback).
+    pub fn set_accelerator(&mut self, mut accel: Box<dyn Accelerator>) {
+        self.accel_ready = self.amg.as_ref().is_some_and(|amg| accel.load(amg));
+        self.accel = Some(accel);
+    }
+
+    /// Where the solves run: the accelerator's name, or `None` for the CPU.
+    pub fn accelerator(&self) -> Option<String> {
+        self.accel.as_ref().filter(|_| self.accel_ready).map(|a| a.name())
     }
 
     fn with_springs(&self, springs: &[Spring]) -> Csr {
@@ -87,6 +131,9 @@ impl<'a> StaticSystem<'a> {
         let mut rhs = vec![0.0; k.nrows];
         apply_dirichlet(&mut k, &mut rhs, &self.bc);
         self.amg = Some(build_elasticity_amg(&k, &self.mesh.nodes, opt));
+        if let (Some(a), Some(amg)) = (self.accel.as_mut(), self.amg.as_ref()) {
+            self.accel_ready = a.load(amg);
+        }
     }
 
     /// Solve (K + springs) u = f. `u` is the initial guess on entry (prescribed values are enforced).
@@ -102,6 +149,20 @@ impl<'a> StaticSystem<'a> {
             if let Some(v) = v {
                 u[i] = *v;
             }
+        }
+        if self.accel_ready
+            && let Some(a) = self.accel.as_mut()
+        {
+            let start = u.to_vec();
+            let mut m = Accelerated { accel: a.as_mut(), failed: false };
+            let mut st = pcg_flexible(&k, &rhs, u, &mut m, opt);
+            if !m.failed {
+                st.method = format!("PCG (FP64, CPU) + SA-AMG on {}", a.name());
+                return st;
+            }
+            // The accelerator failed mid-solve: finish on the CPU from where it started.
+            self.accel_ready = false;
+            u.copy_from_slice(&start);
         }
         let amg = self.amg.as_mut().unwrap();
         pcg(&k, &rhs, u, amg, opt)

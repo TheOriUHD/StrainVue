@@ -13,5 +13,8 @@ rayon.workspace = true
 flate2 = "1"
 meshopt = "0.7.0"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security"] }
+
 [lints]
 workspace = true

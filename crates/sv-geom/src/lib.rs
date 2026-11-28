@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod child;
 pub mod rebuild;
 pub mod stl;
 use sv_mesh::Mesh;
@@ -237,7 +238,7 @@ fn mesh_merged(gmsh: &Path, input: &Path, opt: &MeshOptions, work: &Path) -> Res
         let _ = std::fs::remove_file(&fused);
         let fuse_geo = work.join("fuse.geo");
         std::fs::write(&fuse_geo, fuse_script(input, &fused, tol))?;
-        let r = Command::new(gmsh).arg(&fuse_geo).arg("-0").output();
+        let r = child::run(gmsh, &[fuse_geo.as_os_str(), "-0".as_ref()]);
         if !r.as_ref().is_ok_and(|o| o.status.success()) || !fused.is_file() {
             last = anyhow::anyhow!("Gmsh could not fuse the bodies");
             continue;
@@ -318,7 +319,7 @@ fn run_script(gmsh: &Path, script: &str, work: &Path) -> Result<Mesh> {
     let geo = work.join("mesh.geo");
     std::fs::write(&geo, script)?;
     let output =
-        Command::new(gmsh).arg(&geo).arg("-").output().with_context(|| format!("running {}", gmsh.display()))?;
+        child::run(gmsh, &[geo.as_os_str(), "-".as_ref()]).with_context(|| format!("running {}", gmsh.display()))?;
     let log = String::from_utf8_lossy(&output.stdout).to_string() + &String::from_utf8_lossy(&output.stderr);
     let fatal = fatal_errors(&log);
     // Gmsh exits non-zero on any logged error, including non-fatal ones, so judge by
@@ -414,8 +415,13 @@ fn mesh_stl(gmsh: &Path, input: &Path, opt: &MeshOptions, work: &Path) -> Result
     while extent.iter().map(|e| e / h + 4.0).product::<f32>() > 4.0e7 {
         h *= 1.25;
     }
+    // Meshed as rebuilt: thinning it folds its flat faces onto each other.
     let t1 = std::time::Instant::now();
-    let clean = rebuild::rebuild(&full, h);
+    let clean = rebuild::rebuild(&full, h, 1.0);
+    stl::write(&surface, &clean)?;
+    if let Some(k) = std::env::var_os("STRAINVUE_KEEP_SURFACE") {
+        let _ = std::fs::copy(&surface, k);
+    }
     if debug {
         eprintln!(
             "[sv-geom] STL rebuilt on a {h:.2} mm grid: {} triangles in {:.2} s",
@@ -423,30 +429,21 @@ fn mesh_stl(gmsh: &Path, input: &Path, opt: &MeshOptions, work: &Path) -> Result
             t1.elapsed().as_secs_f64()
         );
     }
-    // Meshed as it is: thinning a rebuilt surface folds its thin spots.
-    stl::write(&surface, &clean)?;
-    if let Some(keep) = std::env::var_os("STRAINVUE_KEEP_SURFACE") {
-        let _ = std::fs::copy(&surface, keep);
-    }
-    match run_script(gmsh, &direct, work) {
+    let last_err = match run_script(gmsh, &direct, work) {
         Ok(mut m) => {
             m.groups.clear();
             m.ensure_face_groups(opt.stl_feature_angle);
             if debug {
-                eprintln!(
-                    "[sv-geom] STL meshed from the rebuilt surface ({} triangles), {:.2} s in all",
-                    clean.triangles(),
-                    t.elapsed().as_secs_f64()
-                );
+                eprintln!("[sv-geom] STL meshed from the rebuilt surface, {:.2} s in all", t.elapsed().as_secs_f64());
             }
             return Ok(m);
         }
-        Err(e) if debug => {
-            eprintln!("[sv-geom] rebuilt surface failed ({})", e.to_string().lines().next().unwrap_or(""))
-        }
-        Err(_) => {}
-    }
-    run_mesh(gmsh, &surface, opt, work)
+        Err(e) => Some(e),
+    };
+    // No slow fall-backs for an STL: they take minutes and rarely help.
+    Err(last_err
+        .unwrap_or_else(|| anyhow::anyhow!("meshing failed"))
+        .context("this STL could not be meshed even after repairing its surface; try exporting it again, or as STEP"))
 }
 
 fn bounds(s: &stl::Surface) -> ([f32; 3], [f32; 3]) {

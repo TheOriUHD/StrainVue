@@ -18,6 +18,8 @@ pub struct Monitor {
     /// Progress of the solve running now, 0..1 (f64 bits).
     solve: AtomicU64,
     iterations: AtomicUsize,
+    /// Where the solves run, e.g. "GPU · Apple M4 Pro (Metal)" or "CPU · 32 threads".
+    device: Mutex<String>,
 }
 
 /// What a progress bar shows.
@@ -29,6 +31,7 @@ pub struct Progress {
     /// Progress of the current solve (0 when none is running).
     pub solve: f64,
     pub iterations: usize,
+    pub device: String,
 }
 
 impl Monitor {
@@ -59,6 +62,7 @@ impl Monitor {
             overall: overall.is_finite().then_some(overall),
             solve: f64::from_bits(self.solve.load(Ordering::Relaxed)),
             iterations: self.iterations.load(Ordering::Relaxed),
+            device: self.device.lock().map(|s| s.clone()).unwrap_or_default(),
         }
     }
 }
@@ -87,6 +91,17 @@ pub fn stage(stage: &str, overall: Option<f64>) {
     CURRENT.with(|c| {
         if let Some(m) = c.borrow().as_ref() {
             m.set_stage(stage, overall);
+        }
+    });
+}
+
+/// Say where the solves of the job on this thread run (no-op without a monitor).
+pub fn device(name: &str) {
+    CURRENT.with(|c| {
+        if let Some(m) = c.borrow().as_ref()
+            && let Ok(mut d) = m.device.lock()
+        {
+            *d = name.to_string();
         }
     });
 }

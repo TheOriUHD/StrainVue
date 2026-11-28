@@ -3519,7 +3519,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "sv-app"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "anyhow",
  "eframe",
@@ -3546,7 +3546,7 @@ dependencies = [
 
 [[package]]
 name = "sv-cli"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -3566,7 +3566,7 @@ dependencies = [
 
 [[package]]
 name = "sv-core"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "anyhow",
  "rayon",
@@ -3582,7 +3582,7 @@ dependencies = [
 
 [[package]]
 name = "sv-fem"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "rayon",
  "serde",
@@ -3591,18 +3591,19 @@ dependencies = [
 
 [[package]]
 name = "sv-geom"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "anyhow",
  "flate2",
  "meshopt",
  "rayon",
  "sv-mesh",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "sv-gpu"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3615,18 +3616,18 @@ dependencies = [
 
 [[package]]
 name = "sv-io"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "sv-mesh",
 ]
 
 [[package]]
 name = "sv-mesh"
-version = "0.0.3"
+version = "0.0.4"
 
 [[package]]
 name = "sv-plugin"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "anyhow",
  "libloading 0.9.1",
@@ -3638,7 +3639,7 @@ dependencies = [
 
 [[package]]
 name = "sv-render"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3651,7 +3652,7 @@ dependencies = [
 
 [[package]]
 name = "sv-verify"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "rayon",
  "serde",

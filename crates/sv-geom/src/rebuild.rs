@@ -29,8 +29,10 @@ fn cross(a: P, b: P) -> P {
 }
 
 /// The rebuilt surface. `spacing` is the grid step (mm): features thinner than about two
-/// steps are lost, so it should be below the thinnest wall.
-pub fn rebuild(s: &Surface, spacing: f32) -> Surface {
+/// steps are lost, so it should be below the thinnest wall. `thin`: share of the grid
+/// surface's triangles to keep (1 = all); thinning happens on the even grid surface,
+/// before the snap, where it cannot fold faces onto each other.
+pub fn rebuild(s: &Surface, spacing: f32, thin: f64) -> Surface {
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
     for v in &s.vertices {
@@ -238,6 +240,15 @@ pub fn rebuild(s: &Surface, spacing: f32) -> Surface {
         }
     }
 
+    // Thinned on the even grid surface, where collapsing edges cannot fold a face.
+    if thin < 1.0 {
+        let grid = Surface { vertices, indices };
+        let target = ((grid.triangles() as f64 * thin) as usize).max(500);
+        let t = crate::stl::simplify(&grid, target, 0.25 * h / grid.size().max(1e-9) as f32);
+        vertices = t.vertices;
+        indices = t.indices;
+    }
+
     // 3. Onto the original surface: each point to its nearest original point, if close.
     let bin = 2.0 * h;
     let key = |p: P| p.map(|x| (x / bin).floor() as i32);
@@ -373,7 +384,7 @@ mod tests {
 
     #[test]
     fn a_doubled_cube_rebuilds_into_one_closed_cube_of_the_same_size() {
-        let s = rebuild(&cube_with_a_duplicate_shell(), 0.5);
+        let s = rebuild(&cube_with_a_duplicate_shell(), 0.5, 1.0);
         // Closed: every edge has exactly two triangles.
         let mut edges: HashMap<(u32, u32), i32> = HashMap::new();
         for t in s.indices.as_chunks::<3>().0.iter() {

@@ -624,8 +624,10 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new(&stage).size(12.0).color(TEXT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Overall when the job knows it, else how far the solve running now is.
                 let right = match p.overall {
                     Some(f) => format!("{:.0} %", 100.0 * f),
+                    None if p.solve > 0.0 => format!("{:.0} %  ·  {waited:.0} s", 100.0 * p.solve),
                     None => format!("{waited:.0} s"),
                 };
                 ui.label(RichText::new(right).monospace().size(12.0).color(TEXT_DIM));
@@ -666,8 +668,21 @@ impl App {
                 }
             }
         }
-        if waited > 8.0 && p.iterations > 0 {
-            ui.label(RichText::new(format!("{} solver iterations so far", p.iterations)).size(11.5).color(TEXT_FAINT));
+        // What this stage is, and where it runs.
+        let what = match stage.as_str() {
+            "Preparing supports" => "Working out where and how the part is held.",
+            "Building the solver" => "Setting up the equations for every point of the mesh.",
+            "Solving the unloaded state" => "The part held, before any load (its own weight, tightened bolts).",
+            "Solving at your loads" => {
+                "Your loads at 1×. The live test starts from this answer, so the steps after it are quick."
+            }
+            "Raising the load" => "All loads rising together, live, until the part fails.",
+            "Checking for buckling" => "Whether it would bow sideways before it breaks.",
+            _ => "",
+        };
+        let device = if p.device.is_empty() { String::new() } else { format!("  ·  on {}", p.device) };
+        if !what.is_empty() || !device.is_empty() {
+            ui.label(RichText::new(format!("{what}{device}")).size(11.5).color(TEXT_FAINT));
         }
         ui.add_space(8.0);
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
