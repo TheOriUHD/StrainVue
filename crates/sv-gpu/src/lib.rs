@@ -119,6 +119,11 @@ pub struct GpuSolver {
     precond: Vec<Cmd>,
     /// Bytes uploaded to the device.
     pub device_bytes: u64,
+    degree: usize,
+    nc: usize,
+    full: Option<FullParts>,
+    /// The full GPU solve failed its precision check here: do not try again.
+    full_unusable: bool,
     // Owned so the recorded bind groups' buffers live as long as the solver.
     _levels: Vec<GpuLevel>,
     _coarse_inv: Option<wgpu::Buffer>,
@@ -135,6 +140,9 @@ const P_AXPBY_DIAG: usize = 6;
 const P_AXPY: usize = 7;
 const P_DENSE: usize = 8;
 const P_SPMV_VEC: usize = 9;
+const P_DF_SPMV: usize = 10;
+const P_DF_XR: usize = 11;
+const P_DF_BETA: usize = 12;
 
 fn groups_for(n: u32) -> (u32, u32) {
     let g = n.div_ceil(WG).max(1);
@@ -168,12 +176,15 @@ impl GpuSolver {
         }))
         .context("creating GPU compute device")?;
 
-        let pipelines = [SPMV, DOT_PARTIAL, DOT_FINAL, CG_XR, CG_BETA, CG_P, AXPBY_DIAG, AXPY, DENSE_MV, SPMV_VEC]
+        let plain = [SPMV, DOT_PARTIAL, DOT_FINAL, CG_XR, CG_BETA, CG_P, AXPBY_DIAG, AXPY, DENSE_MV, SPMV_VEC];
+        let pipelines = plain
             .iter()
-            .map(|body| {
+            .map(|b| source(b))
+            .chain([DF_SPMV, DF_XR, DF_BETA].iter().map(|b| df_source(b)))
+            .map(|src| {
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: None,
-                    source: wgpu::ShaderSource::Wgsl(source(body).into()),
+                    source: wgpu::ShaderSource::Wgsl(src.into()),
                 });
                 device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: None,
@@ -287,6 +298,10 @@ impl GpuSolver {
             iteration: Vec::new(),
             precond: Vec::new(),
             device_bytes: bytes,
+            degree: amg.smoother_degree(),
+            nc: 0,
+            full: None,
+            full_unusable: false,
             _levels: Vec::new(),
             _coarse_inv: None,
             _partial: None,
@@ -327,6 +342,7 @@ impl GpuSolver {
         let precond = std::mem::take(&mut b.cmds);
         drop(b);
         solver.precond = precond;
+        solver.nc = nc;
         solver.init = init;
         solver.iteration = iteration;
         solver._levels = gl;
@@ -398,6 +414,215 @@ impl GpuSolver {
             it += k;
         }
         Ok((self.read(&self.x, &self.readback_x, self.n)?, it, rel))
+    }
+}
+
+/// The whole preconditioned CG on the GPU: the stiffness matrix, the solution and the
+/// residual in double-float (FP64-grade), the search direction and the AMG V-cycle in
+/// FP32. The CPU only reads the residual norm every few iterations, so the GPU works
+/// without waiting and the CPU is free.
+struct FullParts {
+    x: wgpu::Buffer,
+    r: wgpu::Buffer,
+    ap: wgpu::Buffer,
+    k_hi: wgpu::Buffer,
+    k_lo: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    init: Vec<Cmd>,
+    iteration: Vec<Cmd>,
+    _own: Vec<wgpu::Buffer>,
+}
+
+fn split_df(vals: &[f64]) -> (Vec<f32>, Vec<f32>) {
+    let hi: Vec<f32> = vals.par_iter().map(|&v| v as f32).collect();
+    let lo: Vec<f32> = vals.par_iter().zip(&hi).map(|(&v, &h)| (v - h as f64) as f32).collect();
+    (hi, lo)
+}
+
+fn to_df(v: &[f64], scale: f64) -> Vec<f32> {
+    let mut out = vec![0f32; 2 * v.len()];
+    out.par_chunks_mut(2).zip(v).for_each(|(o, &x)| {
+        let x = x / scale;
+        let hi = x as f32;
+        o[0] = hi;
+        o[1] = (x - hi as f64) as f32;
+    });
+    out
+}
+
+impl GpuSolver {
+    /// Get the full GPU solve ready for matrices shaped like the finest AMG level (`k`
+    /// itself, or `k` with springs added on its diagonal blocks). Fails when this GPU's
+    /// shader compiler does not keep double-float precision.
+    pub fn prepare_full(&mut self, k: &Csr) -> Result<()> {
+        let n = self.n;
+        if self.full_unusable {
+            bail!("the full GPU solve is not usable on this GPU");
+        }
+        let fine = &self._levels[0].a;
+        if k.nrows != n || (fine.nnz_per_row * n as f64).round() as usize != k.nnz() {
+            bail!("matrix does not match the GPU hierarchy");
+        }
+        let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
+        let init_buf = |data: &[f32]| {
+            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(if data.is_empty() { &[0f32][..] } else { data }),
+                usage: storage,
+            })
+        };
+        let zeros = |bytes: usize| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: bytes.max(4) as u64,
+                usage: storage,
+                mapped_at_creation: false,
+            })
+        };
+        let (hi, lo) = split_df(&k.vals);
+        let k_hi = init_buf(&hi);
+        let k_lo = init_buf(&lo);
+        drop((hi, lo));
+        let x = zeros(8 * n);
+        let r = zeros(8 * n);
+        let ap = zeros(8 * n);
+        let ap32 = zeros(4 * n);
+        let r_old = zeros(4 * n);
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (8 * n.max(1)) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let partial = self._partial.as_ref().expect("built in new");
+        let cinv = self._coarse_inv.as_ref().expect("built in new");
+        let gl = &self._levels;
+        let one = |n: u32| Params { n, mode: 0, a: 1.0, b: 0.0 };
+        let mut b = Builder { s: self, cmds: Vec::new() };
+        // init (r, r32 = self.r and x uploaded): z = M r; p = z; rz = r·z; rr = r·r
+        b.vcycle(gl, 0, &self.r, &self.z, self.degree, cinv, self.nc);
+        b.axpy(1, 0.0, &self.z, &self.p, n);
+        b.dot(&self.r, &self.z, S_RZ, n, partial);
+        b.dot(&self.r, &self.r, S_RR, n, partial);
+        let init = std::mem::take(&mut b.cmds);
+        // one iteration
+        b.bind(
+            P_DF_SPMV,
+            one(n as u32),
+            &[&fine.row_ptr, &fine.cols, &k_hi, &k_lo, &self.p, &ap, &ap32],
+            groups_for((n as u32).div_ceil(32) * WG),
+        );
+        b.dot(&self.p, &ap32, S_PAP, n, partial);
+        b.bind(P_DF_XR, one(n as u32), &[&self.scalars, &self.p, &ap, &x, &r, &self.r, &r_old], groups_for(n as u32));
+        b.dot(&self.r, &self.r, S_RR, n, partial);
+        b.vcycle(gl, 0, &self.r, &self.z, self.degree, cinv, self.nc);
+        b.dot(&self.r, &self.z, S_RZN, n, partial);
+        b.dot(&r_old, &self.z, S_RZO, n, partial);
+        b.bind(P_DF_BETA, one(1), &[&self.scalars], (1, 1));
+        b.bind(P_CG_P, Params { n: n as u32, mode: 0, a: 0.0, b: 0.0 }, &[&self.scalars, &self.z, &self.p], groups_for(n as u32));
+        let iteration = std::mem::take(&mut b.cmds);
+        drop(b);
+        self.full = Some(FullParts { x, r, ap, k_hi, k_lo, readback, init, iteration, _own: vec![ap32, r_old] });
+        // Some shader compilers (Metal's fast math) fold the double-float error terms away:
+        // then this path is no more accurate than FP32, and the caller uses another.
+        let v: Vec<f64> = (0..n).map(|i| ((i * 7919) % 1000) as f64 / 1000.0 - 0.5).collect();
+        let err = self.check_spmv(k, &v)?;
+        if err > 1e-11 {
+            self.full = None;
+            self.full_unusable = true;
+            bail!("this GPU's shader compiler does not keep double-float precision (error {err:.1e})");
+        }
+        Ok(())
+    }
+
+    /// The full GPU solve is ready.
+    pub fn has_full(&self) -> bool {
+        self.full.is_some()
+    }
+
+    /// Put new matrix values (same pattern) on the GPU.
+    pub fn set_full_matrix(&self, k: &Csr) -> Result<()> {
+        let f = self.full.as_ref().context("full GPU solve not prepared")?;
+        let (hi, lo) = split_df(&k.vals);
+        self.queue.write_buffer(&f.k_hi, 0, bytemuck::cast_slice(&hi));
+        self.queue.write_buffer(&f.k_lo, 0, bytemuck::cast_slice(&lo));
+        Ok(())
+    }
+
+    /// k·v by the double-float SpMV against FP64 on the CPU: the largest error, relative
+    /// to the largest entry.
+    fn check_spmv(&self, k: &Csr, v: &[f64]) -> Result<f64> {
+        let f = self.full.as_ref().context("full GPU solve not prepared")?;
+        let vf: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+        self.queue.write_buffer(&self.p, 0, bytemuck::cast_slice(&vf));
+        self.run(&f.iteration[..1], 1);
+        let df = self.read(&f.ap, &f.readback, 2 * self.n)?;
+        let vv: Vec<f64> = vf.iter().map(|&x| x as f64).collect();
+        let mut want = vec![0.0; self.n];
+        k.spmv(&vv, &mut want);
+        let scale = want.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        let worst = (0..self.n)
+            .into_par_iter()
+            .map(|i| (df[2 * i] as f64 + df[2 * i + 1] as f64 - want[i]).abs())
+            .reduce(|| 0.0, f64::max);
+        Ok(worst / scale.max(f64::MIN_POSITIVE))
+    }
+
+    /// Solve k x = b to `rel_tol` (‖b − k x‖ / ‖b‖, as the CPU solver) with the matrix on
+    /// the GPU (`set_full_matrix`); `x` holds the initial guess. Progress is reported as
+    /// `of`·residual against `goal` (the whole solve's, when this is one pass of several).
+    /// Returns (iterations, relative residual of the GPU recurrence, stopped by the user).
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_full(
+        &self,
+        k: &Csr,
+        b: &[f64],
+        x: &mut [f64],
+        rel_tol: f64,
+        max_iter: usize,
+        of: f64,
+        goal: f64,
+    ) -> Result<(usize, f64, bool)> {
+        let f = self.full.as_ref().context("full GPU solve not prepared")?;
+        let n = self.n;
+        // Work on b scaled to O(1) so FP32 parts never go subnormal.
+        let scale = b.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(f64::MIN_POSITIVE);
+        let b_norm = dot(b, b).sqrt() / scale;
+        let mut r = vec![0.0; n];
+        k.spmv(x, &mut r);
+        r.par_iter_mut().zip(b).for_each(|(ri, bi)| *ri = bi - *ri);
+        self.queue.write_buffer(&f.x, 0, bytemuck::cast_slice(&to_df(x, scale)));
+        self.queue.write_buffer(&f.r, 0, bytemuck::cast_slice(&to_df(&r, scale)));
+        let r32: Vec<f32> = r.par_iter().map(|v| (v / scale) as f32).collect();
+        self.queue.write_buffer(&self.r, 0, bytemuck::cast_slice(&r32));
+        drop((r, r32));
+        self.run(&f.init, 1);
+        let mut it = 0;
+        let mut stopped = false;
+        let mut rel;
+        loop {
+            let s = self.read(&self.scalars, &self.readback_scalars, S_COUNT)?;
+            rel = (s[S_RR as usize].max(0.0) as f64).sqrt() / b_norm.max(f64::MIN_POSITIVE);
+            if !rel.is_finite() {
+                bail!("GPU solve diverged (non-finite residual)");
+            }
+            if rel < rel_tol || it >= max_iter {
+                break;
+            }
+            if sv_fem::monitor::report(of * rel, goal, 0) {
+                stopped = true;
+                break;
+            }
+            // A few iterations per check-in: enough to keep the GPU busy, few enough to
+            // stop soon after convergence.
+            let batch = 10.min(max_iter - it);
+            self.run(&f.iteration, batch);
+            it += batch;
+            sv_fem::monitor::report(of * rel, goal, batch);
+        }
+        let df = self.read(&f.x, &f.readback, 2 * n)?;
+        x.par_iter_mut().zip(df.par_chunks(2)).for_each(|(xi, d)| *xi = scale * (d[0] as f64 + d[1] as f64));
+        Ok((it, rel, stopped))
     }
 }
 
@@ -597,17 +822,38 @@ pub struct GpuAccelerator {
     name: String,
 }
 
+/// A GPU worth choosing automatically: a dedicated card, or Apple's (unified memory, fast).
+/// Integrated PC graphics are slower than the CPU for this work.
+pub fn worth_auto(d: &DeviceInfo) -> bool {
+    d.kind == "DiscreteGpu" || d.backend == "Metal"
+}
+
+/// "GPU · <name> (<backend>)" for progress displays.
+pub fn device_label(index: usize) -> String {
+    devices()
+        .into_iter()
+        .find(|d| d.index == index)
+        .map_or_else(|| format!("GPU {index}"), |d| format!("GPU · {} ({})", d.name, d.backend))
+}
+
 impl GpuAccelerator {
     pub fn new(index: usize) -> Self {
-        let name = devices().into_iter().find(|d| d.index == index).map_or_else(
-            || format!("GPU {index}"),
-            |d| format!("GPU · {} ({})", d.name, d.backend),
-        );
-        Self { index, gpu: None, name }
+        Self { index, gpu: None, name: device_label(index) }
     }
 }
 
 impl sv_fem::system::Accelerator for GpuAccelerator {
+    fn solve(&mut self, k: &Csr, rhs: &[f64], u: &mut [f64], opt: &sv_fem::solver::PcgOptions) -> Option<SolveStats> {
+        let gpu = self.gpu.as_mut()?;
+        let start = u.to_vec();
+        match solve_on_gpu(gpu, k, rhs, u, opt) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                u.copy_from_slice(&start);
+                None
+            }
+        }
+    }
     fn load(&mut self, amg: &Amg) -> bool {
         self.gpu = GpuSolver::new(self.index, amg).ok();
         self.gpu.is_some()
@@ -629,6 +875,98 @@ impl sv_fem::system::Accelerator for GpuAccelerator {
     }
 }
 
+/// Solve k u = rhs with the whole CG on the GPU, then confirm the answer in FP64 on the
+/// CPU; if it falls short of the tolerance (a GPU whose compiler loses the double-float
+/// precision), finish with FP64 CG on the CPU preconditioned by the GPU V-cycle, starting
+/// from the GPU's answer. `STRAINVUE_GPU_HOST_CG` skips the full GPU solve.
+pub fn solve_on_gpu(
+    gpu: &mut GpuSolver,
+    k: &Csr,
+    rhs: &[f64],
+    u: &mut [f64],
+    pcg: &sv_fem::solver::PcgOptions,
+) -> Result<SolveStats> {
+    let label = format!("{}, {}", gpu.info.name, gpu.info.backend);
+    let debug = std::env::var_os("STRAINVUE_DEBUG").is_some();
+    let mut gpu_iterations = 0;
+    if std::env::var_os("STRAINVUE_GPU_HOST_CG").is_none() {
+        let start = u.to_vec();
+        let ready = if gpu.has_full() { gpu.set_full_matrix(k) } else { gpu.prepare_full(k) };
+        match ready {
+            Ok(()) => {
+                // Iterative refinement: the GPU solves for a correction from zero, the
+                // CPU adds it in FP64. Double-float carries ~1e-14, but the residual of a
+                // stiffness matrix (condition ~1e8) can only follow its solution to ~1e-7;
+                // the second pass's errors scale with its tiny correction instead.
+                let b_norm = dot(rhs, rhs).sqrt();
+                let mut r = vec![0.0; k.nrows];
+                let mut d = vec![0.0; k.nrows];
+                let mut stopped = false;
+                let mut rel = f64::INFINITY;
+                let mut converged = false;
+                for pass in 0..4 {
+                    k.spmv(u, &mut r);
+                    r.par_iter_mut().zip(rhs).for_each(|(ri, bi)| *ri = bi - *ri);
+                    let before = rel;
+                    rel = if b_norm > 0.0 { dot(&r, &r).sqrt() / b_norm } else { 0.0 };
+                    if debug {
+                        eprintln!("[sv-gpu] pass {pass}: FP64 residual {rel:.2e} after {gpu_iterations} GPU iterations");
+                    }
+                    // The FP64 residual itself has a floor (rounding in b − K x); below
+                    // STAGNATION_OK a pass that no longer gains has reached it.
+                    converged = rel < pcg.rel_tol || (rel < STAGNATION_OK && rel > 0.5 * before);
+                    if converged || stopped || !rel.is_finite() {
+                        break;
+                    }
+                    // This pass only needs to gain what is left, with a margin; the floor
+                    // is about 1e-7 of the correction, so asking for more is wasted.
+                    let inner = (0.3 * pcg.rel_tol / rel).clamp(1e-7, 0.5);
+                    d.fill(0.0);
+                    let left = pcg.max_iter.saturating_sub(gpu_iterations).max(1);
+                    match gpu.solve_full(k, &r, &mut d, inner, left, rel, pcg.rel_tol) {
+                        Ok((it, _, st)) => {
+                            gpu_iterations += it;
+                            stopped = st;
+                            u.par_iter_mut().zip(&d).for_each(|(ui, di)| *ui += di);
+                        }
+                        Err(e) => {
+                            if debug {
+                                eprintln!("[sv-gpu] full GPU CG failed ({e:#})");
+                            }
+                            break;
+                        }
+                    }
+                }
+                if converged || stopped {
+                    return Ok(SolveStats {
+                        method: format!("PCG on the GPU (double-float) + FP32 SA-AMG ({label})"),
+                        iterations: gpu_iterations,
+                        rel_residual: rel,
+                        converged,
+                        history: Vec::new(),
+                    });
+                }
+                if !rel.is_finite() || rel > 1.0 {
+                    u.copy_from_slice(&start);
+                }
+            }
+            Err(e) => {
+                if debug {
+                    eprintln!("[sv-gpu] full GPU CG unavailable ({e:#}); CPU CG with the GPU V-cycle");
+                }
+            }
+        }
+    }
+    let mut m = GpuPreconditioner { gpu: &*gpu, error: None };
+    let mut s = sv_fem::solver::pcg_flexible(k, rhs, u, &mut m, pcg);
+    if let Some(e) = m.error {
+        return Err(e);
+    }
+    s.iterations += gpu_iterations;
+    s.method = format!("PCG (FP64, CPU) + GPU FP32 SA-AMG ({label})");
+    Ok(s)
+}
+
 /// Full GPU linear solve for [`sv_fem::solve_linear_static_with`].
 pub fn gpu_linear_solve(
     device: usize,
@@ -640,21 +978,15 @@ pub fn gpu_linear_solve(
     opts: &sv_fem::SolverOptions,
 ) -> Result<sv_fem::LinearSolveReport> {
     let t = Instant::now();
+    sv_fem::monitor::stage("Building the solver", None);
     let amg = sv_fem::amg::build_elasticity_amg(k, coords, &opts.amg);
-    let gpu = GpuSolver::new(device, &amg)?;
+    let mut gpu = GpuSolver::new(device, &amg)?;
     let preconditioner_s = t.elapsed().as_secs_f64();
     let t = Instant::now();
+    sv_fem::monitor::stage("Solving", None);
     let stats = match mode {
         GpuMode::Resident => solve_mixed(&gpu, k, rhs, u, opts.pcg.rel_tol, 40)?,
-        GpuMode::Preconditioner => {
-            let mut m = GpuPreconditioner { gpu: &gpu, error: None };
-            let mut s = sv_fem::solver::pcg_flexible(k, rhs, u, &mut m, &opts.pcg);
-            if let Some(e) = m.error {
-                return Err(e);
-            }
-            s.method = format!("PCG (FP64, CPU) + GPU FP32 SA-AMG ({}, {})", gpu.info.name, gpu.info.backend);
-            s
-        }
+        GpuMode::Preconditioner => solve_on_gpu(&mut gpu, k, rhs, u, &opts.pcg)?,
     };
     Ok(sv_fem::LinearSolveReport {
         stats,

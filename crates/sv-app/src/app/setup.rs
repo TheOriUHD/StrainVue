@@ -647,6 +647,9 @@ impl App {
         {
             return self.item_properties(ui, item);
         }
+        if self.split_draft.is_some() {
+            return self.split_panel(ui);
+        }
         if !self.face_sel.is_empty() {
             return self.face_actions_panel(ui);
         }
@@ -744,7 +747,21 @@ impl App {
             pick = pick.or(self.kind_cards(ui, id, kinds, hole, None));
         }
         if let Some(k) = pick {
-            self.add_item(k, groups);
+            return self.add_item(k, groups);
+        }
+        // One face: use only part of it, or join a part back.
+        if let [face] = &groups[..]
+            && !hole
+        {
+            widgets::header(ui, "Face", None);
+            ui.horizontal(|ui| {
+                if ui.button("Use part of it…").clicked() {
+                    self.start_split(face.clone());
+                }
+                if self.study.mesh.splits.iter().any(|s| &s.name == face) && ui.button("Join back").clicked() {
+                    self.unsplit(&face.clone());
+                }
+            });
         }
     }
 
@@ -1077,4 +1094,153 @@ fn load_dir_newtons(l: &Load) -> ([f64; 3], f64) {
     };
     let n = len3(v);
     if n > 0.0 { (v.map(|x| x / n), n) } else { ([0.0, 0.0, -1.0], 100.0) }
+}
+
+/// A face being split: the part around a point becomes a face of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SplitDraft {
+    pub face: String,
+    /// Node at the centre (in the placed mesh), once clicked.
+    pub center: Option<usize>,
+    pub radius: f64,
+}
+
+impl App {
+    /// Size of a face (its bounding-box diagonal) in mm.
+    fn face_size(&self, face: &str) -> f64 {
+        let Some(m) = &self.model else { return 0.0 };
+        let Some(g) = m.mesh.groups.iter().find(|g| g.name == face) else { return 0.0 };
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for k in &g.faces {
+            for &n in k {
+                let p = m.mesh.nodes[n as usize];
+                for a in 0..3 {
+                    lo[a] = lo[a].min(p[a]);
+                    hi[a] = hi[a].max(p[a]);
+                }
+            }
+        }
+        (0..3).map(|a| (hi[a] - lo[a]).max(0.0).powi(2)).sum::<f64>().sqrt()
+    }
+
+    pub(super) fn start_split(&mut self, face: String) {
+        let size = self.face_size(&face);
+        let radius = ((0.2 * size) * 2.0).round().max(1.0) / 2.0;
+        self.split_draft = Some(SplitDraft { face, center: None, radius });
+        self.selected = None;
+    }
+
+    /// A click on the part while splitting: on the face, it places the centre.
+    pub(super) fn split_click(&mut self, region: &str, node: usize) {
+        if let Some(d) = &mut self.split_draft
+            && d.face == region
+        {
+            d.center = Some(node);
+        }
+    }
+
+    /// Area (mm²) of the part a draft would split off.
+    fn split_area(&self, d: &SplitDraft) -> f64 {
+        let (Some(m), Some(c)) = (&self.model, d.center) else { return 0.0 };
+        sv_core::split_part(&m.mesh, &d.face, m.mesh.nodes[c], d.radius)
+            .iter()
+            .map(|k| {
+                let [a, b, c] = k.map(|n| m.mesh.nodes[n as usize]);
+                let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                let x = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+                0.5 * (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt()
+            })
+            .sum()
+    }
+
+    /// The panel while a face is being split.
+    pub(super) fn split_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(mut d) = self.split_draft.clone() else { return };
+        Self::panel_title(
+            ui,
+            "Part of a face",
+            "What lies within the radius becomes a face of its own.",
+        );
+        let size = self.face_size(&d.face).max(1.0);
+        theme::row(ui, "Radius", |ui| {
+            ui.add(egui::DragValue::new(&mut d.radius).range(0.1..=size).speed(0.1).suffix(" mm").max_decimals(1))
+        });
+        let area = self.split_area(&d);
+        ui.add_space(4.0);
+        let note = match d.center {
+            None => "Click the face to place the centre.".to_string(),
+            Some(_) if area == 0.0 => "Nothing of the face is within the radius: make it larger.".to_string(),
+            Some(_) => format!("{area:.1} mm² of the face"),
+        };
+        ui.label(RichText::new(note).size(12.0).color(TEXT_FAINT));
+        ui.add_space(10.0);
+        let mut done = None;
+        ui.horizontal(|ui| {
+            if theme::primary_button(ui, "Split face", d.center.is_some() && area > 0.0).clicked() {
+                done = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                done = Some(false);
+            }
+        });
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            done = Some(false);
+        }
+        match done {
+            Some(true) => self.finish_split(&d),
+            Some(false) => self.split_draft = None,
+            None => {
+                if self.split_draft.as_ref() != Some(&d) {
+                    self.split_draft = Some(d);
+                }
+            }
+        }
+    }
+
+    fn finish_split(&mut self, d: &SplitDraft) {
+        self.split_draft = None;
+        let Some(m) = &self.model else { return };
+        let Some(c) = d.center else { return };
+        // The centre in the part's own coordinates: the raw mesh has the same nodes.
+        let center = m.raw.nodes[c];
+        let n = (1..).find(|i| !m.mesh.groups.iter().any(|g| g.name == format!("{}~{i}", d.face))).unwrap_or(1);
+        let name = format!("{}~{n}", d.face);
+        self.study.mesh.splits.push(sv_core::study::FaceSplit {
+            face: d.face.clone(),
+            name: name.clone(),
+            center,
+            radius: d.radius,
+        });
+        self.apply_placement();
+        // The new face is selected, ready for a support or load.
+        self.face_sel = vec![name];
+        self.status = "Face split".into();
+    }
+
+    /// Join a split-off face back into the face it came from; supports and loads on it
+    /// move to that face.
+    pub(super) fn unsplit(&mut self, name: &str) {
+        let Some(i) = self.study.mesh.splits.iter().position(|s| s.name == name) else { return };
+        let parent = self.study.mesh.splits.remove(i).face;
+        let items: Vec<Item> = (0..self.study.constraints.len())
+            .map(Item::Constraint)
+            .chain((0..self.study.loads.len()).map(Item::Load))
+            .chain((0..self.study.thermal_bcs.len()).map(Item::Thermal))
+            .collect();
+        for it in items {
+            if let Some(Selector::Groups(v)) = self.selector_of_mut(it)
+                && v.iter().any(|g| g == name)
+            {
+                v.retain(|g| g != name);
+                if !v.contains(&parent) {
+                    v.push(parent.clone());
+                }
+            }
+        }
+        self.apply_placement();
+        self.face_sel = vec![parent];
+        self.status = "Faces joined".into();
+    }
 }

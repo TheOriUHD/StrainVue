@@ -50,7 +50,7 @@ fn is_study(path: &Path) -> bool {
     proj::is_project(path) || n.ends_with(".toml")
 }
 
-pub(super) const PART_EXTS: [&str; 8] = ["step", "stp", "iges", "igs", "brep", "stl", "msh", "obj"];
+pub(super) const PART_EXTS: [&str; 8] = ["step", "stp", "iges", "igs", "brep", "stl", "3mf", "msh"];
 
 impl App {
     /// The part file is set (a project can exist before anything is imported).
@@ -99,6 +99,7 @@ impl App {
         self.display = Display::Setup;
         self.tool = Tool::Setup;
         self.face_sel.clear();
+        self.split_draft = None;
         self.picking = false;
         self.selected = None;
         self.lay_flat = false;

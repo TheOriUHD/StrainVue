@@ -206,3 +206,128 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     y[i] = acc;
 }
 "#;
+
+// ---------- double-float (two f32 per number, ~48-bit mantissa) ----------
+//
+// The full GPU solve keeps the stiffness matrix, the solution and the residual in
+// double-float so the solution meets the same FP64 tolerance as the CPU. Every rounding
+// error term is passed through `keep` (a multiply by 1.0 the compiler cannot see), so a
+// shader compiler with fast math (Metal's default) cannot fold the error terms away.
+// The kernels using these take P.a = 1.0.
+
+const DF: &str = r#"
+fn keep(x: f32) -> f32 { return x * P.a; }
+fn two_sum(a: f32, b: f32) -> vec2<f32> {
+    let s = keep(a + b);
+    let bb = keep(s - a);
+    let e = keep(a - keep(s - bb)) + keep(b - bb);
+    return vec2<f32>(s, e);
+}
+fn quick_sum(a: f32, b: f32) -> vec2<f32> {
+    let s = keep(a + b);
+    return vec2<f32>(s, keep(b - keep(s - a)));
+}
+fn df_add(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let s = two_sum(a.x, b.x);
+    let t = two_sum(a.y, b.y);
+    let u = quick_sum(s.x, s.y + t.x);
+    return quick_sum(u.x, t.y + u.y);
+}
+fn split(a: f32) -> vec2<f32> {
+    let c = keep(4097.0 * a);
+    let hi = keep(c - keep(c - a));
+    return vec2<f32>(hi, a - hi);
+}
+// Exact product of two f32 as a double-float (Dekker; needs no fused multiply-add).
+fn two_prod(a: f32, b: f32) -> vec2<f32> {
+    let p = keep(a * b);
+    let sa = split(a);
+    let sb = split(b);
+    let e = keep(keep(keep(sa.x * sb.x - p) + sa.x * sb.y) + sa.y * sb.x) + sa.y * sb.y;
+    return vec2<f32>(p, e);
+}
+// double-float times f32
+fn df_mul(a: vec2<f32>, b: f32) -> vec2<f32> {
+    let p = two_prod(a.x, b);
+    return quick_sum(p.x, p.y + a.y * b);
+}
+"#;
+
+pub fn df_source(body: &str) -> String {
+    format!("{HEADER}\n{DF}\n{body}")
+}
+
+/// y = A x with A in double-float (hi, lo), x in f32, y in double-float; y32 = y rounded.
+/// 8 lanes per row, as [`SPMV_VEC`].
+pub const DF_SPMV: &str = r#"
+@group(0) @binding(1) var<storage, read> row_ptr: array<u32>;
+@group(0) @binding(2) var<storage, read> cols: array<u32>;
+@group(0) @binding(3) var<storage, read> hi: array<f32>;
+@group(0) @binding(4) var<storage, read> lo: array<f32>;
+@group(0) @binding(5) var<storage, read> x: array<f32>;
+@group(0) @binding(6) var<storage, read_write> y: array<vec2<f32>>;
+@group(0) @binding(7) var<storage, read_write> y32: array<f32>;
+var<workgroup> sh: array<vec2<f32>, 256>;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let lane = lid.x & 7u;
+    let row = (wid.x + wid.y * nwg.x) * 32u + (lid.x >> 3u);
+    var acc = vec2<f32>(0.0, 0.0);
+    if (row < P.n) {
+        for (var k = row_ptr[row] + lane; k < row_ptr[row + 1u]; k = k + 8u) {
+            let xv = x[cols[k]];
+            let p = two_prod(hi[k], xv);
+            acc = df_add(acc, vec2<f32>(p.x, p.y + lo[k] * xv));
+        }
+    }
+    sh[lid.x] = acc;
+    workgroupBarrier();
+    if (lane < 4u) { sh[lid.x] = df_add(sh[lid.x], sh[lid.x + 4u]); }
+    workgroupBarrier();
+    if (lane < 2u) { sh[lid.x] = df_add(sh[lid.x], sh[lid.x + 2u]); }
+    workgroupBarrier();
+    if (lane == 0u && row < P.n) {
+        let v = df_add(sh[lid.x], sh[lid.x + 1u]);
+        y[row] = v;
+        y32[row] = v.x + v.y;
+    }
+}
+"#;
+
+/// CG step in double-float: α = rz / pᵀAp; x += α p; r_old = r32; r −= α Ap; r32 = r.
+pub const DF_XR: &str = r#"
+@group(0) @binding(1) var<storage, read> scalars: array<f32>;
+@group(0) @binding(2) var<storage, read> p: array<f32>;
+@group(0) @binding(3) var<storage, read> ap: array<vec2<f32>>;
+@group(0) @binding(4) var<storage, read_write> x: array<vec2<f32>>;
+@group(0) @binding(5) var<storage, read_write> r: array<vec2<f32>>;
+@group(0) @binding(6) var<storage, read_write> r32: array<f32>;
+@group(0) @binding(7) var<storage, read_write> r_old: array<f32>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gidx(gid, nwg);
+    if (i >= P.n) { return; }
+    let pap = scalars[1];
+    var alpha = 0.0;
+    if (pap > 0.0) { alpha = scalars[0] / pap; }
+    x[i] = df_add(x[i], two_prod(alpha, p[i]));
+    let ri = df_add(r[i], -df_mul(ap[i], alpha));
+    r[i] = ri;
+    r_old[i] = r32[i];
+    r32[i] = ri.x + ri.y;
+}
+"#;
+
+/// Flexible (Polak–Ribière) β = max((rz_new − r_oldᵀz) / rz, 0); rz = rz_new.
+pub const DF_BETA: &str = r#"
+@group(0) @binding(1) var<storage, read_write> scalars: array<f32>;
+@compute @workgroup_size(1)
+fn main() {
+    if (P.n == 0u) { return; }
+    var beta = 0.0;
+    if (scalars[0] > 0.0) { beta = max((scalars[3] - scalars[5]) / scalars[0], 0.0); }
+    scalars[4] = beta;
+    scalars[0] = scalars[3];
+}
+"#;
+pub const S_RZO: u32 = 5;

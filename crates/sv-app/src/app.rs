@@ -122,6 +122,8 @@ pub struct App {
     /// Buckling mode being displayed instead of the static field.
     buckling_view: Option<usize>,
     job: Option<(Receiver<JobResult>, &'static str)>,
+    /// Progress and Stop of the running solve, and when it started.
+    job_monitor: Option<(Arc<sv_fem::monitor::Monitor>, std::time::Instant)>,
 
     selected: Option<Item>,
     picking: bool,
@@ -152,6 +154,8 @@ pub struct App {
     /// Faces clicked but not yet used (a hole counts as all its faces).
     face_sel: Vec<String>,
     face_sel_pos: Option<Pos2>,
+    /// Splitting a face: its centre and size being chosen.
+    split_draft: Option<setup::SplitDraft>,
     status: String,
     error: Option<String>,
     /// Grid environment (ground grid, gradient backdrop) vs free space.
@@ -362,6 +366,7 @@ impl App {
             buckling: None,
             buckling_view: None,
             job: None,
+            job_monitor: None,
             selected: None,
             picking: false,
             show_results: false,
@@ -384,6 +389,7 @@ impl App {
             labels: Vec::new(),
             face_sel: Vec::new(),
             face_sel_pos: None,
+            split_draft: None,
             status: "Ready".into(),
             error: None,
             show_grid: true,
@@ -481,6 +487,7 @@ impl App {
             ctx.request_repaint();
         });
         self.job = Some((rx, "Meshing…"));
+        self.job_monitor = None;
         self.results = None;
         self.modal = None;
         self.thermal = None;
@@ -496,8 +503,11 @@ impl App {
         let mesh = (*model.mesh).clone();
         let (tx, rx) = channel();
         let ctx = ctx.clone();
+        let monitor = sv_fem::monitor::Monitor::new();
+        self.job_monitor = Some((monitor.clone(), std::time::Instant::now()));
         if study.study.analysis == Analysis::Thermal {
             std::thread::spawn(move || {
+                sv_fem::monitor::install(Some(monitor));
                 let t = std::time::Instant::now();
                 let r = sv_core::analyses::run_thermal_with_mesh(&study, mesh).map(Box::new);
                 let _ = tx.send(JobResult::Thermal(r, t.elapsed().as_secs_f64()));
@@ -509,6 +519,7 @@ impl App {
         }
         if study.study.analysis == Analysis::Buckling {
             std::thread::spawn(move || {
+                sv_fem::monitor::install(Some(monitor));
                 let t = std::time::Instant::now();
                 let r = sv_core::analyses::run_buckling_with_mesh(&study, mesh).map(Box::new);
                 let _ = tx.send(JobResult::Buckling(r, t.elapsed().as_secs_f64()));
@@ -520,6 +531,7 @@ impl App {
         }
         if study.study.analysis == Analysis::Modal {
             std::thread::spawn(move || {
+                sv_fem::monitor::install(Some(monitor));
                 let t = std::time::Instant::now();
                 let r = sv_core::run_modal_with_mesh(&study, mesh).map(Box::new);
                 let _ = tx.send(JobResult::Modal(r, t.elapsed().as_secs_f64()));
@@ -530,6 +542,7 @@ impl App {
             return;
         }
         std::thread::spawn(move || {
+            sv_fem::monitor::install(Some(monitor));
             let t = std::time::Instant::now();
             let r = sv_core::run_static_with_mesh(&study, mesh).map(Box::new);
             let _ = tx.send(JobResult::Solved(r, t.elapsed().as_secs_f64()));
@@ -539,10 +552,26 @@ impl App {
         self.error = None;
     }
 
+    /// A solve is running (not meshing): it can be stopped.
+    fn solving(&self) -> bool {
+        self.job.is_some() && self.job_monitor.is_some()
+    }
+
+    /// Stop the running solve: the app is free at once; the solver thread notices within
+    /// an iteration and its answer is thrown away.
+    fn stop_solve(&mut self) {
+        if let Some((m, _)) = self.job_monitor.take() {
+            m.cancel();
+            self.job = None;
+            self.status = "Solve stopped".into();
+        }
+    }
+
     fn poll_job(&mut self) {
         let Some((rx, _)) = &self.job else { return };
         let Ok(result) = rx.try_recv() else { return };
         self.job = None;
+        self.job_monitor = None;
         match result {
             JobResult::Model(Ok(mesh), dt) => {
                 self.status =
@@ -664,7 +693,10 @@ impl App {
         if std::mem::take(&mut self.autoplace) {
             self.study.placement = project::resting_placement(&raw, self.study.placement);
         }
-        let mesh = sv_core::place_mesh(raw.clone(), &self.study.placement);
+        // Split faces are applied to a copy: `raw` stays as meshed, so splits can change.
+        let mut split = raw.clone();
+        sv_core::apply_splits(&mut split, &self.study.mesh.splits);
+        let mesh = sv_core::place_mesh(split, &self.study.placement);
         let surface = Surface::new(&mesh, FEATURE_ANGLE);
         self.renderer.set_surface(&surface);
         if fit {
@@ -988,8 +1020,9 @@ impl App {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         serde_json::to_string(&self.study).unwrap_or_default().hash(&mut h);
         format!(
-            "{:?}{:?}{:?}{:?}{}",
+            "{:?}{:?}{:?}{:?}{:?}{}",
             self.selected.map(item_key),
+            self.split_draft,
             self.face_sel,
             self.hover,
             self.display,
@@ -1052,7 +1085,21 @@ impl App {
             if let Some(sel) = self.selected.and_then(|i| self.selector_of(i).cloned()) {
                 tint(&sel, 5.0, &mut h);
             }
-            if !self.face_sel.is_empty() {
+            if let Some(d) = &self.split_draft {
+                // The face lifted; the part that becomes its own face lit.
+                tint(&Selector::Groups(vec![d.face.clone()]), 1.0, &mut h);
+                if let Some(c) = d.center {
+                    let keys: std::collections::HashSet<[u32; 3]> =
+                        sv_core::split_part(&model.mesh, &d.face, model.mesh.nodes[c], d.radius).into_iter().collect();
+                    for (t, &f) in model.surface.triangles.iter().zip(&model.surface.triangle_face) {
+                        if keys.contains(&model.surface.faces[f as usize].key()) {
+                            for &v in t {
+                                h[v as usize] = 5.0;
+                            }
+                        }
+                    }
+                }
+            } else if !self.face_sel.is_empty() {
                 tint(&Selector::Groups(self.face_sel.clone()), 5.0, &mut h);
             }
             // Measure: picked faces lit, the face under the pointer lifted.
@@ -1239,6 +1286,28 @@ impl App {
     }
 
     // ---------- automation (UI tests) ----------
+
+    /// The visible face (not part of a hole) with the most mesh faces, and how many it has.
+    pub fn largest_plain_face(&self) -> Option<(String, usize)> {
+        let m = self.model.as_ref()?;
+        m.mesh
+            .groups
+            .iter()
+            .filter(|g| !m.holes.iter().any(|h| h.groups.contains(&g.name)))
+            .filter(|g| self.screen_point_of(&g.name).is_some())
+            .max_by_key(|g| g.faces.len())
+            .map(|g| (g.name.clone(), g.faces.len()))
+    }
+    /// Mesh faces in a face group of the placed mesh.
+    pub fn group_size(&self, name: &str) -> usize {
+        self.model.as_ref().and_then(|m| m.mesh.groups.iter().find(|g| g.name == name)).map_or(0, |g| g.faces.len())
+    }
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+    pub fn selected_faces(&self) -> Vec<String> {
+        self.face_sel.clone()
+    }
 
     pub fn study(&self) -> &Study {
         &self.study

@@ -103,6 +103,7 @@ pub fn cpu_linear_solve(
     match opts.method {
         Method::Jacobi => {
             let t = Instant::now();
+            monitor::stage("Solving", None);
             let mut m = solver::Jacobi::new(k);
             let stats = solver::pcg(k, rhs, u, &mut m, &opts.pcg);
             LinearSolveReport {
@@ -114,9 +115,11 @@ pub fn cpu_linear_solve(
         }
         Method::Amg => {
             let t = Instant::now();
+            monitor::stage("Building the solver", None);
             let mut m = amg::build_elasticity_amg(k, coords, &opts.amg);
             let preconditioner_s = t.elapsed().as_secs_f64();
             let t = Instant::now();
+            monitor::stage("Solving", None);
             let stats = solver::pcg(k, rhs, u, &mut m, &opts.pcg);
             LinearSolveReport {
                 stats,
@@ -156,6 +159,7 @@ pub fn solve_linear_static_with(
     let mut timings = Timings::default();
 
     let t = Instant::now();
+    monitor::stage("Assembling the equations", None);
     let graph = NodeGraph::build(mesh);
     let coloring = Coloring::build(mesh);
     timings.setup_s = t.elapsed().as_secs_f64();
@@ -179,6 +183,7 @@ pub fn solve_linear_static_with(
     drop(k);
 
     let t = Instant::now();
+    monitor::stage("Working out stresses", None);
     let stress = nodal_stress(mesh, materials, &u, &coloring);
     let vm = stress.iter().map(von_mises).collect();
     let error = error::zz_estimate(mesh, materials, &u, &stress);

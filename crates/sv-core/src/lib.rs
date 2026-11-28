@@ -100,7 +100,44 @@ pub const FEATURE_ANGLE_DEG: f64 = 30.0;
 /// Build the analysis mesh for a study. `base` is the study file's directory.
 /// Meshes without CAD face groups get `region:<k>` groups from feature-angle segmentation.
 pub fn build_mesh(study: &Study, base: &Path) -> Result<Mesh> {
-    Ok(place_mesh(build_unplaced_mesh(study, base)?, &study.placement))
+    let mut mesh = build_unplaced_mesh(study, base)?;
+    apply_splits(&mut mesh, &study.mesh.splits);
+    Ok(place_mesh(mesh, &study.placement))
+}
+
+/// The boundary faces (corner keys) of group `face` whose centre lies within `radius` of
+/// `center`.
+pub fn split_part(mesh: &Mesh, face: &str, center: [f64; 3], radius: f64) -> Vec<[u32; 3]> {
+    let Some(g) = mesh.groups.iter().find(|g| g.name == face) else { return Vec::new() };
+    let r2 = radius * radius;
+    g.faces
+        .iter()
+        .filter(|k| {
+            let c = [0, 1, 2].map(|a| k.iter().map(|&n| mesh.nodes[n as usize][a]).sum::<f64>() / 3.0);
+            (0..3).map(|a| (c[a] - center[a]).powi(2)).sum::<f64>() <= r2
+        })
+        .copied()
+        .collect()
+}
+
+/// Split faces as the study says (on the mesh before placement; see [`study::FaceSplit`]).
+/// A split whose face is gone (remeshed differently) or that would take all or nothing of
+/// it is skipped.
+pub fn apply_splits(mesh: &mut Mesh, splits: &[study::FaceSplit]) {
+    for s in splits {
+        let part = split_part(mesh, &s.face, s.center, s.radius);
+        let Some(gi) = mesh.groups.iter().position(|g| g.name == s.face) else { continue };
+        if part.is_empty() || part.len() == mesh.groups[gi].faces.len() {
+            continue;
+        }
+        for k in &part {
+            mesh.groups[gi].faces.remove(k);
+        }
+        match mesh.groups.iter().position(|g| g.name == s.name) {
+            Some(t) => mesh.groups[t].faces.extend(part),
+            None => mesh.groups.push(sv_mesh::FaceGroup { name: s.name.clone(), faces: part.into_iter().collect() }),
+        }
+    }
 }
 
 /// The mesh as the geometry describes it, with face groups, before the placement.
@@ -156,7 +193,7 @@ pub fn load_geometry_merged(path: &Path, size: f64, merge_gap: f64) -> Result<Me
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
         "msh" => sv_mesh::msh::read(path).map_err(|e| anyhow::anyhow!("{e}")),
-        "step" | "stp" | "iges" | "igs" | "brep" | "stl" => {
+        "step" | "stp" | "iges" | "igs" | "brep" | "stl" | "3mf" => {
             // Same file, same size: reuse the mesh from the last import.
             let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
             if let Some(m) = mesh_cache::get(&bytes, size, merge_gap) {
@@ -168,7 +205,7 @@ pub fn load_geometry_merged(path: &Path, size: f64, merge_gap: f64) -> Result<Me
             Ok(m)
         }
         _ => {
-            bail!("unsupported geometry file type '.{ext}' (use .step, .iges, .brep, .stl or .msh)")
+            bail!("unsupported geometry file type '.{ext}' (use .step, .iges, .brep, .stl, .3mf or .msh)")
         }
     }
 }
@@ -795,6 +832,7 @@ pub fn run_static_inner(study: &Study, mesh: Mesh, delta_t: Option<Vec<f64>>) ->
     if study.mesh.order != 2 {
         bail!("only quadratic (order = 2) elements are supported for solving");
     }
+    sv_fem::monitor::stage("Preparing supports", None);
     let prepared = prepare(study, mesh)?;
     let mat = Isotropic::new(prepared.material.youngs, prepared.material.poisson);
     let opts = SolverOptions {
@@ -804,6 +842,11 @@ pub fn run_static_inner(study: &Study, mesh: Mesh, delta_t: Option<Vec<f64>>) ->
     };
     let device = resolve_device(&study.solver.device, 3 * prepared.mesh.nodes.len(), study.solver.method)?;
     let coords = prepared.mesh.nodes.clone();
+    sv_fem::monitor::device(&match &device {
+        Device::Cpu => format!("CPU · {} threads", rayon::current_num_threads()),
+        Device::Gpu(i, _) => sv_gpu::device_label(*i),
+        Device::Plugin(name, i) => format!("{name} · device {i}"),
+    });
     let mut device_error: Option<anyhow::Error> = None;
     let _ = mat;
     let mut process = process::build(&prepared.mesh, &prepared.material, study.process.as_ref())?;
@@ -910,11 +953,13 @@ pub fn resolve_device(spec: &str, dofs: usize, method: sv_fem::Method) -> Result
     let gpu_count = || sv_gpu::devices().len();
     match spec.as_str() {
         "cpu" => Ok(Device::Cpu),
-        "auto" => Ok(if method == sv_fem::Method::Amg && dofs >= GPU_AUTO_MIN_DOFS && gpu_count() > 0 {
-            Device::Gpu(0, mode)
-        } else {
-            Device::Cpu
-        }),
+        "auto" => {
+            // The first dedicated GPU (or Apple's), for models big enough to gain from it.
+            let pick = (method == sv_fem::Method::Amg && dofs >= GPU_AUTO_MIN_DOFS)
+                .then(|| sv_gpu::devices().into_iter().find(sv_gpu::worth_auto))
+                .flatten();
+            Ok(pick.map_or(Device::Cpu, |d| Device::Gpu(d.index, mode)))
+        }
         "gpu" => {
             if gpu_count() == 0 {
                 bail!("no GPU available (see `sv devices`)");

@@ -243,6 +243,21 @@ pub struct MeshSettings {
     /// apart (mm); 0 = keep them separate.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub merge_gap: f64,
+    /// Faces split into a part and the rest, for loads and supports on part of a face.
+    #[serde(default, rename = "split", skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<FaceSplit>,
+}
+
+/// Part of a face made a face of its own: the boundary faces of `face` within `radius`
+/// of `center` (in the part's own coordinates, before placement) become the face `name`;
+/// the rest keeps the face's name. Applied again after every remesh.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FaceSplit {
+    pub face: String,
+    pub name: String,
+    pub center: [f64; 3],
+    pub radius: f64,
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -251,7 +266,7 @@ fn is_zero(v: &f64) -> bool {
 
 impl Default for MeshSettings {
     fn default() -> Self {
-        Self { size: 0.0, order: 2, merge_gap: 0.0 }
+        Self { size: 0.0, order: 2, merge_gap: 0.0, splits: Vec::new() }
     }
 }
 

@@ -103,14 +103,24 @@ impl App {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.add_space(4.0);
             // Run: one menu for every way of solving, like a renderer's Render menu.
-            let running = self.busy() || self.ramp.running();
-            let label = if running { "Running…" } else { "Run  ▾" };
-            let run = theme::primary_button(ui, label, true).on_hover_text(format!(
-                "Check {} · Breaking test {}",
-                cmd("Return"),
-                shift_cmd("Return")
-            ));
-            egui::Popup::menu(&run).show(|ui| self.run_menu(ui, &ctx));
+            // While a solve or the breaking test runs, Run becomes Stop.
+            if self.ramp.running() || self.solving() {
+                if theme::primary_button(ui, "Stop", true).on_hover_text("Stop (Esc)").clicked() {
+                    if self.ramp.running() {
+                        self.ramp.stop();
+                    } else {
+                        self.stop_solve();
+                    }
+                }
+            } else {
+                let label = if self.busy() { "Meshing…" } else { "Run  ▾" };
+                let run = theme::primary_button(ui, label, true).on_hover_text(format!(
+                    "Check {} · Breaking test {}",
+                    cmd("Return"),
+                    shift_cmd("Return")
+                ));
+                egui::Popup::menu(&run).show(|ui| self.run_menu(ui, &ctx));
+            }
             // Settings: a gear beside Run.
             let (g, resp) = ui.allocate_exact_size(Vec2::new(28.0, 26.0), Sense::click());
             if resp.hovered() {
@@ -339,6 +349,11 @@ impl App {
             if item(ui, true, "Stop breaking test", "Esc") {
                 self.ramp.stop();
             }
+        } else if self.solving() {
+            ui.separator();
+            if item(ui, true, "Stop", "Esc") {
+                self.stop_solve();
+            }
         }
     }
 
@@ -483,7 +498,11 @@ impl App {
             self.clip_on = !self.clip_on;
         }
         if plain(egui::Key::Escape) {
-            self.deselect();
+            if self.solving() {
+                self.stop_solve();
+            } else {
+                self.deselect();
+            }
         }
         if (plain(egui::Key::Backspace) || plain(egui::Key::Delete))
             && let Some(i) = self.selected.filter(|&i| self.item_exists(i))

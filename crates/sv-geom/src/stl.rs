@@ -42,9 +42,15 @@ pub fn read(path: &Path) -> Result<Surface> {
     if tris.is_empty() {
         bail!("{} has no triangles", path.display());
     }
+    Ok(weld(&tris))
+}
+
+/// Join loose triangles into a connected surface: corners within 1e-6 of the part size
+/// become one vertex, and triangles that collapse are dropped.
+pub fn weld(tris: &[[[f32; 3]; 3]]) -> Surface {
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
-    for t in &tris {
+    for t in tris {
         for v in t {
             for k in 0..3 {
                 lo[k] = lo[k].min(v[k]);
@@ -57,7 +63,7 @@ pub fn read(path: &Path) -> Result<Surface> {
     let mut map: HashMap<[i64; 3], u32> = HashMap::with_capacity(tris.len() * 2);
     let mut vertices = Vec::with_capacity(tris.len() / 2 + 3);
     let mut indices = Vec::with_capacity(tris.len() * 3);
-    for t in &tris {
+    for t in tris {
         let mut id = [0u32; 3];
         for (j, v) in t.iter().enumerate() {
             let key = v.map(|x| (x as f64 / q).round() as i64);
@@ -71,7 +77,7 @@ pub fn read(path: &Path) -> Result<Surface> {
             indices.extend_from_slice(&id);
         }
     }
-    Ok(Surface { vertices, indices })
+    Surface { vertices, indices }
 }
 
 fn is_binary(data: &[u8]) -> bool {

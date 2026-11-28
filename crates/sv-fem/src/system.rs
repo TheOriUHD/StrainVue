@@ -23,6 +23,11 @@ pub trait Accelerator {
     fn apply(&mut self, r: &[f64], z: &mut [f64]) -> bool;
     /// Where it runs, e.g. "GPU · Apple M4 Pro (Metal)".
     fn name(&self) -> String;
+    /// Run the whole solve of k u = rhs (`u` the initial guess) on the device, if it can;
+    /// `None` leaves it to CG on the CPU with [`Accelerator::apply`].
+    fn solve(&mut self, _k: &Csr, _rhs: &[f64], _u: &mut [f64], _opt: &PcgOptions) -> Option<SolveStats> {
+        None
+    }
 }
 
 struct Accelerated<'a> {
@@ -153,6 +158,9 @@ impl<'a> StaticSystem<'a> {
         if self.accel_ready
             && let Some(a) = self.accel.as_mut()
         {
+            if let Some(st) = a.solve(&k, &rhs, u, opt) {
+                return st;
+            }
             let start = u.to_vec();
             let mut m = Accelerated { accel: a.as_mut(), failed: false };
             let mut st = pcg_flexible(&k, &rhs, u, &mut m, opt);

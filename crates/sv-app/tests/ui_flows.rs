@@ -722,3 +722,46 @@ fn buckling_result_explains_itself() {
     assert!(h.query_by_label_contains("Buckles at").is_some(), "{:?}", h.state().error());
     shot(&mut h, "39_buckling");
 }
+
+/// Part of a face: pick a face, place the centre, split; the part is a face of its own
+/// that takes a load, and the rest keeps the face's name. Undo joins them again.
+#[test]
+fn part_of_a_face_takes_a_load() {
+    let mut h = app_with(&examples().join("bracket.step"));
+    click_label(&mut h, "Setup");
+    let (face, n) = h.state().largest_plain_face().expect("a plain face");
+    click_region(&mut h, &face);
+    click_label(&mut h, "Use part of it…");
+    click_region(&mut h, &face);
+    shot(&mut h, "split_preview");
+    click_label(&mut h, "Split face");
+    let part = format!("{face}~1");
+    assert_eq!(h.state().study().mesh.splits.len(), 1);
+    assert_eq!(h.state().selected_faces(), vec![part.clone()]);
+    let (a, b) = (h.state().group_size(&part), h.state().group_size(&face));
+    assert!(a > 0 && b > 0 && a + b == n, "split {a} + {b} of {n}");
+    click_label(&mut h, "Weight");
+    let on = h.state().study().loads.first().and_then(|l| l.selector().cloned());
+    assert!(matches!(on, Some(sv_core::study::Selector::Groups(v)) if v == vec![part.clone()]));
+    shot(&mut h, "split_load");
+}
+
+/// A running solve shows its progress and can be stopped at once.
+#[test]
+fn a_solve_can_be_stopped() {
+    let mut h = app_with(&examples().join("bracket.svs.toml"));
+    run(&mut h, "Check");
+    // Stop while it runs (if it is not done already); the app is free at once.
+    for _ in 0..20 {
+        if h.state().idle() {
+            break;
+        }
+        if h.get_all_by_label("Stop").next().is_some() {
+            click_label(&mut h, "Stop");
+            assert!(h.state().idle(), "stopped at once");
+            assert_eq!(h.state().status(), "Solve stopped");
+            return;
+        }
+        h.step();
+    }
+}

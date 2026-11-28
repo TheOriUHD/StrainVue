@@ -92,7 +92,10 @@ fn worker(rx: Receiver<PathBuf>, tx: Sender<(PathBuf, Info, Option<Mesh>)>, ctx:
             Ok(p) => {
                 let info = describe(&path, &p.study);
                 let mesh = match p.mesh {
-                    Some(m) => Some(sv_core::place_mesh(m, &p.study.placement)),
+                    Some(mut m) => {
+                        sv_core::apply_splits(&mut m, &p.study.mesh.splits);
+                        Some(sv_core::place_mesh(m, &p.study.placement))
+                    }
                     None => sv_core::build_mesh(&p.study, &p.base).ok(),
                 };
                 (info, mesh)
@@ -460,7 +463,7 @@ impl App {
             .find(|p| p.file_name().is_some_and(|n| n == "bracket-loadtest.svs.toml"));
         let actions: [(&str, &str, u8); 4] = [
             ("New project", "Start empty", 0),
-            ("Import part…", "STEP, IGES, STL", 1),
+            ("Import part…", "STEP, IGES, STL, 3MF", 1),
             ("Open project…", ".strainvue files", 2),
             ("Try an example", "Bracket breaking test", 3),
         ];

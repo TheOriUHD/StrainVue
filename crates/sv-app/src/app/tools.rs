@@ -182,6 +182,7 @@ impl App {
         if was != tool {
             self.picking = false;
             self.face_sel.clear();
+            self.split_draft = None;
         }
         let has_results = self.results.is_some() || self.modal.is_some() || self.thermal.is_some();
         match tool {
@@ -726,10 +727,21 @@ impl App {
             "One solve with the current loads: stresses, deflection and the share of the strength used.",
         );
         if self.busy() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new("Solving…").color(TEXT));
-            });
+            match &self.job_monitor {
+                Some((m, t0)) => {
+                    let (m, t0) = (m.clone(), *t0);
+                    super::breaking::progress_view(ui, &m, t0);
+                    if ui.button("Stop").clicked() {
+                        self.stop_solve();
+                    }
+                }
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Meshing…").color(TEXT));
+                    });
+                }
+            }
             return;
         }
         if self.stale && has {

@@ -12,6 +12,7 @@ use std::process::Command;
 mod child;
 pub mod rebuild;
 pub mod stl;
+pub mod threemf;
 use sv_mesh::Mesh;
 
 #[derive(Clone, Debug)]
@@ -213,7 +214,7 @@ pub fn mesh_file(input: &Path, opt: &MeshOptions) -> Result<Mesh> {
     let input = input.canonicalize()?;
     let work = std::env::temp_dir().join(format!("strainvue-geom-{}-{}", std::process::id(), unique()));
     std::fs::create_dir_all(&work)?;
-    let is_stl = input.extension().is_some_and(|e| e.eq_ignore_ascii_case("stl"));
+    let is_stl = input.extension().is_some_and(|e| e.eq_ignore_ascii_case("stl") || e.eq_ignore_ascii_case("3mf"));
     let r = if is_stl {
         mesh_stl(&gmsh, &input, opt, &work)
     } else if opt.merge_gap > 0.0 && is_cad(&input) {
@@ -349,13 +350,14 @@ const STL_TRIANGLES: usize = 60_000;
 /// a 200 mm part).
 const STL_TOLERANCE: f32 = 5e-4;
 
-/// An STL part: thin the surface if it is far finer than needed, then fill the volume
+/// An STL or 3MF part (both are triangle surfaces): thin the surface if it is far finer than needed, then fill the volume
 /// straight from it (no re-meshing of the surface, which is slow and fails on the long
 /// thin triangles STL exports are made of). Re-meshing the surface is the fallback.
 fn mesh_stl(gmsh: &Path, input: &Path, opt: &MeshOptions, work: &Path) -> Result<Mesh> {
     let t = std::time::Instant::now();
     let debug = std::env::var_os("STRAINVUE_DEBUG").is_some();
-    let full = stl::read(input)?;
+    let is_3mf = input.extension().is_some_and(|e| e.eq_ignore_ascii_case("3mf"));
+    let full = if is_3mf { threemf::read(input)? } else { stl::read(input)? };
     let thin = stl::simplify(&full, STL_TRIANGLES, STL_TOLERANCE);
     let surface = work.join("surface.stl");
     stl::write(&surface, &thin)?;

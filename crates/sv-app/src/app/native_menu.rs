@@ -135,7 +135,7 @@ impl NativeMenu {
         let _ = analysis.append_items(&[
             &item("check", "Check", "CmdOrCtrl+Enter"),
             &item("break", "Breaking Test", "CmdOrCtrl+Shift+Enter"),
-            &item("stop", "Stop Breaking Test", ""),
+            &item("stop", "Stop", ""),
         ]);
 
         let window = Submenu::new("Window", true);
@@ -216,7 +216,7 @@ impl App {
             ("fit", model),
             ("check", check_ready),
             ("break", check_ready && stat),
-            ("stop", self.ramp.running()),
+            ("stop", self.ramp.running() || self.solving()),
         ] {
             nm.set(id, on, false);
         }
@@ -313,7 +313,13 @@ impl App {
                 self.set_tool(Tool::Check, ctx);
             }
             "break" => self.start_breaking_test(ctx),
-            "stop" => self.ramp.stop(),
+            "stop" => {
+                if self.ramp.running() {
+                    self.ramp.stop();
+                } else {
+                    self.stop_solve();
+                }
+            }
             _ => {}
         }
         // Check items toggle themselves in AppKit; the next tick sets them to the truth.

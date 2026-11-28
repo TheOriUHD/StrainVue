@@ -117,7 +117,7 @@ analysis = "static"          # static | modal | buckling | thermal
 
 [geometry]
 type = "file"                # or "box" / "tube" for generated shapes
-path = "bracket.step"        # STEP, IGES, BREP, STL or Gmsh .msh
+path = "bracket.step"        # STEP, IGES, BREP, STL, 3MF or Gmsh .msh
 
 [mesh]
 size = 1.5                   # max element size in mm (0 = automatic)
@@ -196,7 +196,7 @@ The UI is covered by end-to-end tests that click through the real app (`cargo te
 |---|---|
 | `sv-mesh` | Mesh types, generators, TET10, Gmsh MSH reader, surface regions |
 | `sv-fem` | Elements, parallel assembly, materials, boundary conditions, PCG, SA-AMG, error estimate, modal analysis |
-| `sv-geom` | Drives Gmsh as a separate process (CAD/STL to TET10) |
+| `sv-geom` | Drives Gmsh as a separate process (CAD/STL/3MF to TET10) |
 | `sv-gpu` | Portable wgpu compute backend |
 | `sv-plugin` | Runtime loader for native backends (C ABI) |
 | `sv-core` | Studies, selectors, materials, processes, load test, projects |

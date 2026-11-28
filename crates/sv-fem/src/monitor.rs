@@ -106,6 +106,19 @@ pub fn device(name: &str) {
     });
 }
 
+/// For solvers outside this crate (the GPU): records the residual like [`iteration`],
+/// counts `done` more iterations, and returns true to stop.
+pub fn report(rel: f64, tol: f64, done: usize) -> bool {
+    CURRENT.with(|c| {
+        let c = c.borrow();
+        let Some(m) = c.as_ref() else { return false };
+        let f = if rel > 0.0 && tol > 0.0 && tol < 1.0 { (rel.ln() / tol.ln()).clamp(0.0, 1.0) } else { 1.0 };
+        m.solve.store(f.to_bits(), Ordering::Relaxed);
+        m.iterations.fetch_add(done, Ordering::Relaxed);
+        m.is_cancelled()
+    })
+}
+
 /// Called by the iterative solvers each iteration: records how far the residual has
 /// come (on a log scale, from 1 down to the tolerance) and returns true to stop.
 pub(crate) fn iteration(rel: f64, tol: f64) -> bool {

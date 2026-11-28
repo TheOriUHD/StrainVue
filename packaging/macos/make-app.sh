@@ -73,7 +73,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <dict>
       <key>CFBundleTypeName</key><string>CAD part</string>
       <key>CFBundleTypeRole</key><string>Viewer</string>
-      <key>CFBundleTypeExtensions</key><array><string>step</string><string>stp</string><string>stl</string><string>iges</string><string>igs</string><string>brep</string><string>msh</string><string>toml</string></array>
+      <key>CFBundleTypeExtensions</key><array><string>step</string><string>stp</string><string>stl</string><string>3mf</string><string>iges</string><string>igs</string><string>brep</string><string>msh</string><string>toml</string></array>
     </dict>
   </array>
 </dict>

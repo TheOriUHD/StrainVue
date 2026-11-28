@@ -578,6 +578,7 @@ impl App {
                         self.lay_flat_click(&region);
                     }
                 }
+                Some((region, node)) if setup && self.split_draft.is_some() => self.split_click(&region, node),
                 Some((region, _)) if setup => self.setup_click(region, pos, shift),
                 Some((region, node)) => {
                     let p = self.model.as_ref().map(|m| m.mesh.nodes[node]).unwrap_or_default();
@@ -761,6 +762,13 @@ impl App {
             None => "Face".to_string(),
         };
         let text = match self.tool {
+            _ if self.split_draft.is_some() => {
+                if self.split_draft.as_ref().is_some_and(|d| &d.face == region) {
+                    "Centre here".to_string()
+                } else {
+                    what
+                }
+            }
             Tool::Place | Tool::Material | Tool::Measure => what,
             _ => {
                 let groups = hole.map_or_else(|| vec![region.clone()], |h| h.groups.clone());
@@ -1316,9 +1324,12 @@ impl eframe::App for App {
         }
     }
 
-    /// A normal exit: nothing to recover next time.
+    /// A normal exit: nothing to recover next time. Then end the process at once: a solve,
+    /// a mesher or a GPU job still running must not hold the closing window up (the
+    /// operating system frees everything; Gmsh is tied to StrainVue and ends with it).
     fn on_exit(&mut self) {
         self.autosave_clear();
+        std::process::exit(0);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

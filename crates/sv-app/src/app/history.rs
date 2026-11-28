@@ -99,13 +99,14 @@ impl App {
         }
         self.picking = false;
         self.face_sel.clear();
+        self.split_draft = None;
         self.dirty = true;
         let remesh = serde_json::to_string(&old.geometry).ok() != serde_json::to_string(&self.study.geometry).ok()
             || old.mesh.size != self.study.mesh.size
             || old.mesh.merge_gap != self.study.mesh.merge_gap;
         if remesh {
             self.rebuild_model(ctx);
-        } else if old.placement != self.study.placement {
+        } else if old.placement != self.study.placement || old.mesh.splits != self.study.mesh.splits {
             self.apply_placement();
         } else {
             self.on_study_changed();

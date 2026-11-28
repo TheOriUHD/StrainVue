@@ -613,80 +613,79 @@ impl App {
         if !self.ramp.running() || self.ramp.cancel.load(Ordering::Relaxed) {
             return;
         }
-        let ctx = ui.ctx().clone();
-        let waited = t0.elapsed().as_secs_f32();
-        if waited < 0.3 {
-            ctx.request_repaint_after(std::time::Duration::from_millis(300));
-            return;
-        }
-        let p = m.progress();
-        let stage = if p.stage.is_empty() { "Starting".to_string() } else { p.stage.clone() };
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&stage).size(12.0).color(TEXT));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Overall when the job knows it, else how far the solve running now is.
-                let right = match p.overall {
-                    Some(f) => format!("{:.0} %", 100.0 * f),
-                    None if p.solve > 0.0 => format!("{:.0} %  ·  {waited:.0} s", 100.0 * p.solve),
-                    None => format!("{waited:.0} s"),
-                };
-                ui.label(RichText::new(right).monospace().size(12.0).color(TEXT_DIM));
-            });
-        });
-        let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
-        let painter = ui.painter();
-        painter.rect_filled(bar, CornerRadius::same(2), theme::BG_ACTIVE);
-        match p.overall {
-            Some(f) => {
-                // Within a step, the current solve's progress fills a little more.
-                let f = (f as f32).clamp(0.0, 1.0);
-                let w = (bar.width() * f).max(4.0);
-                painter.rect_filled(
-                    Rect::from_min_size(bar.min, Vec2::new(w, bar.height())),
-                    CornerRadius::same(2),
-                    theme::ACCENT,
-                );
-            }
-            None => {
-                // Unknown length: the current solve's convergence, or a sweeping segment.
-                if p.solve > 0.0 {
-                    let w = bar.width() * (p.solve as f32).clamp(0.02, 1.0);
-                    painter.rect_filled(
-                        Rect::from_min_size(bar.min, Vec2::new(w, bar.height())),
-                        CornerRadius::same(2),
-                        theme::ACCENT,
-                    );
-                } else {
-                    let t = (ui.input(|i| i.time) * 0.8).fract() as f32;
-                    let seg = bar.width() * 0.25;
-                    let x0 = bar.left() - seg + t * (bar.width() + seg);
-                    let r = Rect::from_min_max(
-                        Pos2::new(x0.max(bar.left()), bar.top()),
-                        Pos2::new((x0 + seg).min(bar.right()), bar.bottom()),
-                    );
-                    painter.rect_filled(r, CornerRadius::same(2), theme::ACCENT);
-                }
-            }
-        }
-        // What this stage is, and where it runs.
-        let what = match stage.as_str() {
-            "Preparing supports" => "Working out where and how the part is held.",
-            "Building the solver" => "Setting up the equations for every point of the mesh.",
-            "Solving the unloaded state" => "The part held, before any load (its own weight, tightened bolts).",
-            "Solving at your loads" => {
-                "Your loads at 1×. The live test starts from this answer, so the steps after it are quick."
-            }
-            "Raising the load" => "All loads rising together, live, until the part fails.",
-            "Checking for buckling" => "Whether it would bow sideways before it breaks.",
-            _ => "",
-        };
-        let device = if p.device.is_empty() { String::new() } else { format!("  ·  on {}", p.device) };
-        if !what.is_empty() || !device.is_empty() {
-            ui.label(RichText::new(format!("{what}{device}")).size(11.5).color(TEXT_FAINT));
-        }
-        ui.add_space(8.0);
-        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        progress_view(ui, m, t0);
     }
+}
+
+/// What a running job is doing, with a slim progress bar, what the stage means and where
+/// it runs. Hidden for the first moments so a quick job never flashes it.
+pub(super) fn progress_view(ui: &mut egui::Ui, m: &sv_fem::monitor::Monitor, t0: std::time::Instant) {
+    let ctx = ui.ctx().clone();
+    let waited = t0.elapsed().as_secs_f32();
+    if waited < 0.3 {
+        ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        return;
+    }
+    let p = m.progress();
+    let stage = if p.stage.is_empty() { "Starting".to_string() } else { p.stage.clone() };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(&stage).size(12.0).color(TEXT));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Overall when the job knows it, else how far the solve running now is.
+            let right = match p.overall {
+                Some(f) => format!("{:.0} %", 100.0 * f),
+                None if p.solve > 0.0 => format!("{:.0} %  ·  {waited:.0} s", 100.0 * p.solve),
+                None => format!("{waited:.0} s"),
+            };
+            ui.label(RichText::new(right).monospace().size(12.0).color(TEXT_DIM));
+        });
+    });
+    let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(bar, CornerRadius::same(2), theme::BG_ACTIVE);
+    let fill = match p.overall {
+        Some(f) => Some((f as f32).clamp(0.0, 1.0)),
+        None if p.solve > 0.0 => Some((p.solve as f32).clamp(0.02, 1.0)),
+        None => None,
+    };
+    match fill {
+        Some(f) => {
+            let w = (bar.width() * f).max(4.0);
+            painter.rect_filled(Rect::from_min_size(bar.min, Vec2::new(w, bar.height())), CornerRadius::same(2), theme::ACCENT);
+        }
+        None => {
+            // Unknown length: a sweeping segment.
+            let t = (ui.input(|i| i.time) * 0.8).fract() as f32;
+            let seg = bar.width() * 0.25;
+            let x0 = bar.left() - seg + t * (bar.width() + seg);
+            let r = Rect::from_min_max(
+                Pos2::new(x0.max(bar.left()), bar.top()),
+                Pos2::new((x0 + seg).min(bar.right()), bar.bottom()),
+            );
+            painter.rect_filled(r, CornerRadius::same(2), theme::ACCENT);
+        }
+    }
+    let what = match stage.as_str() {
+        "Preparing supports" => "Working out where and how the part is held.",
+        "Building the solver" => "Setting up the equations for every point of the mesh.",
+        "Assembling the equations" => "How stiff each element is, put together for the whole part.",
+        "Solving" => "Finding how the part deforms under the loads.",
+        "Working out stresses" => "Stresses and safety from the deformed shape.",
+        "Solving the unloaded state" => "The part held, before any load (its own weight, tightened bolts).",
+        "Solving at your loads" => {
+            "Your loads at 1×. The live test starts from this answer, so the steps after it are quick."
+        }
+        "Raising the load" => "All loads rising together, live, until the part fails.",
+        "Checking for buckling" => "Whether it would bow sideways before it breaks.",
+        _ => "",
+    };
+    let device = if p.device.is_empty() { String::new() } else { format!("  ·  on {}", p.device) };
+    let iters = if p.iterations > 0 { format!("  ·  {} iterations", p.iterations) } else { String::new() };
+    if !what.is_empty() || !device.is_empty() {
+        ui.label(RichText::new(format!("{what}{device}{iters}")).size(11.5).color(TEXT_FAINT));
+    }
+    ui.add_space(8.0);
+    ctx.request_repaint_after(std::time::Duration::from_millis(50));
 }
 
 pub(super) fn verdict(ui: &mut egui::Ui, color: Color32, word: &str, headline: &str, why: &str) {
