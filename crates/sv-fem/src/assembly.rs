@@ -124,14 +124,31 @@ pub struct Coloring {
 
 impl Coloring {
     pub fn build(mesh: &Mesh) -> Self {
-        let mut used = vec![0u128; mesh.nodes.len()];
+        // Colours used at each node, as a bit set of `words` 64-bit words per node. Most
+        // meshes need fewer than 64 colours; a node shared by very many elements (the
+        // centre of a fan of thin STL triangles) needs more, and the sets grow.
+        let n = mesh.nodes.len();
+        let mut words = 1usize;
+        let mut used = vec![0u64; n];
         let mut colors: Vec<Vec<u32>> = Vec::new();
         for (e, t) in mesh.tets.iter().enumerate() {
-            let taken = t.iter().fold(0u128, |m, &n| m | used[n as usize]);
-            let c = (!taken).trailing_zeros() as usize;
-            assert!(c < 128, "element colouring needs more than 128 colours");
-            for &n in t {
-                used[n as usize] |= 1u128 << c;
+            let c = (0..words)
+                .find_map(|w| {
+                    let taken = t.iter().fold(0u64, |m, &v| m | used[v as usize * words + w]);
+                    (taken != u64::MAX).then(|| 64 * w + (!taken).trailing_zeros() as usize)
+                })
+                .unwrap_or(64 * words);
+            if c >= 64 * words {
+                let grown = words + 1;
+                let mut next = vec![0u64; n * grown];
+                for v in 0..n {
+                    next[v * grown..v * grown + words].copy_from_slice(&used[v * words..(v + 1) * words]);
+                }
+                used = next;
+                words = grown;
+            }
+            for &v in t {
+                used[v as usize * words + c / 64] |= 1u64 << (c % 64);
             }
             if colors.len() <= c {
                 colors.resize_with(c + 1, Vec::new);
@@ -206,3 +223,35 @@ impl std::fmt::Display for AssemblyError {
 }
 
 impl std::error::Error for AssemblyError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A node shared by 300 elements (the centre of a fan of thin STL triangles) needs
+    /// more than 128 colours: the colouring grows, and no two elements of a colour share
+    /// a node.
+    #[test]
+    fn colouring_has_no_colour_limit() {
+        let fan = 300;
+        let mut nodes = vec![[0.0; 3]; 2];
+        let mut tets = Vec::new();
+        for i in 0..fan {
+            let base = nodes.len() as u32;
+            nodes.extend(std::iter::repeat_n([0.0; 3], 8));
+            tets.push([0, 1, base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7]);
+            let _ = i;
+        }
+        let mesh = Mesh { nodes, tets, groups: Vec::new() };
+        let c = Coloring::build(&mesh);
+        assert_eq!(c.colors.len(), fan);
+        for col in &c.colors {
+            let mut seen = std::collections::HashSet::new();
+            for &e in col {
+                for &n in &mesh.tets[e as usize] {
+                    assert!(seen.insert(n), "two elements of one colour share node {n}");
+                }
+            }
+        }
+    }
+}

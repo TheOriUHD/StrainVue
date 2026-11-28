@@ -417,7 +417,7 @@ impl App {
         );
         c.label(RichText::new("Import a part").size(18.0).family(theme::semibold()).color(Color32::WHITE));
         c.add_space(4.0);
-        c.label(RichText::new("Drop a STEP, IGES or STL file here.").color(TEXT_DIM));
+        c.label(RichText::new("Drop a STEP, IGES, STL or 3MF file here.").color(TEXT_DIM));
         c.add_space(14.0);
         if theme::primary_button(&mut c, "Import part…", true).clicked() {
             self.import_dialog(&ctx);

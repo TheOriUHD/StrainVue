@@ -46,6 +46,22 @@ struct Model {
     holes: Vec<sv_core::bolts::FoundHole>,
 }
 
+/// Run a background job; a panic inside it becomes an error the app can show, instead
+/// of a thread that dies silently and a job that never ends.
+pub(crate) fn guarded<T>(f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(p) => {
+            let what = p
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown error".into());
+            Err(anyhow::anyhow!("internal error: {what}"))
+        }
+    }
+}
+
 enum JobResult {
     Model(anyhow::Result<Mesh>, f64),
     Solved(anyhow::Result<Box<RunOutput>>, f64),
@@ -482,7 +498,7 @@ impl App {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let t = std::time::Instant::now();
-            let r = sv_core::build_unplaced_mesh(&study, &base);
+            let r = guarded(|| sv_core::build_unplaced_mesh(&study, &base));
             let _ = tx.send(JobResult::Model(r, t.elapsed().as_secs_f64()));
             ctx.request_repaint();
         });
@@ -509,7 +525,7 @@ impl App {
             std::thread::spawn(move || {
                 sv_fem::monitor::install(Some(monitor));
                 let t = std::time::Instant::now();
-                let r = sv_core::analyses::run_thermal_with_mesh(&study, mesh).map(Box::new);
+                let r = guarded(|| sv_core::analyses::run_thermal_with_mesh(&study, mesh).map(Box::new));
                 let _ = tx.send(JobResult::Thermal(r, t.elapsed().as_secs_f64()));
                 ctx.request_repaint();
             });
@@ -521,7 +537,7 @@ impl App {
             std::thread::spawn(move || {
                 sv_fem::monitor::install(Some(monitor));
                 let t = std::time::Instant::now();
-                let r = sv_core::analyses::run_buckling_with_mesh(&study, mesh).map(Box::new);
+                let r = guarded(|| sv_core::analyses::run_buckling_with_mesh(&study, mesh).map(Box::new));
                 let _ = tx.send(JobResult::Buckling(r, t.elapsed().as_secs_f64()));
                 ctx.request_repaint();
             });
@@ -533,7 +549,7 @@ impl App {
             std::thread::spawn(move || {
                 sv_fem::monitor::install(Some(monitor));
                 let t = std::time::Instant::now();
-                let r = sv_core::run_modal_with_mesh(&study, mesh).map(Box::new);
+                let r = guarded(|| sv_core::run_modal_with_mesh(&study, mesh).map(Box::new));
                 let _ = tx.send(JobResult::Modal(r, t.elapsed().as_secs_f64()));
                 ctx.request_repaint();
             });
@@ -544,7 +560,7 @@ impl App {
         std::thread::spawn(move || {
             sv_fem::monitor::install(Some(monitor));
             let t = std::time::Instant::now();
-            let r = sv_core::run_static_with_mesh(&study, mesh).map(Box::new);
+            let r = guarded(|| sv_core::run_static_with_mesh(&study, mesh).map(Box::new));
             let _ = tx.send(JobResult::Solved(r, t.elapsed().as_secs_f64()));
             ctx.request_repaint();
         });
@@ -569,7 +585,18 @@ impl App {
 
     fn poll_job(&mut self) {
         let Some((rx, _)) = &self.job else { return };
-        let Ok(result) = rx.try_recv() else { return };
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                // The job's thread ended without an answer.
+                self.job = None;
+                self.job_monitor = None;
+                self.error = Some("The job stopped without a result (internal error).".into());
+                self.status = "Failed".into();
+                return;
+            }
+        };
         self.job = None;
         self.job_monitor = None;
         match result {

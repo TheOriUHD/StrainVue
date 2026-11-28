@@ -144,8 +144,18 @@ impl App {
     pub(super) fn ramp_poll(&mut self) {
         let Some(rx) = &self.ramp.job else { return };
         let mut msgs = Vec::new();
-        while let Ok(m) = rx.try_recv() {
-            msgs.push(m);
+        loop {
+            match rx.try_recv() {
+                Ok(m) => msgs.push(m),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // The engine dropped the test without a final answer (it failed inside).
+                    if !msgs.iter().any(|m| matches!(m, RampMsg::Done(_) | RampMsg::Buckling(..))) {
+                        msgs.push(RampMsg::Done(Err("The breaking test stopped without a result (internal error).".into())));
+                    }
+                    break;
+                }
+            }
         }
         for m in msgs {
             match m {

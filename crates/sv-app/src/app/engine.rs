@@ -64,7 +64,11 @@ impl Default for Engine {
         let (tx, rx) = channel();
         std::thread::Builder::new()
             .name("strainvue-engine".into())
-            .spawn(move || worker(rx))
+            .spawn(move || {
+                // A panic inside a job drops that job (its test reports the failure) and
+                // the engine carries on with the next request.
+                while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(&rx))).is_err() {}
+            })
             .expect("start the solver thread");
         Self { tx, warming: None }
     }
@@ -131,11 +135,11 @@ fn fail(cmd: &Cmd, e: anyhow::Error) {
     }
 }
 
-fn worker(rx: Receiver<Cmd>) {
+fn worker(rx: &Receiver<Cmd>) {
     let mut pending: Option<Cmd> = None;
     loop {
         // Outer loop: one setup (mesh, supports, material) at a time.
-        let Some(cmd) = next(&rx, pending.take()) else { return };
+        let Some(cmd) = next(rx, pending.take()) else { return };
         if cmd.monitor().is_cancelled() {
             fail(&cmd, anyhow::anyhow!("stopped"));
             continue;
@@ -163,7 +167,7 @@ fn worker(rx: Receiver<Cmd>) {
             // Inner loop: requests on this setup (any loads).
             let cmd = match current.take() {
                 Some(c) => c,
-                None => match next(&rx, None) {
+                None => match next(rx, None) {
                     Some(c) => c,
                     None => return,
                 },
