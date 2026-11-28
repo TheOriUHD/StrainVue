@@ -298,8 +298,13 @@ impl App {
 
     fn thermal_section(&mut self, ui: &mut egui::Ui) {
         let Some((t, _)) = &self.thermal else { return };
-        ui.add_space(8.0);
-        ui.label(RichText::new("Temperature").family(theme::semibold()).size(12.5).color(Color32::WHITE));
+        breaking::verdict(
+            ui,
+            super::menu::analysis_color(Analysis::Thermal),
+            "HOTTEST POINT",
+            &format!("{:.1} °C", t.max_temperature.value),
+            "Once everything has warmed up and settled (steady state). Coolest point below; the colours show where the heat flows.",
+        );
         ui.label(
             RichText::new(format!("steady state · {} iterations · {:.2} s", t.iterations, t.solve_s))
                 .size(11.5)
@@ -338,10 +343,33 @@ impl App {
             return false;
         };
         let mut changed = false;
-        ui.add_space(8.0);
-        ui.label(RichText::new("Buckling").family(theme::semibold()).size(12.5).color(Color32::WHITE));
-        ui.label(RichText::new("Load multiple at which the part buckles").size(11.5).color(TEXT_DIM));
-        theme::section(ui, "Load factors");
+        let study = self.study.clone();
+        match factors.first() {
+            Some(&f) => {
+                let (word, color) = if f < 1.0 {
+                    ("BUCKLES UNDER THESE LOADS", DANGER)
+                } else if f < 3.0 {
+                    ("BUCKLES WITH LITTLE MARGIN", WARN)
+                } else {
+                    ("STAYS STRAIGHT", OK)
+                };
+                breaking::verdict(
+                    ui,
+                    color,
+                    word,
+                    &format!("Buckles at {}", breaking::fmt_factor(&study, f)),
+                    "Pushed hard enough, a slender part suddenly bows sideways, often long before the material itself breaks. This is the load at which that happens: aim for 3× your loads or more.",
+                );
+            }
+            None => breaking::verdict(
+                ui,
+                OK,
+                "NO BUCKLING",
+                "Nothing is pushed hard enough to buckle",
+                "Buckling needs compression: a load pushing along a slender part. These loads only bend or pull it.",
+            ),
+        }
+        theme::section(ui, "Ways it can buckle");
         if factors.is_empty() {
             ui.label(RichText::new("No buckling under these loads (nothing is compressed enough).").color(TEXT_DIM));
         }
@@ -357,7 +385,7 @@ impl App {
                 ui,
                 self.buckling_view == Some(i),
                 &format!("Mode {}", i + 1),
-                &format!("{f:.3} ×"),
+                &breaking::fmt_factor(&study, *f),
                 color,
             )
             .clicked()
@@ -377,9 +405,16 @@ impl App {
         let Some(run) = &self.modal else { return };
         let s = &run.summary;
         let mut pick = None;
-        ui.add_space(8.0);
-        ui.label(RichText::new("Vibration modes").family(theme::semibold()).size(12.5).color(Color32::WHITE));
-        ui.label(RichText::new(format!("{:.4} kg · {} DOF", s.total_mass_kg, s.mesh.dofs)).size(11.5).color(TEXT_DIM));
+        if let Some(f0) = s.frequencies_hz.first() {
+            breaking::verdict(
+                ui,
+                super::menu::analysis_color(Analysis::Modal),
+                "LOWEST NATURAL FREQUENCY",
+                &format!("{f0:.0} Hz  ·  {:.0} rpm", f0 * 60.0),
+                "Every part rings at certain frequencies. A motor, fan or pump running near one makes it shake hard and can crack it: keep running speeds well below the lowest. Click a mode to see how it moves.",
+            );
+        }
+        ui.label(RichText::new(format!("{:.1} g · {} DOF", 1000.0 * s.total_mass_kg, s.mesh.dofs)).size(11.5).color(TEXT_DIM));
         theme::section(ui, "Natural frequencies");
         for (i, f) in s.frequencies_hz.iter().enumerate() {
             if theme::list_row(
@@ -1357,6 +1392,8 @@ impl eframe::App for App {
         self.pending_dialog(&ctx);
         self.shortcuts_window(&ctx);
         self.about_window(&ctx);
+        self.settings_window(&ctx);
+        self.study_type_chooser(&ctx);
         self.recovery_dialog(&ctx);
         self.autosave_tick(&ctx);
         // Closing the window with unsaved changes asks first.

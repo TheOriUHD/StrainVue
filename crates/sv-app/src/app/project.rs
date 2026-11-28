@@ -117,6 +117,8 @@ impl App {
     pub(super) fn new_project(&mut self) {
         self.reset_session();
         self.study = empty_study();
+        self.study.mesh.size = self.settings.default_element_size;
+        self.choose_type = self.ask_type_on_new;
         self.project_path = None;
         self.project_name = "Untitled".into();
         self.model = None;

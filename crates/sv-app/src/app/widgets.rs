@@ -352,3 +352,19 @@ pub fn header_help(
     ui.add_space(4.0);
     out
 }
+
+/// A gear (settings) icon, drawn: no font has to have the glyph.
+pub fn gear(p: &egui::Painter, c: egui::Pos2, r: f32, color: egui::Color32) {
+    let teeth = 8;
+    let mut pts = Vec::with_capacity(teeth * 4);
+    for k in 0..teeth {
+        let a0 = std::f32::consts::TAU * k as f32 / teeth as f32;
+        let step = std::f32::consts::TAU / teeth as f32;
+        for (da, rr) in [(0.0, r * 0.78), (step * 0.18, r), (step * 0.5, r), (step * 0.68, r * 0.78)] {
+            let a = a0 + da;
+            pts.push(c + egui::vec2(a.cos(), a.sin()) * rr);
+        }
+    }
+    p.add(egui::Shape::closed_line(pts, egui::Stroke::new(1.5, color)));
+    p.circle_stroke(c, r * 0.34, egui::Stroke::new(1.5, color));
+}

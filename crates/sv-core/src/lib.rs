@@ -69,6 +69,31 @@ pub fn resolve_material(spec: &MaterialSpec) -> Result<ResolvedMaterial> {
     })
 }
 
+/// The study's material at its working temperature (`[environment]`): stiffness and
+/// strengths scaled by `materials::retention`.
+pub fn resolve_material_for(study: &Study) -> Result<ResolvedMaterial> {
+    let mut m = resolve_material(&study.material)?;
+    if let Some((_, r, _)) = environment_retention(study)
+        && r < 1.0
+    {
+        m.youngs *= r;
+        m.youngs_z = m.youngs_z.map(|v| v * r);
+        m.yield_strength = m.yield_strength.map(|v| v * r);
+        m.ultimate = m.ultimate.map(|v| v * r);
+        m.strength_z = m.strength_z.map(|v| v * r);
+    }
+    Ok(m)
+}
+
+/// For a study at a working temperature: (temperature, share of stiffness and strength
+/// left, the material's softening temperature). `None` at room temperature or for a
+/// custom material.
+pub fn environment_retention(study: &Study) -> Option<(f64, f64, Option<f64>)> {
+    let t = study.environment.temperature?;
+    let m = materials::find(study.material.name.as_deref()?)?;
+    Some((t, materials::retention(m, t), materials::softening_temperature(m)))
+}
+
 /// Feature angle used to split generated and STL meshes into selectable regions.
 pub const FEATURE_ANGLE_DEG: f64 = 30.0;
 
@@ -403,7 +428,7 @@ pub struct BoltInfo {
 }
 
 pub fn prepare(study: &Study, mesh: Mesh) -> Result<Prepared> {
-    let material = resolve_material(&study.material)?;
+    let material = resolve_material_for(study)?;
     let ndof = 3 * mesh.nodes.len();
     let boundary = mesh.boundary_faces();
     let mut dirichlet = Dirichlet::new(ndof);
@@ -739,7 +764,30 @@ pub fn run_static_with_mesh(study: &Study, mesh: Mesh) -> Result<RunOutput> {
     if study.study.analysis != study::Analysis::Static {
         bail!("analysis '{:?}' is not available in `run_static`", study.study.analysis);
     }
-    run_static_inner(study, mesh, None)
+    // Working away from the mounting temperature, optionally with the stress of expanding
+    // against the supports.
+    let env = &study.environment;
+    let delta = match env.temperature {
+        Some(t) if env.expansion_stress && (t - env.mounted_at).abs() > 0.05 => Some(vec![t - env.mounted_at; mesh.nodes.len()]),
+        _ => None,
+    };
+    let mut out = run_static_inner(study, mesh, delta)?;
+    if let Some((t, r, ts)) = environment_retention(study) {
+        if r < 0.999 {
+            out.summary.warnings.push(format!(
+                "at {t:.0} °C the material keeps about {:.0} % of its stiffness and strength (estimate)",
+                100.0 * r
+            ));
+        }
+        if let Some(ts) = ts
+            && t > ts
+        {
+            out.summary.warnings.push(format!(
+                "{t:.0} °C is above the material's softening temperature (about {ts:.0} °C): the part will creep and deform"
+            ));
+        }
+    }
+    Ok(out)
 }
 
 /// Linear static solve, optionally with a free thermal strain (temperature change per node).
@@ -833,9 +881,24 @@ pub enum Device {
     Plugin(String, u32),
 }
 
+static PREFERRED_DEVICE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// The device a study set to `auto` runs on (the app's Acceleration setting); `None` or
+/// `auto` keeps the automatic choice. A preferred device that is not available falls back
+/// to the automatic choice.
+pub fn set_preferred_device(spec: Option<String>) {
+    *PREFERRED_DEVICE.write().unwrap_or_else(|e| e.into_inner()) = spec.filter(|s| s.trim() != "auto");
+}
+
 /// Parse a device string: `cpu`, `auto`, `gpu`, `gpu:<i>`, `gpu-resident`, `gpu:<i>-resident`,
 /// or `plugin:<name>[:<i>]`.
 pub fn resolve_device(spec: &str, dofs: usize, method: sv_fem::Method) -> Result<Device> {
+    if spec.trim().eq_ignore_ascii_case("auto")
+        && let Some(p) = PREFERRED_DEVICE.read().unwrap_or_else(|e| e.into_inner()).clone()
+        && let Ok(d) = resolve_device(&p, dofs, method)
+    {
+        return Ok(d);
+    }
     let spec = spec.trim().to_ascii_lowercase();
     let (spec, mode) = match spec.strip_suffix("-resident") {
         Some(s) => (s.to_string(), sv_gpu::GpuMode::Resident),

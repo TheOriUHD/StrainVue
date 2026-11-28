@@ -6,6 +6,9 @@ use super::*;
 use crate::theme::{self, TEXT_DIM, TEXT_FAINT};
 use eframe::egui::RichText;
 
+/// The delete key as it is labelled on the keyboard.
+const DELETE_KEY: &str = if cfg!(target_os = "macos") { "⌫" } else { "Del" };
+
 /// "⌘S" on macOS, "Ctrl+S" elsewhere.
 fn cmd(key: &str) -> String {
     if cfg!(target_os = "macos") { format!("⌘{key}") } else { format!("Ctrl+{key}") }
@@ -43,36 +46,52 @@ pub(super) const VIEWS: [(&str, &str, f64, f64); 7] = [
 ];
 
 pub(super) const ANALYSES: [(Analysis, &str, &str); 4] = [
-    (Analysis::Static, "Stress", "Does it hold? Stresses, deflection, breaking test"),
-    (Analysis::Modal, "Vibration", "Natural frequencies and mode shapes"),
-    (Analysis::Buckling, "Buckling", "Load at which slender parts give way sideways"),
-    (Analysis::Thermal, "Thermal", "Heat flow and the stresses it causes"),
+    (Analysis::Static, "Stress", "Will it hold? Stresses, deflection and the breaking test: how much it carries before it fails."),
+    (
+        Analysis::Modal,
+        "Vibration",
+        "How does it vibrate? Its natural frequencies: the speeds at which a motor or a fan would make it shake hard.",
+    ),
+    (
+        Analysis::Buckling,
+        "Buckling",
+        "Will it buckle? The push at which a slender part suddenly bows sideways, often long before the material breaks.",
+    ),
+    (
+        Analysis::Thermal,
+        "Thermal",
+        "How hot does it get? Where heat flows, the temperatures it reaches, and the stress from expanding.",
+    ),
 ];
+
+/// Colour of each study type (badge, chooser).
+pub(super) fn analysis_color(a: Analysis) -> Color32 {
+    match a {
+        Analysis::Static => theme::ACCENT_HOVER,
+        Analysis::Modal => Color32::from_rgb(0x8E, 0x6B, 0xE0),
+        Analysis::Buckling => Color32::from_rgb(0xE0, 0xA6, 0x3B),
+        Analysis::Thermal => Color32::from_rgb(0xE5, 0x6A, 0x4F),
+    }
+}
 
 impl App {
     pub(super) fn top_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let bar = ui.max_rect();
-        // Centre: the analysis, which decides what the whole project computes.
+        // Centre: what kind of study this project is (set when it was created).
         {
-            let options: Vec<(Analysis, &str)> = ANALYSES.iter().map(|(a, l, _)| (*a, *l)).collect();
-            // The switch's width, as `theme::segmented` lays it out, to centre it exactly.
-            let w: f32 = options
-                .iter()
-                .map(|(_, t)| {
-                    ui.painter().layout_no_wrap((*t).to_owned(), egui::FontId::proportional(12.5), Color32::WHITE).size().x
-                        + 16.0
-                })
-                .sum();
-            let mut c = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(Rect::from_center_size(bar.center(), Vec2::new(w + 2.0, bar.height())))
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            );
-            let mut a = self.study.study.analysis;
-            if theme::segmented(&mut c, &mut a, &options) {
-                self.set_analysis(a);
-            }
+            let a = self.study.study.analysis;
+            let (_, label, hint) = ANALYSES.iter().find(|x| x.0 == a).copied().unwrap_or(ANALYSES[0]);
+            let text = format!("{label} study");
+            let g = ui.painter().layout_no_wrap(text, egui::FontId::proportional(12.5), Color32::WHITE);
+            let pill = Rect::from_center_size(bar.center(), g.size() + Vec2::new(30.0, 8.0));
+            let resp = ui.interact(pill, egui::Id::unique("study_type_badge"), Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(pill, egui::CornerRadius::same(12), theme::BG_FIELD);
+            p.rect_stroke(pill, egui::CornerRadius::same(12), Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
+            p.circle_filled(pill.left_center() + Vec2::new(12.0, 0.0), 3.5, analysis_color(a));
+            p.galley(pill.left_top() + Vec2::new(21.0, 4.0), g, Color32::WHITE);
+            resp.on_hover_text(format!("{hint}\nA project is one kind of study, chosen when it is created."));
         }
         let name = format!("{}{}", self.project_name, if self.dirty { " •" } else { "" });
         let tip = match &self.project_path {
@@ -92,6 +111,16 @@ impl App {
                 shift_cmd("Return")
             ));
             egui::Popup::menu(&run).show(|ui| self.run_menu(ui, &ctx));
+            // Settings: a gear beside Run.
+            let (g, resp) = ui.allocate_exact_size(Vec2::new(28.0, 26.0), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(g, egui::CornerRadius::same(4), theme::BG_HOVER);
+            }
+            widgets::gear(ui.painter(), g.center(), 7.5, if resp.hovered() { Color32::WHITE } else { TEXT_DIM });
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Settings"));
+            if resp.on_hover_text(format!("Settings ({})", cmd(","))).clicked() {
+                self.open_settings();
+            }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 // Logo: back to the home screen.
@@ -186,6 +215,10 @@ impl App {
             });
         });
         ui.separator();
+        if item(ui, true, "Settings…", &cmd(",")) {
+            self.open_settings();
+        }
+        ui.separator();
         if item(ui, true, "Close project", &cmd("W")) {
             self.request(project::Pending::Home, ctx);
         }
@@ -203,7 +236,7 @@ impl App {
         ui.separator();
         let sel = self.selected.filter(|&i| self.item_exists(i));
         let name = sel.map(|i| self.item_summary(i).0);
-        if item(ui, sel.is_some(), &format!("Delete {}", name.as_deref().unwrap_or("selection")), "⌫")
+        if item(ui, sel.is_some(), &format!("Delete {}", name.as_deref().unwrap_or("selection")), DELETE_KEY)
             && let Some(i) = sel
         {
             self.remove_item(i);
@@ -272,13 +305,6 @@ impl App {
 
     fn analysis_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.set_min_width(260.0);
-        for (a, label, hint) in ANALYSES {
-            if check(ui, self.study.study.analysis == a, label, "") {
-                self.set_analysis(a);
-            }
-            let _ = hint;
-        }
-        ui.separator();
         self.run_menu(ui, ctx);
     }
 
@@ -287,7 +313,7 @@ impl App {
         ui.set_min_width(280.0);
         let missing = self.missing_text();
         let can_solve = self.model.is_some() && !self.busy() && !self.ramp.running();
-        let check_ready = can_solve && (missing.is_none() || self.study.study.analysis == Analysis::Modal);
+        let check_ready = can_solve && missing.is_none();
         if item(ui, check_ready, "Check", &cmd("Return")) {
             self.solve(ctx);
             self.set_tool(Tool::Check, ctx);
@@ -323,12 +349,30 @@ impl App {
         }
         let held = !self.study.constraints.is_empty();
         let loaded = self.study.loads.iter().any(|l| !matches!(l, Load::Gravity { .. }));
-        match (held, loaded) {
-            (true, true) => None,
-            (false, false) => Some("Needs a support and a load".into()),
-            (false, true) => Some("Needs a support".into()),
-            (true, false) => Some("Needs a load".into()),
+        match self.study.study.analysis {
+            // A part rings whether or not it is held.
+            Analysis::Modal => None,
+            Analysis::Thermal => {
+                if self.study.thermal_bcs.is_empty() {
+                    Some("Needs a temperature or a heat source: click a face".into())
+                } else if self.study.thermal.stress && !held {
+                    Some("Needs a support for the thermal stress (or turn it off)".into())
+                } else {
+                    None
+                }
+            }
+            Analysis::Static | Analysis::Buckling => match (held, loaded) {
+                (true, true) => None,
+                (false, false) => Some("Needs a support and a load".into()),
+                (false, true) => Some("Needs a support".into()),
+                (true, false) => Some("Needs a load".into()),
+            },
         }
+    }
+
+    /// Everything the Check needs is there.
+    pub(super) fn can_check(&self) -> bool {
+        self.model.is_some() && self.missing_text().is_none()
     }
 
     fn help_menu(&mut self, ui: &mut egui::Ui) {
@@ -343,7 +387,8 @@ impl App {
     }
 
     /// Switch the analysis: results of the old one no longer apply.
-    pub(super) fn set_analysis(&mut self, a: Analysis) {
+    #[doc(hidden)]
+    pub fn set_analysis(&mut self, a: Analysis) {
         if self.study.study.analysis != a {
             self.study.study.analysis = a;
             self.dirty = true;
@@ -391,6 +436,9 @@ impl App {
             {
                 self.start_breaking_test(ctx);
             }
+        }
+        if cmd_key(egui::Key::Comma) {
+            self.open_settings();
         }
         if cmd_key(egui::Key::O) {
             self.request(project::Pending::Open(None), ctx);
@@ -545,7 +593,7 @@ impl App {
                             (cmd("Z"), "Undo"),
                             (shift_cmd("Z"), "Redo"),
                             ("Esc".into(), "Deselect"),
-                            ("⌫".into(), "Delete the selected support or load"),
+                            (DELETE_KEY.into(), "Delete the selected support or load"),
                         ],
                     ),
                 ];

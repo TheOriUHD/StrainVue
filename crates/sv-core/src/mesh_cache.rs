@@ -88,3 +88,17 @@ fn evict(d: &std::path::Path) {
         }
     }
 }
+
+/// Space the cache takes: (bytes, entries).
+pub fn usage() -> (u64, usize) {
+    let Some(d) = dir() else { return (0, 0) };
+    let Ok(rd) = std::fs::read_dir(d) else { return (0, 0) };
+    rd.filter_map(|e| e.ok()?.metadata().ok()).filter(|m| m.is_file()).fold((0, 0), |(b, n), m| (b + m.len(), n + 1))
+}
+
+/// Delete every cached mesh. Returns how many were removed.
+pub fn clear() -> usize {
+    let Some(d) = dir() else { return 0 };
+    let Ok(rd) = std::fs::read_dir(d) else { return 0 };
+    rd.filter_map(|e| e.ok()).filter(|e| std::fs::remove_file(e.path()).is_ok()).count()
+}

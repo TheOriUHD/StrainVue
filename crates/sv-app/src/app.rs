@@ -12,7 +12,9 @@ mod menu;
 #[cfg(target_os = "macos")]
 mod native_menu;
 mod project;
+mod settings_window;
 mod setup;
+mod study_type;
 pub mod splash;
 mod tools;
 mod ui;
@@ -158,6 +160,12 @@ pub struct App {
     hardware: sv_render::HardwareMode,
     /// Help → Keyboard shortcuts is open.
     show_shortcuts: bool,
+    /// A new project asks what kind of study it is (`ask_type_on_new`: the desktop app).
+    choose_type: bool,
+    ask_type_on_new: bool,
+    /// The user's settings (defaults in tests) and the Settings window.
+    settings: crate::settings::Settings,
+    settings_ui: settings_window::SettingsUi,
     /// Home screen state: which view, the example and recent-file previews.
     home: home::Home,
     /// The macOS menu bar, when the app runs as the desktop app.
@@ -381,6 +389,10 @@ impl App {
             show_grid: true,
             hardware: sv_render::HardwareMode::Solid,
             show_shortcuts: false,
+            choose_type: false,
+            ask_type_on_new: false,
+            settings: Default::default(),
+            settings_ui: Default::default(),
             home: home::Home::default(),
             #[cfg(target_os = "macos")]
             native_menu: None,
@@ -417,8 +429,6 @@ impl App {
     /// Show the start-up splash (the desktop app; tests start without it).
     pub fn with_splash(mut self, cc: &eframe::CreationContext<'_>) -> App {
         self.splash = Some(splash::Splash::new(&cc.egui_ctx, &self.render_state));
-        // The desktop app (not tests) autosaves and offers to restore work a crash left behind.
-        self.enable_autosave(None);
         self
     }
 

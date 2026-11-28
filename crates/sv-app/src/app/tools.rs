@@ -198,7 +198,7 @@ impl App {
                         self.set_display(Display::Setup);
                     }
                     let ready =
-                        self.ready_to_test() || (self.model.is_some() && self.study.study.analysis == Analysis::Modal);
+                        self.can_check();
                     if ready && !self.busy() {
                         self.solve(ctx);
                     }
@@ -300,11 +300,20 @@ impl App {
 
     /// What is still missing before a load test can run.
     pub(super) fn missing(&self, ui: &mut egui::Ui) {
-        for (done, text) in [
-            (self.model.is_some(), "Part"),
-            (!self.study.constraints.is_empty(), "Support"),
-            (self.study.loads.iter().any(|l| !matches!(l, Load::Gravity { .. })), "Load"),
-        ] {
+        let held = !self.study.constraints.is_empty();
+        let loaded = self.study.loads.iter().any(|l| !matches!(l, Load::Gravity { .. }));
+        let mut items = vec![(self.model.is_some(), "Part")];
+        match self.study.study.analysis {
+            Analysis::Static | Analysis::Buckling => items.extend([(held, "Support"), (loaded, "Load")]),
+            Analysis::Modal => {}
+            Analysis::Thermal => {
+                items.push((!self.study.thermal_bcs.is_empty(), "Temperature or heat source"));
+                if self.study.thermal.stress {
+                    items.push((held, "Support (for the thermal stress)"));
+                }
+            }
+        }
+        for (done, text) in items {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(if done { "✓" } else { "○" }).color(if done { OK } else { WARN }));
                 ui.label(RichText::new(text).color(if done { TEXT_DIM } else { Color32::WHITE }));
@@ -403,8 +412,7 @@ impl App {
             Tool::Material => ("Next: Material", self.model.is_some()),
             Tool::Setup => ("Next: Setup", self.model.is_some()),
             Tool::Check => {
-                let modal = self.study.study.analysis == Analysis::Modal;
-                ("Next: Check", (self.ready_to_test() || (modal && self.model.is_some())) && !self.busy())
+                ("Next: Check", self.can_check() && !self.busy())
             }
             _ => return,
         };
@@ -728,12 +736,9 @@ impl App {
             ui.label(RichText::new("Out of date").color(WARN));
             ui.add_space(4.0);
         }
-        let modal = self.study.study.analysis == Analysis::Modal && self.model.is_some();
-        if !modal {
-            self.missing(ui);
-        }
+        self.missing(ui);
         ui.add_space(8.0);
-        let ready = (self.ready_to_test() || modal) && !self.busy();
+        let ready = self.can_check() && !self.busy();
         if theme::primary_button(ui, "Run check", ready).clicked() {
             self.solve(&ctx);
         }

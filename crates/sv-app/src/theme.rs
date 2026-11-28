@@ -93,6 +93,21 @@ fn install_fonts(ctx: &egui::Context) {
             }
         }
     }
+    // Symbols the UI font lacks (▾ ▸ ✓ ● ⚠ ⌘ ⇧ ⌫ on Windows' Segoe UI): the platform's
+    // symbol font right after it, before egui's own fallbacks.
+    let symbols = [
+        "C:\\Windows\\Fonts\\seguisym.ttf",
+        "/System/Library/Fonts/Apple Symbols.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ];
+    if let Some(bytes) = symbols.iter().find_map(|p| std::fs::read(p).ok()) {
+        fonts.font_data.insert("symbols".into(), Arc::new(FontData::from_owned(bytes)));
+        for fam in [FontFamily::Proportional, FontFamily::Name(SEMIBOLD.into()), FontFamily::Monospace] {
+            let list = fonts.families.entry(fam).or_default();
+            let at = list.iter().position(|f| f == "ui" || f == "ui-semibold" || f == "mono").map_or(0, |i| i + 1);
+            list.insert(at.min(list.len()), "symbols".into());
+        }
+    }
     // Without the system font, "semibold" falls back to the regular face.
     fonts
         .families

@@ -246,8 +246,10 @@ fn advanced_print_force_and_vibration() {
     assert!(h.state().result_warnings().iter().all(|w| !w.contains("held face")));
     shot(&mut h, "12_advanced_results");
     // Vibration modes.
-    // The analysis switch in the top bar.
-    click_label(&mut h, "Vibration");
+    // The same part as a vibration study (a new project picks its type once; this sets it
+    // directly).
+    h.state_mut().set_analysis(sv_core::study::Analysis::Modal);
+    h.step();
     assert_eq!(h.state().study().study.analysis, sv_core::study::Analysis::Modal);
     click_label(&mut h, "Check");
     settle(&mut h);
@@ -624,8 +626,9 @@ fn measure_picks_holes_and_faces() {
     let holes = h.state().holes();
     let (wall, _, d) = holes.iter().find(|x| x.1[0].abs() > 0.9).expect("wall hole along x").clone();
     click_region(&mut h, &wall[0]);
+    // The hole's wall, or (a click near its rim) its circular edge: both are Ø8.
     let s = h.state().measure_summary();
-    assert_eq!(s.first().map(String::as_str), Some(format!("Hole Ø{d:.2}").as_str()), "{s:?}");
+    assert!(s.first().is_some_and(|n| n.ends_with(&format!("Ø{d:.2}"))), "{s:?}");
     assert!(s.iter().any(|r| r == &format!("Diameter: {d:.2} mm")), "{s:?}");
     shot(&mut h, "30_measure_hole");
     // The top of the base: the distance from the wall hole's centre down to it.
@@ -639,6 +642,83 @@ fn measure_picks_holes_and_faces() {
     // Clicking a pick again drops it.
     click_region(&mut h, &base_top);
     let s = h.state().measure_summary();
-    assert_eq!(s.first().map(String::as_str), Some(format!("Hole Ø{d:.2}").as_str()), "{s:?}");
+    assert!(s.first().is_some_and(|n| n.ends_with(&format!("Ø{d:.2}"))), "{s:?}");
     assert!(s.iter().all(|r| !r.starts_with("Centre to face")), "{s:?}");
+}
+
+/// Settings: from the home screen and the top bar; three tabs; Acceleration lists what the
+/// machine has.
+#[test]
+fn settings_window_opens_with_its_tabs() {
+    let mut h = app_at(None, 2.0);
+    click_label(&mut h, "Settings");
+    assert!(h.state().settings_open(), "Settings opens from the home screen");
+    shot(&mut h, "32_settings_general");
+    h.state_mut().settings_tab("Preferences");
+    h.step();
+    shot(&mut h, "33_settings_preferences");
+    let t = std::time::Instant::now();
+    while !h.state_mut().settings_tab("Acceleration") && t.elapsed().as_secs() < 30 {
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    assert!(h.state_mut().settings_tab("Acceleration"), "the hardware is found");
+    h.step();
+    shot(&mut h, "34_settings_acceleration");
+}
+
+/// A new project asks what kind of study it is.
+#[test]
+fn new_project_asks_for_its_study_type() {
+    let mut h = app_at(None, 2.0);
+    h.state_mut().ask_study_type_on_new();
+    click_label(&mut h, "New project");
+    assert!(h.state().choosing_study_type());
+    shot(&mut h, "35_study_type");
+}
+
+/// Thermal: the example runs, a new thermal setup guides instead of failing, a face
+/// offers heat choices.
+#[test]
+fn thermal_study_guides_and_runs() {
+    let mut h = app_with(&examples().join("bracket-thermal.svs.toml"));
+    click_label(&mut h, "Check");
+    settle(&mut h);
+    assert_eq!(h.state().display(), Display::Results, "{:?}", h.state().error());
+    assert!(h.query_by_label_contains("HOTTEST POINT").is_some());
+    shot(&mut h, "36_thermal_result");
+
+    let mut h = app_with(&examples().join("bracket.step"));
+    h.state_mut().set_analysis(sv_core::study::Analysis::Thermal);
+    click_label(&mut h, "Setup");
+    assert!(h.query_by_label_contains("None yet. Click a face").is_some(), "the setup says what to do");
+    shot(&mut h, "37_thermal_setup");
+    let face = h.state().region_facing([0.0, 0.0, 1.0], false).expect("a face");
+    click_region(&mut h, &face);
+    click_label(&mut h, "Heat source");
+    assert_eq!(h.state().study().thermal_bcs.len(), 1);
+}
+
+/// A stress study at 40 °C: the material keeps less of its strength, said in the result.
+#[test]
+fn stress_at_a_working_temperature() {
+    let mut h = app_with(&examples().join("printed-bracket.svs.toml"));
+    click_label(&mut h, "Setup");
+    click_label(&mut h, "Not at room temperature");
+    assert_eq!(h.state().study().environment.temperature, Some(40.0));
+    shot(&mut h, "38_environment");
+    click_label(&mut h, "Check");
+    settle(&mut h);
+    let w = h.state().result_warnings();
+    assert!(w.iter().any(|w| w.contains("at 40 °C")), "{w:?}");
+}
+
+/// Buckling: the verdict says at what load the strut bows sideways.
+#[test]
+fn buckling_result_explains_itself() {
+    let mut h = app_with(&examples().join("strut-buckling.svs.toml"));
+    click_label(&mut h, "Check");
+    settle(&mut h);
+    assert!(h.query_by_label_contains("Buckles at").is_some(), "{:?}", h.state().error());
+    shot(&mut h, "39_buckling");
 }

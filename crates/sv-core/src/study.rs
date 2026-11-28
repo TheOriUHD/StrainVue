@@ -40,6 +40,38 @@ pub struct Study {
     pub load_test: Option<LoadTestSettings>,
     #[serde(default)]
     pub output: OutputSettings,
+    /// The temperature the part works at (stress studies).
+    #[serde(default, skip_serializing_if = "Environment::is_default")]
+    pub environment: Environment,
+}
+
+/// Where the part is used: a temperature other than room temperature weakens plastics
+/// (see `materials::retention`) and, optionally, makes the part expand against its supports.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Environment {
+    /// Working temperature (°C); `None` = room temperature (23 °C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// Temperature at which the part was mounted, stress-free (°C).
+    #[serde(default = "twenty")]
+    pub mounted_at: f64,
+    /// Also apply the stress of expanding (or shrinking) against the supports. Rigid
+    /// supports overstate it, so it is off unless asked for.
+    #[serde(default)]
+    pub expansion_stress: bool,
+}
+
+impl Default for Environment {
+    fn default() -> Self {
+        Self { temperature: None, mounted_at: twenty(), expansion_stress: false }
+    }
+}
+
+impl Environment {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

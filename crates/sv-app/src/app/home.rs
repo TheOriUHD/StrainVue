@@ -321,6 +321,18 @@ impl App {
                 }
             }
         }
+        // Sidebar footer: Settings, version, About.
+        let srow = Rect::from_min_size(Pos2::new(side.left() + 16.0, side.bottom() - 96.0), Vec2::new(side.width() - 32.0, 34.0));
+        let sresp = ui.interact(srow, egui::Id::unique("home_settings"), Sense::click());
+        if sresp.hovered() {
+            p.rect_filled(srow, CornerRadius::same(5), theme::BG_HOVER);
+        }
+        super::widgets::gear(&p, srow.left_center() + Vec2::new(18.0, 0.0), 7.0, TEXT_DIM);
+        p.text(srow.left_center() + Vec2::new(34.0, 0.0), Align2::LEFT_CENTER, "Settings", FontId::proportional(13.5), TEXT);
+        sresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Settings"));
+        if sresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            self.open_settings();
+        }
         // Sidebar footer.
         let foot = Pos2::new(side.left() + 16.0, side.bottom() - 18.0);
         p.text(

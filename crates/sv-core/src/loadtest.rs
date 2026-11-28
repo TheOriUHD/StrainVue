@@ -147,7 +147,7 @@ pub fn buckling_factor(study: &Study, fields: &TestFields) -> Result<Option<f64>
         Ok(p) => p,
         Err(_) => return Ok(None),
     };
-    let mat = crate::resolve_material(&s.material)?;
+    let mat = crate::resolve_material_for(&s)?;
     let model = crate::process::build(&p.mesh, &mat, s.process.as_ref())?;
     let b = sv_fem::buckling::solve_buckling_tol(
         &p.mesh,

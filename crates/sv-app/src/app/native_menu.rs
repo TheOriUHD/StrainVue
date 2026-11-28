@@ -53,6 +53,7 @@ impl NativeMenu {
         let _ = app.append_items(&[
             &item("about", "About StrainVue", ""),
             &sep(),
+            &item("settings", "Settings…", "CmdOrCtrl+Comma"),
             &item("shortcuts", "Keyboard Shortcuts", ""),
             &sep(),
             &PredefinedMenuItem::services(None),
@@ -132,11 +133,6 @@ impl NativeMenu {
 
         let analysis = Submenu::new("Analysis", true);
         let _ = analysis.append_items(&[
-            &check("an_static", "Stress"),
-            &check("an_modal", "Vibration"),
-            &check("an_buckling", "Buckling"),
-            &check("an_thermal", "Thermal"),
-            &sep(),
             &item("check", "Check", "CmdOrCtrl+Enter"),
             &item("break", "Breaking Test", "CmdOrCtrl+Shift+Enter"),
             &item("stop", "Stop Breaking Test", ""),
@@ -202,7 +198,7 @@ impl App {
         let has_results = self.results.is_some() || self.modal.is_some();
         let sel = self.selected.is_some_and(|i| self.item_exists(i));
         let can_solve = model && !self.busy() && !self.ramp.running();
-        let check_ready = can_solve && (self.missing_text().is_none() || self.study.study.analysis == Analysis::Modal);
+        let check_ready = can_solve && self.missing_text().is_none();
         let stat = self.study.study.analysis == Analysis::Static;
         for (id, on) in [
             ("import", true),
@@ -227,7 +223,6 @@ impl App {
         for id in ["view_0", "view_1", "view_2", "view_3", "view_4", "view_5", "view_6"] {
             nm.set(id, model, false);
         }
-        let a = self.study.study.analysis;
         for (id, on, en) in [
             ("persp", !self.ortho, proj),
             ("ortho", self.ortho, proj),
@@ -237,10 +232,6 @@ impl App {
             ("bolts_solid", self.hardware == sv_render::HardwareMode::Solid, proj),
             ("bolts_see", self.hardware == sv_render::HardwareMode::Transparent, proj),
             ("bolts_hidden", self.hardware == sv_render::HardwareMode::Hidden, proj),
-            ("an_static", a == Analysis::Static, proj),
-            ("an_modal", a == Analysis::Modal, proj),
-            ("an_buckling", a == Analysis::Buckling, proj),
-            ("an_thermal", a == Analysis::Thermal, proj),
         ] {
             nm.set(id, en, on);
         }
@@ -280,6 +271,7 @@ impl App {
         }
         match id {
             "about" => self.show_about = true,
+            "settings" => self.open_settings(),
             "shortcuts" | "shortcuts_help" => self.show_shortcuts = true,
             "quit" => self.request(Pending::Quit, ctx),
             "new" => self.request(Pending::New, ctx),
@@ -316,10 +308,6 @@ impl App {
             "bolts_solid" => self.hardware = sv_render::HardwareMode::Solid,
             "bolts_see" => self.hardware = sv_render::HardwareMode::Transparent,
             "bolts_hidden" => self.hardware = sv_render::HardwareMode::Hidden,
-            "an_static" => self.set_analysis(Analysis::Static),
-            "an_modal" => self.set_analysis(Analysis::Modal),
-            "an_buckling" => self.set_analysis(Analysis::Buckling),
-            "an_thermal" => self.set_analysis(Analysis::Thermal),
             "check" => {
                 self.solve(ctx);
                 self.set_tool(Tool::Check, ctx);

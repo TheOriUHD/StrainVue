@@ -2386,6 +2386,79 @@ pub fn find(id: &str) -> Option<&'static Material> {
     LIBRARY.iter().find(|m| m.id == id)
 }
 
+/// Temperature (°C) at which a plastic grade softens: its typical heat-deflection
+/// temperature (ISO 75, 0.45 MPa), by polymer family. `None` for metals, which barely change
+/// over the range parts are used in. Typical values, not per-grade data.
+pub fn softening_temperature(m: &Material) -> Option<f64> {
+    if m.category == "metal" {
+        return None;
+    }
+    let id = m.id.to_ascii_lowercase();
+    let filled = id.contains("cf") || id.contains("gf");
+    let has = |k: &str| id.contains(k);
+    Some(if has("peek") {
+        150.0
+    } else if has("pei") || has("ultem") || has("pps") {
+        200.0
+    } else if has("ppa") {
+        185.0
+    } else if has("pc-abs") || has("pcabs") || has("pom") {
+        110.0
+    } else if has("paht") || has("pa6") || has("pa11") || has("pa12") || has("pa-") || has("nylon") || id == "pa" {
+        if filled {
+            150.0
+        } else if m.category == "sls" {
+            140.0
+        } else {
+            90.0
+        }
+    } else if has("pc") {
+        if filled { 140.0 } else { 130.0 }
+    } else if has("asa") || has("abs") {
+        95.0
+    } else if has("hips") {
+        85.0
+    } else if has("pctg") {
+        72.0
+    } else if has("pet-cf") || has("petcf") {
+        85.0
+    } else if has("petg") {
+        70.0
+    } else if has("pet") {
+        75.0
+    } else if has("pla") {
+        if filled { 60.0 } else { 55.0 }
+    } else if has("tpu") || has("tpe") {
+        50.0
+    } else if has("pvb") {
+        60.0
+    } else if has("pp") {
+        85.0
+    } else if m.category == "resin" {
+        if has("high") || has("temp") { 200.0 } else { 55.0 }
+    } else {
+        80.0
+    })
+}
+
+/// Share of the room-temperature (23 °C) stiffness and strength left at `temp` °C.
+///
+/// An estimate: plastics lose stiffness and strength smoothly towards their softening
+/// temperature (about 30 % left there) and quickly above it; metals lose about 0.1 % per
+/// kelvin above room temperature (aluminium alloys; steels less). Colder than room
+/// temperature counts as room temperature (plastics get stiffer but more brittle).
+pub fn retention(m: &Material, temp: f64) -> f64 {
+    let t = temp.max(23.0);
+    match softening_temperature(m) {
+        None => (1.0 - 0.001 * (t - 23.0)).clamp(0.5, 1.0),
+        Some(ts) if t <= ts => {
+            let x = (t - 23.0) / (ts - 23.0).max(1.0);
+            1.0 - 0.7 * x * x
+        }
+        Some(ts) => (0.3 * (-(t - ts) / 10.0).exp()).max(0.02),
+    }
+}
+
 /// Material vendors, sorted case-insensitively and unique, with "Generic" first.
 pub fn vendors() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = LIBRARY.iter().map(|m| m.vendor).filter(|v| *v != GENERIC).collect();
@@ -2398,6 +2471,24 @@ pub fn vendors() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plastics_soften_towards_their_heat_deflection_temperature() {
+        let pla = find("generic-pla").expect("pla");
+        assert_eq!(softening_temperature(pla), Some(55.0));
+        assert!((retention(pla, 23.0) - 1.0).abs() < 1e-12);
+        assert!((retention(pla, 55.0) - 0.3).abs() < 1e-9);
+        assert!(retention(pla, 40.0) > 0.75 && retention(pla, 40.0) < 0.9);
+        assert!(retention(pla, 70.0) < 0.1);
+        // Cold counts as room temperature.
+        assert_eq!(retention(pla, -10.0), 1.0);
+        // Metals barely change.
+        let al = LIBRARY.iter().find(|m| m.category == "metal").unwrap();
+        assert!(softening_temperature(al).is_none() && retention(al, 80.0) > 0.9);
+        // Engineering filaments hold up much longer.
+        let ppa = find("ppa-cf").expect("ppa-cf");
+        assert!(retention(ppa, 80.0) > 0.85);
+    }
 
     #[test]
     fn ids_unique_and_records_sane() {

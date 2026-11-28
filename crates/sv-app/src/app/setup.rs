@@ -7,6 +7,14 @@ use crate::theme::{self, DANGER, TEXT, TEXT_FAINT, WARN};
 use eframe::egui::{CornerRadius, RichText};
 use sv_core::study::ThermalBcSpec as TB;
 
+/// Thermal boundary conditions: (kind for `add_heat`, title, hint).
+const HEAT_KINDS: [(usize, &str, &str); 3] = [
+    (0, "Fixed temperature", "This face is held at a temperature (°C)"),
+    (1, "Heat source", "Heat flows in here, e.g. a motor or a chip (W)"),
+    (2, "Cooled by air", "Still or moving air carries heat away"),
+];
+
+
 pub(super) const C_SUPPORT: Color32 = Color32::from_rgb(0x4C, 0x9A, 0xE6);
 pub(super) const C_LOAD: Color32 = Color32::from_rgb(0xF0, 0x9A, 0x3A);
 pub(super) const C_HEAT: Color32 = Color32::from_rgb(0xE0, 0x5A, 0x4A);
@@ -342,33 +350,84 @@ impl App {
     // ---------- Setup step: material, supports, loads ----------
 
     pub(super) fn setup_panel(&mut self, ui: &mut egui::Ui) {
-        Self::panel_title(
-            ui,
-            "Setup",
-            "Where it is held and what loads it. Click faces on the part to hold or load them.",
-        );
+        let a = self.study.study.analysis;
+        let hint = match a {
+            Analysis::Static => "Where it is held and what loads it. Click faces on the part to hold or load them.",
+            Analysis::Modal => "Where it is held. A vibration study needs no loads: the part's own mass and stiffness decide how it rings.",
+            Analysis::Buckling => "Where it is held and what pushes on it. Click faces on the part to hold or load them.",
+            Analysis::Thermal => "Where heat goes in and out. Click faces to give them a temperature, a heat source or air cooling.",
+        };
+        Self::panel_title(ui, "Setup", hint);
         if let Some(e) = self.error.clone() {
             ui.label(RichText::new(&e).size(12.0).color(DANGER));
             self.merge_offer(ui, &e);
             ui.add_space(4.0);
         }
-        self.analysis_section(ui);
+        match a {
+            Analysis::Static => {
+                self.supports_section(ui, "Supports");
+                self.loads_section(ui);
+                self.environment_section(ui);
+            }
+            Analysis::Modal => {
+                self.supports_section(ui, "Supports");
+                widgets::header(ui, "Vibration", None);
+                theme::row(ui, "Modes", |ui| {
+                    self.dirty |= widgets::number(ui, &mut self.study.modal.modes, 6, |d| d.range(1..=30));
+                });
+                ui.label(RichText::new("How many natural frequencies to find, lowest first.").size(12.0).color(TEXT_FAINT));
+            }
+            Analysis::Buckling => {
+                self.supports_section(ui, "Supports");
+                self.loads_section(ui);
+                widgets::header(ui, "Buckling", None);
+                theme::row(ui, "Modes", |ui| {
+                    self.dirty |= widgets::number(ui, &mut self.study.buckling.modes, 3, |d| d.range(1..=20));
+                });
+                ui.label(
+                    RichText::new("How many ways of buckling to find, the weakest first.").size(12.0).color(TEXT_FAINT),
+                );
+            }
+            Analysis::Thermal => {
+                self.heat_section(ui);
+                widgets::header(ui, "Thermal stress", None);
+                let mut on = self.study.thermal.stress;
+                if ui.checkbox(&mut on, "Also show the stress from the part expanding").changed() {
+                    self.study.thermal.stress = on;
+                    self.dirty = true;
+                    self.on_study_changed();
+                }
+                if self.study.thermal.stress {
+                    theme::row(ui, "Stress-free at", |ui| {
+                        self.dirty |= widgets::number(ui, &mut self.study.thermal.reference_temperature, 20.0, |d| {
+                            d.speed(0.5).suffix(" °C")
+                        });
+                    });
+                    self.supports_section(ui, "Held at");
+                }
+            }
+        }
+        self.solver_section(ui);
+        self.next_step(ui, Tool::Check);
+        ui.add_space(16.0);
+    }
 
-        // Supports
-        let add_s = widgets::header(ui, "Supports", Some("+ Add"));
+    fn supports_section(&mut self, ui: &mut egui::Ui, title: &str) {
+        let add_s = widgets::header(ui, title, Some("+ Add"));
         self.add_menu(add_s, true);
         if self.study.constraints.is_empty() {
-            ui.label(RichText::new("None").size(12.0).color(TEXT_FAINT));
+            ui.label(RichText::new("None yet: click a face or a hole on the part.").size(12.0).color(TEXT_FAINT));
         }
         for i in 0..self.study.constraints.len() {
             self.item_row(ui, Item::Constraint(i));
         }
+    }
 
-        // Loads
+    fn loads_section(&mut self, ui: &mut egui::Ui) {
         let add_l = widgets::header(ui, "Loads", Some("+ Add"));
         self.add_menu(add_l, false);
         if self.study.loads.iter().all(|l| matches!(l, Load::Gravity { .. })) {
-            ui.label(RichText::new("None").size(12.0).color(TEXT_FAINT));
+            ui.label(RichText::new("None yet: click a face or a hole on the part.").size(12.0).color(TEXT_FAINT));
         }
         for i in 0..self.study.loads.len() {
             if !matches!(self.study.loads[i], Load::Gravity { .. }) {
@@ -386,10 +445,113 @@ impl App {
             self.dirty = true;
             self.on_study_changed();
         }
+    }
 
-        self.solver_section(ui);
-        self.next_step(ui, Tool::Check);
-        ui.add_space(16.0);
+    /// Stress studies: the temperature the part works at.
+    fn environment_section(&mut self, ui: &mut egui::Ui) {
+        widgets::header(ui, "Environment", None);
+        let mut warm = self.study.environment.temperature.is_some();
+        let mut changed = false;
+        if ui.checkbox(&mut warm, "Not at room temperature").changed() {
+            self.study.environment.temperature = if warm { Some(40.0) } else { None };
+            changed = true;
+        }
+        if let Some(t) = self.study.environment.temperature.as_mut() {
+            theme::row(ui, "Works at", |ui| {
+                changed |= widgets::number(ui, t, 40.0, |d| d.range(-60.0..=300.0).speed(0.5).suffix(" °C"));
+            });
+            let study = self.study.clone();
+            match sv_core::environment_retention(&study) {
+                Some((t, r, ts)) => {
+                    let (text, color) = match ts {
+                        Some(ts) if t > ts => (
+                            format!(
+                                "Above the material's softening point (about {ts:.0} °C): it keeps only {:.0} % of its stiffness and strength, and creeps.",
+                                100.0 * r
+                            ),
+                            DANGER,
+                        ),
+                        Some(ts) => (
+                            format!(
+                                "Keeps about {:.0} % of its stiffness and strength (softens near {ts:.0} °C). An estimate from typical data.",
+                                100.0 * r
+                            ),
+                            if r < 0.7 { WARN } else { TEXT_FAINT },
+                        ),
+                        None => (format!("Keeps about {:.0} % of its stiffness and strength.", 100.0 * r), TEXT_FAINT),
+                    };
+                    ui.label(RichText::new(text).size(12.0).color(color));
+                }
+                None => {
+                    ui.label(
+                        RichText::new("A custom material has no temperature data: its values are used as they are.")
+                            .size(12.0)
+                            .color(TEXT_FAINT),
+                    );
+                }
+            }
+            let mut exp = self.study.environment.expansion_stress;
+            if ui
+                .checkbox(&mut exp, "Include the stress of expanding against the supports")
+                .on_hover_text("Supports here are perfectly rigid, so this overstates it for parts screwed to real walls.")
+                .changed()
+            {
+                self.study.environment.expansion_stress = exp;
+                changed = true;
+            }
+            if self.study.environment.expansion_stress {
+                theme::row(ui, "Mounted at", |ui| {
+                    changed |= widgets::number(ui, &mut self.study.environment.mounted_at, 20.0, |d| {
+                        d.range(-60.0..=300.0).speed(0.5).suffix(" °C")
+                    });
+                });
+            }
+        }
+        if changed {
+            self.dirty = true;
+            self.on_study_changed();
+        }
+    }
+
+    /// Thermal studies: temperatures, heat sources and air cooling.
+    fn heat_section(&mut self, ui: &mut egui::Ui) {
+        let add = widgets::header(ui, "Temperatures and heat", Some("+ Add"));
+        if let Some(b) = add {
+            egui::Popup::menu(&b).show(|ui| {
+                ui.set_min_width(270.0);
+                for (k, title, hint) in HEAT_KINDS {
+                    if widgets::card(ui, title, hint, C_HEAT, false).clicked() {
+                        self.add_heat(k, Vec::new());
+                        ui.close();
+                    }
+                }
+            });
+        }
+        if self.study.thermal_bcs.is_empty() {
+            ui.label(
+                RichText::new("None yet. Click a face on the part and give it a temperature, a heat source or air cooling.")
+                    .size(12.0)
+                    .color(TEXT_FAINT),
+            );
+        }
+        for i in 0..self.study.thermal_bcs.len() {
+            self.item_row(ui, Item::Thermal(i));
+        }
+    }
+
+    /// Add a temperature (0), heat source (1) or air cooling (2) on `groups`, selected.
+    pub(super) fn add_heat(&mut self, kind: usize, groups: Vec<String>) {
+        let on = Selector::Groups(groups);
+        let bc = match kind {
+            0 => TB::Temperature { name: None, on, value: 60.0 },
+            1 => TB::Heat { name: None, on, power: 5.0 },
+            _ => TB::Convection { name: None, on, h: 10.0, ambient: 25.0 },
+        };
+        self.study.thermal_bcs.push(bc);
+        self.selected = Some(Item::Thermal(self.study.thermal_bcs.len() - 1));
+        self.face_sel.clear();
+        self.dirty = true;
+        self.on_study_changed();
     }
 
     // ---------- Material step ----------
@@ -447,64 +609,6 @@ impl App {
     }
 
     /// Settings of the chosen analysis (the analysis itself is picked in the top bar).
-    fn analysis_section(&mut self, ui: &mut egui::Ui) {
-        if let Some((_, label, _)) =
-            super::menu::ANALYSES.iter().find(|x| x.0 == self.study.study.analysis && x.0 != Analysis::Static)
-        {
-            widgets::header(ui, label, None);
-        }
-        match self.study.study.analysis {
-            Analysis::Modal => {
-                theme::row(ui, "Modes", |ui| {
-                    self.dirty |= widgets::number(ui, &mut self.study.modal.modes, 6, |d| d.range(1..=30));
-                });
-            }
-            Analysis::Buckling => {
-                theme::row(ui, "Modes", |ui| {
-                    self.dirty |= widgets::number(ui, &mut self.study.buckling.modes, 3, |d| d.range(1..=20));
-                });
-            }
-            Analysis::Thermal => {
-                theme::row(ui, "Stress-free at", |ui| {
-                    self.dirty |= widgets::number(ui, &mut self.study.thermal.reference_temperature, 20.0, |d| {
-                        d.speed(0.5).suffix(" °C")
-                    });
-                });
-                theme::row(ui, "Thermal stress", |ui| {
-                    self.dirty |= ui.checkbox(&mut self.study.thermal.stress, "").changed()
-                });
-                let add = widgets::header(ui, "Heat", Some("+ Add"));
-                if let Some(b) = add {
-                    egui::Popup::menu(&b).show(|ui| {
-                        for (label, bc) in [
-                            (
-                                "Fixed temperature",
-                                TB::Temperature { name: None, on: Selector::Groups(vec![]), value: 60.0 },
-                            ),
-                            ("Heat source", TB::Heat { name: None, on: Selector::Groups(vec![]), power: 5.0 }),
-                            (
-                                "Cooled by air",
-                                TB::Convection { name: None, on: Selector::Groups(vec![]), h: 10.0, ambient: 25.0 },
-                            ),
-                        ] {
-                            if ui.button(label).clicked() {
-                                self.study.thermal_bcs.push(bc);
-                                self.selected = Some(Item::Thermal(self.study.thermal_bcs.len() - 1));
-                                self.dirty = true;
-                                self.on_study_changed();
-                                ui.close();
-                            }
-                        }
-                    });
-                }
-                for i in 0..self.study.thermal_bcs.len() {
-                    self.item_row(ui, Item::Thermal(i));
-                }
-            }
-            Analysis::Static => {}
-        }
-    }
-
     fn solver_section(&mut self, ui: &mut egui::Ui) {
         widgets::disclosure(ui, "solver", "Solver", |ui| {
             theme::row(ui, "Device", |ui| {
@@ -612,10 +716,30 @@ impl App {
             format!("{} face{}", groups.len(), if groups.len() == 1 { "" } else { "s" })
         };
         Self::panel_title(ui, &title, "Click more faces to add them, or a selected face to remove it.");
+        let a = self.study.study.analysis;
+        if a == Analysis::Thermal {
+            widgets::header(ui, "Heat here", None);
+            let mut heat = None;
+            for (k, title, hint) in HEAT_KINDS {
+                if widgets::card(ui, title, hint, C_HEAT, false).clicked() {
+                    heat = Some(k);
+                }
+            }
+            if let Some(k) = heat {
+                return self.add_heat(k, groups);
+            }
+            if !self.study.thermal.stress {
+                return;
+            }
+        }
         let mut pick = None;
-        for (label, kinds, id) in
-            [("Hold it here", &Kind::SUPPORTS, "more_supports"), ("Load it here", &Kind::LOADS, "more_loads")]
-        {
+        let groups_of: &[(&str, &[Kind], &str)] = match a {
+            Analysis::Static | Analysis::Buckling => {
+                &[("Hold it here", &Kind::SUPPORTS, "more_supports"), ("Load it here", &Kind::LOADS, "more_loads")]
+            }
+            Analysis::Modal | Analysis::Thermal => &[("Hold it here", &Kind::SUPPORTS, "more_supports")],
+        };
+        for (label, kinds, id) in groups_of {
             widgets::header(ui, label, None);
             pick = pick.or(self.kind_cards(ui, id, kinds, hole, None));
         }
