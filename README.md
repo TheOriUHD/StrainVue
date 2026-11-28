@@ -1,106 +1,114 @@
+<div align="center">
+
+<img src="packaging/icons/icon-1024.png" width="148" alt="StrainVue icon">
+
 # StrainVue
 
-StrainVue is a **fully local structural simulator** for real parts. Import a STEP or STL file and pick a manufacturing process (FDM, SLA, SLS/MJF, CNC, casting, injection moulding) and a material. Apply loads, then get verified stress, displacement, safety factor and vibration results in seconds, with everything running on your own machine.
+**Structural simulation for real parts, on your own machine.**<br>
+Import a part, hold it, load it, and see whether it holds. Or watch it break.
 
-- **Real FEA:** quadratic tetrahedra (TET10) and FP64 conjugate gradients with smoothed-aggregation AMG. It also reports a Zienkiewicz–Zhu error estimate and checks equilibrium. It is checked against analytical solutions and NAFEMS benchmarks on every test run (see [docs/VERIFICATION.md](docs/VERIFICATION.md)).
-- **Load Test mode:** open a part, pick where it is held (fixed faces or bolted holes) and where the load goes, and enter the mass it must hold.
-  - The load ramps up live, in kilograms, until something fails: the material yields or breaks, printed layers separate, or the part buckles.
-  - The view marks where it fails, and the verdict reports pass or fail with the margin.
-  - Meanwhile the mesh is refined in the background, so the answer can be seen converging.
-- **Analyses:** linear static, vibration (modal), linear buckling, and steady-state thermal with thermal stress.
-- **Real bolts:**
-  - A bolt load bears on the loaded side of the hole and presses the head and washer onto the face.
-  - A bolted support holds the hole and the washer rings.
-  - Holes are detected automatically, and the bolts are drawn in the viewport (solid, see-through or hidden).
-- **Manufacturing-aware:**
-  - FDM prints are modelled as weaker along the build direction, with solid walls and a homogenised infill core.
-  - Results include a layer-separation (interlayer) safety factor.
-  - `sv orient` searches for the strongest print orientation.
-- **Uses the whole machine:**
-  - Assembly and AMG setup run on every CPU core.
-  - The AMG V-cycle runs on any GPU through wgpu (Metal, Vulkan, DX12), so it works on Apple, NVIDIA, AMD and Intel.
-  - Native vendor backends (CUDA, HIP, …) plug in at runtime through a small C ABI.
-- **Desktop app and CLI** with the same engine:
-  - The desktop app has a model browser and inspector layout, unlimited orbit, a ground-grid environment (or free space), contours, an animated deformation, section cuts, probes, mode animation, a live load-scale slider and PNG/VTU export.
-  - The CLI scripts every study and writes JSON for CI gates.
-- **GPL-3.0-or-later**, cross-platform (macOS, Linux, Windows).
+[![Download](https://img.shields.io/badge/download-macOS%20%C2%B7%20Windows-3B7FE0?style=for-the-badge&logo=github)](https://github.com/TheOriUHD/StrainVue/releases)
+[![Website](https://img.shields.io/badge/website-strainvue.theoriginuhd.de-24ECA6?style=for-the-badge)](https://strainvue.theoriginuhd.de)
 
-See [PLAN.md](PLAN.md) for the architecture, the research behind it and the roadmap status.
+[![License: GPL v3+](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+![Platforms](https://img.shields.io/badge/platforms-macOS%20(Apple%20silicon)%20%7C%20Windows%20%7C%20Linux-lightgrey)
+![Rust](https://img.shields.io/badge/rust-1.95%2B-orange?logo=rust)
+![Elements](https://img.shields.io/badge/FEA-TET10%20%C2%B7%20AMG--PCG-F36315)
+![GPU](https://img.shields.io/badge/GPU-Metal%20%7C%20Vulkan%20%7C%20DX12-61FC6C)
+[![Verified](https://img.shields.io/badge/verified-NAFEMS%20%26%20analytical-39A2FC)](docs/VERIFICATION.md)
 
-## Quick start
+<img src="docs/media/breaking.gif" width="100%" alt="A live breaking test: the load on a 3D-printed wall holder rises until the printed layers separate">
 
-```bash
-cargo build --release
-```
+<sub>A live breaking test on a 3D-printed wall holder. Every frame is a real solve: the load rises until the printed layers separate at 54.8 kg.</sub>
 
-```bash
-./target/release/sv verify
-```
+</div>
 
-```bash
-./target/release/sv solve examples/bracket.svs.toml --png bracket.png
-```
+---
 
-```bash
-./target/release/strainvue examples/printed-bracket.svs.toml
-```
+## Why StrainVue
 
-### Using the desktop app
+Fusion 360 moved its simulation to the cloud, and most desktop FEA is expensive, Windows-only, or both. StrainVue is a **complete, local, fast** simulator for the parts you actually make: printed, machined, cast or moulded.
 
-- **Projects.** The home screen starts a new project, imports a part (a new project around it) or opens a recent one. A project is one `.strainvue` file holding the part itself, its placement, the material, supports, loads, settings and the meshed part, so it reopens instantly and never depends on the original CAD file. On macOS, double-clicking a `.strainvue` file (or an older `.strainview` one) in Finder opens it in StrainVue. Save with ⌘S; exports are named after the project ("bracket - breaking test.png").
-- **Menu bar:** File, Edit, View, Analysis and Help. Every command is in a menu with its shortcut; Help → Keyboard shortcuts (?) lists them all. Undo and redo (⌘Z / ⇧⌘Z) cover every setup change.
-- **Run menu** (top right): Check (⌘Return) and the breaking test (⇧⌘Return), each saying what it still needs.
-- **View:** perspective or orthographic projection (5), standard views (0 home, 1 front, 3 right, 7 top; with ⌘ the opposite side).
-- **Prints like a slicer:** pick the printer preset (Bambu Lab, Prusa, Creality, Voron, …) and set nozzle, layer height, line width, wall loops, top and bottom layers, infill density and pattern. Walls are wall loops × line width, skins are layers × layer height. Over 140 materials, with filaments from Bambu Lab, Prusament, Polymaker, eSUN and other vendors. The section cut shows the walls and the infill pattern inside the part.
-- **Steps** down the left edge, one at a time. Each step's panel ends with a button to the next one.
-  - **Place** (P): turn the part the way it is used. Lay a face flat on the floor with one click, or turn 90° about any axis. Exact position holds typed offsets and angles. Re-align any time; supports and loads stay on their faces.
-  - **Setup** (S): pick the analysis (stress by default; vibration, buckling and thermal from the list or the Analysis menu), the material and process, then click faces on the part. The properties panel on the right offers to hold them (Fixed, Screw for holes, Rests on) or load them (Weight in kg, Force, Pressure). Rarer kinds sit under More.
-  - **Measure** (M): distances between two points, part size and mass, hole diameters and face areas.
-  - **Check** (C, ⌘Return): one solve with a verdict. It shows how much of the strength is used, and at how many times your loads the first damage happens. Display options, "what if the loads change?" and solver details open below.
-  - **Break** (B, ⇧⌘Return): the breaking test. All loads rise together, live, until the part breaks; a timeline along the bottom of the view scrubs through it.
-- **Everyday first:** finer settings (mesh size, solver, exact direction, display options) sit in sections that open with a click. The everyday controls stay in view.
-- The UI is covered by end-to-end tests that click the real app (`cargo test -p sv-app --test ui_flows`); set `STRAINVUE_SHOTS=<dir>` to save screenshots of each step.
+- **Real FEA, verified.** Quadratic tetrahedra (TET10), FP64 conjugate gradients with smoothed-aggregation AMG, a Zienkiewicz–Zhu error estimate and an equilibrium check on every solve. Checked against analytical solutions and NAFEMS benchmarks on every test run ([verification manual](docs/VERIFICATION.md)).
+- **Answers in kilograms.** The breaking test raises your loads together, live, until something gives: the material yields or breaks, printed layers separate, or the part buckles. The view marks where, and a timeline scrubs through it.
+- **Made for how parts are made.** FDM prints are weaker between layers, with real walls and a homogenised infill core. Pick the printer preset and the slicer settings you actually print with. Over 140 materials with sources, including filaments from Bambu Lab, Prusament, Polymaker and eSUN.
+- **Fast on any machine.** Assembly and AMG setup run on every core, and the AMG cycle runs on any GPU through wgpu. A 50k-DOF part solves in about half a second, and the solver warms up in the background while you set up.
+- **Nothing to install.** The downloads carry everything, the Gmsh mesher included. The Mac app is signed and notarised.
 
-### Requirements
+## See it
 
-- Rust 1.95 or newer (`rustup`).
-  - On macOS with Homebrew: `export PATH=/opt/homebrew/opt/rustup/bin:$PATH`.
-- **Gmsh** for importing STEP/IGES/BREP/STL. It runs as a separate program; it is not linked in.
-  - macOS: `brew install gmsh`
-  - Debian/Ubuntu: `apt install gmsh`
-  - Windows: <https://gmsh.info>
-  - Override the location with `STRAINVUE_GMSH`.
-- Linux desktop builds need GTK 3 and xkbcommon development packages for file dialogs and windowing.
+<table>
+<tr>
+<td width="50%"><img src="docs/media/deformation.gif" alt="The part's deflection, exaggerated and animated"></td>
+<td width="50%"><img src="docs/media/measuring.gif" alt="Measuring: a hole's diameter, then the distance from its centre to a face"></td>
+</tr>
+<tr>
+<td><b>Check</b>: one solve, a verdict in plain words, and the deformation exaggerated and animated.</td>
+<td><b>Measure</b> like in CAD: pick holes, faces, edges and corners. A hole gives its diameter; two parallel faces give their distance.</td>
+</tr>
+<tr>
+<td><img src="docs/media/setup.png" alt="Setup: supports and loads on the part"></td>
+<td><img src="docs/media/material.png" alt="Material: process and material library"></td>
+</tr>
+<tr>
+<td><b>Setup</b>: click a face or a hole to hold it (fixed, screw, resting on) or load it (weight in kg, force, pressure).</td>
+<td><b>Material</b>: how it is made, then the family and grade, with stiffness, strength and density.</td>
+</tr>
+<tr>
+<td><img src="docs/media/home.png" alt="The home screen with examples and recent projects"></td>
+<td><img src="docs/media/splash.png" alt="The splash screen with a live demo breaking test"></td>
+</tr>
+<tr>
+<td><b>Home</b>: start a project, import a part, or open an example from its preview.</td>
+<td><b>Start-up</b>: the splash runs a real breaking test while the solver warms up.</td>
+</tr>
+</table>
+
+## Download
+
+Get the latest build from **[Releases](https://github.com/TheOriUHD/StrainVue/releases)**:
+
+| | File | |
+|---|---|---|
+| **macOS** (Apple silicon) | `StrainVue-<version>-macOS.dmg` | Open it and drag StrainVue to Applications. Signed and notarised. |
+| **Windows** | `StrainVue-<version>-Setup.exe` | Installer with a Start menu entry; `.strainvue` files open with a double-click. No admin rights needed. |
+| **Windows** (portable) | `StrainVue-<version>-portable.exe` | One file that runs from anywhere, a USB stick included. |
+
+Everything StrainVue needs ships inside: Gmsh for importing CAD, the examples, and on Windows the C runtime.
+
+## Using it
+
+The steps run down the left edge, one at a time:
+
+| Step | Key | |
+|---|---|---|
+| **Place** | P | Turn the part the way it is used: lay a face flat with one click, or turn 90° about any axis. |
+| **Material** | T | How it is made (3D print, resin, powder, machined, cast, moulded) and the material. For prints: printer, nozzle, layers, walls and infill. |
+| **Setup** | S | Click faces on the part to hold them or load them. |
+| **Measure** | M | Faces, edges, corners and holes: sizes, distances and angles. |
+| **Check** | C · ⌘↩ | One solve: how much of the strength is used, and at how many times your loads it first gets damaged. |
+| **Break** | B · ⇧⌘↩ | The breaking test: all loads rise together, live, until it breaks. |
+
+The analysis (stress, vibration, buckling or thermal) is the switch in the top bar. A project is one `.strainvue` file holding the part, its placement, material, supports, loads and mesh, so it reopens instantly without the original CAD file. Help → Keyboard shortcuts (?) lists every shortcut, and undo and redo cover every change.
 
 ## Command line
 
+The same engine, scriptable, for CI gates and batch studies. It ships as `sv` next to the app.
+
 | Command | What it does |
 |---|---|
-| `sv solve study.svs.toml [--json] [--png img.png] [--device gpu] [--min-safety-factor 2]` | Runs a static or modal study. Writes VTU results and `summary.json`. Exits with 1 if a check fails. |
-| `sv mesh part.step [--size 2] [--vtu mesh.vtu]` | Meshes a part and lists its CAD faces (`face:<id>` groups). |
-| `sv test study.svs.toml` | Runs the study's `[load_test]`: the mass it holds before it fails, on three meshes. |
+| `sv solve study.svs.toml [--json] [--png img.png] [--device gpu] [--min-safety-factor 2]` | Runs a study and writes VTU results and `summary.json`. Exits with 1 if a check fails. |
+| `sv test study.svs.toml` | The study's load test: the mass it holds before it fails, on three meshes. |
+| `sv mesh part.step [--size 2] [--vtu mesh.vtu]` | Meshes a part and lists its CAD faces. |
 | `sv orient study.svs.toml` | Ranks 13 FDM build directions by safety and overhang area. |
-| `sv verify [--convergence] [--refine 2]` | Runs the verification suite. |
+| `sv verify [--convergence]` | Runs the verification suite. |
 | `sv bench --cells 160 --devices cpu,gpu` | Compares devices on a 1M-DOF cantilever. |
-| `sv devices` | Lists the CPU, GPUs, native backend plugins and the Gmsh worker. |
-| `sv materials` | Lists the material library with sources (`--json` for full records). |
-| `sv init example.svs.toml` | Writes a commented example study. |
+| `sv devices` · `sv materials` · `sv init` | Lists the hardware and the material library, or writes a commented example study. |
 
-The examples in `examples/` show:
+<details>
+<summary><b>Study files</b> (TOML)</summary>
 
-| Study | What it shows |
-|---|---|
-| `bracket.svs.toml` | Aluminium L-bracket from STEP |
-| `printed-bracket.svs.toml` | The same part FDM-printed in PETG |
-| `bracket-modal.svs.toml` | Natural frequencies |
-| `bracket-loadtest.svs.toml` | How many kg the bolted bracket holds (`sv test`, or Load Test in the app) |
-| `bracket-thermal.svs.toml` | Heat path and thermal stress |
-| `strut-buckling.svs.toml` | Euler buckling of a strut |
-| `beam.svs.toml` | Generated cantilever with self-weight |
-
-## Study files
-
-A study is a TOML file. The desktop app saves projects (`.strainvue`): the same TOML plus the part file and its mesh in one file. Every command below takes either.
+A study is a TOML file; a `.strainvue` project is the same TOML plus the part and its mesh. Every command takes either.
 
 ```toml
 [study]
@@ -110,10 +118,6 @@ analysis = "static"          # static | modal | buckling | thermal
 [geometry]
 type = "file"                # or "box" / "tube" for generated shapes
 path = "bracket.step"        # STEP, IGES, BREP, STL or Gmsh .msh
-
-[placement]                  # optional: how the part sits (the app's Place tool)
-rotation = [0.0, 0.0, 0.0, 1.0]  # unit quaternion x, y, z, w
-offset = [0.0, 0.0, 0.0]     # mm, applied after the rotation
 
 [mesh]
 size = 1.5                   # max element size in mm (0 = automatic)
@@ -128,103 +132,94 @@ infill_density = 0.2
 wall_thickness = 1.6
 
 [[constraint]]
-type = "fixed"               # fixed | frictionless | displacement (ux/uy/uz) | contact | bolt
-where = { plane = { axis = "x", value = 0.0 } }
-
-[[constraint]]
-type = "contact"             # rests against a rigid support: pushes, never pulls (can lift off)
-where = { plane = { axis = "z", value = 0.0 } }
-
-[[constraint]]
-type = "bolt"                # bolt through a hole into a rigid support
+type = "bolt"                # fixed | frictionless | displacement | contact | bolt
 where = { cylinder = { point = [0, 15, 40], direction = [1, 0, 0], radius = 4 } }
-preload = 8000.0             # N; optional: models an elastic, tightened bolt (else rigid)
-grade = "8.8"                # 8.8 | 10.9 | 12.9: tension is checked against the proof load
+preload = 8000.0             # N, optional: an elastic, tightened bolt
+grade = "8.8"
 
 [[load]]
-type = "force"               # force (N) | weight (mass kg, direction) | traction (MPa) | pressure (MPa) | gravity (mm/s²)
+type = "weight"              # force (N) | weight (kg) | traction | pressure (MPa) | gravity
 where = { cylinder = { point = [55, 15, 0], direction = [0, 0, 1], radius = 5 } }
-vector = [0, 0, -75]
-
-[solver]
-device = "auto"              # auto | cpu | gpu | gpu:<i> | gpu-resident | plugin:<name>[:<i>]
+mass = 7.5
+direction = [0, 0, -1]
 ```
 
-Selectors (`where`):
+Selectors (`where`): `plane`, `box`, `cylinder`, `group` or `groups` (CAD faces `face:<id>`), and `all`. Units: mm, N, MPa, tonne/mm³ and s. The examples are in [`examples/`](examples).
 
-| Selector | Picks |
-|---|---|
-| `plane` | Faces lying in a coordinate plane |
-| `box` | Faces inside a box |
-| `cylinder` | Holes and shafts |
-| `group` / `groups` | Named faces: CAD faces `face:<id>`, or auto-detected `region:<k>` patches of generated or STL meshes |
-| `all` | The whole boundary |
+</details>
 
-Units are mm, N, MPa, tonne/mm³ and s.
+<details>
+<summary><b>What is in the results</b></summary>
 
-## Outputs
+`summary.json` holds:
 
-`summary.json` contains:
-- Maximum von Mises stress and maximum displacement, each with its location.
-- Minimum strength safety factor and, for FDM, interlayer safety.
-- Load capacity factor.
-- Reactions per constraint and applied loads.
-- Equilibrium error.
-- Zienkiewicz–Zhu error estimate.
-- Solver statistics, AMG levels and timings.
-- Process zones and notes.
-- Warnings, for example a likely singularity, a coarse mesh or a fallback to the CPU solver.
+- the maximum von Mises stress and displacement, with their locations
+- the minimum safety factor and, for prints, the interlayer safety
+- the load capacity factor
+- the reactions per support and the equilibrium error
+- the Zienkiewicz–Zhu error estimate
+- solver statistics and timings
+- warnings, such as a likely singularity, a coarse mesh or a CPU fallback
 
 The VTU files open in ParaView.
 
-## Workspace
+</details>
+
+## Building from source
+
+```bash
+cargo build --release
+```
+
+```bash
+./target/release/sv verify
+```
+
+```bash
+./target/release/strainvue
+```
+
+You need Rust 1.95 or newer. A source build finds Gmsh on the `PATH` or at `STRAINVUE_GMSH`: on macOS `brew install gmsh`, on Debian/Ubuntu `apt install gmsh`. Linux also needs the GTK 3 and xkbcommon development packages.
+
+Release builds:
+
+- **macOS:** `packaging/macos/make-app.sh` builds `StrainVue.app` with Gmsh inside, plus a `.dmg` and a `.zip`. Set `SIGN_ID` and `NOTARY_PROFILE` to sign and notarise.
+- **Windows:** `packaging/windows/build.ps1` builds the installer (Inno Setup) and the portable exe.
+- **README media:** `packaging/readme/make-media.sh <part.strainvue>` renders these animations with the app itself.
+
+The UI is covered by end-to-end tests that click through the real app (`cargo test -p sv-app --test ui_flows`).
+
+<details>
+<summary><b>Workspace</b></summary>
 
 | Crate | Purpose |
 |---|---|
-| `sv-mesh` | Mesh types, generators, TET10 promotion, Gmsh MSH reader, surface regions, distance queries |
-| `sv-fem` | Elements, coloured parallel assembly, materials (isotropic and transversely isotropic), boundary conditions, PCG, SA-AMG, error estimate, modal analysis |
-| `sv-geom` | Geometry worker that drives an external Gmsh process (CAD/STL to TET10) |
-| `sv-gpu` | Portable wgpu compute backend (FP32 V-cycle, FP64 refinement) |
-| `sv-plugin` | Runtime loader for native backends (`backends/include/strainvue_backend.h`) |
-| `sv-core` | Study files, selectors, materials, manufacturing processes, orientation search, summaries |
-| `sv-render` | wgpu renderer: contours, deformation, section caps, picking, PNG export |
+| `sv-mesh` | Mesh types, generators, TET10, Gmsh MSH reader, surface regions |
+| `sv-fem` | Elements, parallel assembly, materials, boundary conditions, PCG, SA-AMG, error estimate, modal analysis |
+| `sv-geom` | Drives Gmsh as a separate process (CAD/STL to TET10) |
+| `sv-gpu` | Portable wgpu compute backend |
+| `sv-plugin` | Runtime loader for native backends (C ABI) |
+| `sv-core` | Studies, selectors, materials, processes, load test, projects |
+| `sv-render` | wgpu renderer: contours, deformation, section caps, picking |
 | `sv-verify` | Verification cases with references |
 | `sv-cli` | The `sv` command |
 | `sv-app` | The `strainvue` desktop app (egui) |
-| `backends/` | C ABI header, reference C backend, CUDA/HIP backend source (CMake) |
 
-## Packaging
+See [PLAN.md](PLAN.md) for the architecture, the research behind it and the roadmap.
 
-- macOS: `packaging/macos/make-app.sh` builds `StrainVue.app`.
-- Linux: `packaging/linux/build.sh` builds a tarball.
-- Windows: `packaging/windows/build.ps1` builds a zip.
-- CI (`.github/workflows/ci.yml`) builds and tests on all three operating systems.
+</details>
 
-## Status and limitations
+## Limitations
 
 Read these before trusting a number:
 
-- **Analysis types:** linear static (with frictionless compression-only contact against rigid supports and preloaded bolts), modal, linear buckling and steady thermal. Part-to-part contact, friction, plasticity, transient thermal, fatigue and explicit dynamics are on the roadmap in PLAN.md.
-- **Load test assumptions:**
-  - The material is linear elastic. The load is raised in real solved steps; contact and bolt preload are solved at every step.
-  - "Breaks" scales first yield by UTS/yield; ductile metals really carry more.
-  - Buckling ignores the part's own weight.
-- **Supports:**
-  - Supports are ideal.
-  - Frictionless (sliding) supports are two-sided: they also stop the part lifting off. Use `contact` for a face that can lift off.
-  - Contact is a penalty method (stiffness 20× the local nodal stiffness): penetration is a few percent of the local deformation. It is frictionless; with contact only, add a fixed face or a bolt so the part cannot slide.
-  - A bolt without `preload` is rigid. With `preload` it is an axial spring (E·A_s/grip, ISO stress area of the largest coarse thread that fits the hole) with a light tangential restraint standing in for clamp friction; bearing in the hole and the clamped face are compression-only. Bolt bending is not modelled.
-- **FDM model:**
-  - The infill homogenisation (stiffness and strength × ρ^1.5) and the default Z/XY ratios are documented estimates.
-  - Printed-part safety factors depend on how well the mesh resolves the walls. Use `mesh.size` at or below the wall thickness and compare designs at the same mesh.
-- **Stress singularities:** sharp re-entrant corners and point-like supports give peak stresses that grow with mesh refinement. StrainVue flags peaks on constrained nodes and reports an error estimate; judge strength away from such points.
-- **Hardware testing:**
-  - The GPU path has been measured on Apple Silicon (Metal) only.
-  - The CUDA/HIP native backend source has not yet been compiled or run on NVIDIA or AMD hardware.
-  - The Linux and Windows packaging scripts and CI have not yet been run on those systems.
+- **Linear elastic.** StrainVue does static, modal, linear buckling and steady thermal analysis. Contact is frictionless and against rigid supports only. Part-to-part contact, plasticity, transient thermal and fatigue are on the roadmap. "Breaks" scales first yield by UTS/yield, so ductile metals carry more than it says.
+- **Ideal supports.** Sharp re-entrant corners and point-like supports give peak stresses that grow as the mesh is refined. StrainVue flags them and reports an error estimate, so judge strength away from such points.
+- **Printed parts.** The infill model and the default layer-strength ratios are documented estimates. Use an element size at or below the wall thickness, and compare designs at the same mesh.
+- **Hardware.** The GPU path has been measured on Apple silicon (Metal) only. The CUDA/HIP backend source has not yet been run on NVIDIA or AMD hardware.
 
 ## Licence
 
-GPL-3.0-or-later; see [LICENSE](LICENSE).
+StrainVue is free software under the [GPL-3.0-or-later](LICENSE). © 2026 Philipp Henning Buß.
 
-Gmsh (GPL-2.0-or-later) is used as a separate program. A linking exception for vendor GPU and math runtimes is planned before the first native GPU backend release (PLAN.md §2.2).
+It uses [Gmsh](https://gmsh.info) (GPL-2.0-or-later) as a separate program, shipped with the downloads together with its licence.

@@ -1364,6 +1364,40 @@ impl App {
         }
         best.map(|b| b.1)
     }
+    /// For recording the README animations: start the breaking test.
+    #[doc(hidden)]
+    pub fn media_start_breaking_test(&mut self, ctx: &egui::Context) {
+        self.start_breaking_test(ctx);
+    }
+    /// For recording: show the breaking test at load factor `m` (paused there).
+    #[doc(hidden)]
+    pub fn media_breaking_at(&mut self, m: f64) {
+        self.ramp.playing = false;
+        self.ramp.show = m.clamp(0.0, self.ramp.last());
+    }
+    /// For recording: run one check, then show the deformation `mult` times the
+    /// automatic scale, animated (one cycle per 1.6 s of frame time).
+    #[doc(hidden)]
+    pub fn media_check(&mut self, ctx: &egui::Context) {
+        self.solve(ctx);
+        self.set_tool(Tool::Check, ctx);
+    }
+    #[doc(hidden)]
+    pub fn media_deform(&mut self, mult: f32, animate: bool) {
+        self.deform_mult = mult;
+        self.animate = animate;
+        self.anim_phase = 0.0;
+    }
+    /// For recording: the view direction (degrees), framing the part.
+    #[doc(hidden)]
+    pub fn media_view(&mut self, yaw: f64, pitch: f64) {
+        self.fit_view(Some((yaw, pitch)));
+    }
+    /// For recording: switch to a step.
+    #[doc(hidden)]
+    pub fn media_tool(&mut self, t: Tool, ctx: &egui::Context) {
+        self.set_tool(t, ctx);
+    }
     /// Breaking test: the load factor shown, and the last solved one.
     pub fn breaking_shown(&self) -> (f64, f64) {
         (self.ramp.show, self.ramp.last())
