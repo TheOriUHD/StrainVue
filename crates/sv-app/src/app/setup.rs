@@ -3,7 +3,7 @@
 
 use super::widgets;
 use super::*;
-use crate::theme::{self, DANGER, TEXT, TEXT_DIM, TEXT_FAINT, WARN};
+use crate::theme::{self, DANGER, TEXT, TEXT_FAINT, WARN};
 use eframe::egui::{CornerRadius, RichText};
 use sv_core::study::ThermalBcSpec as TB;
 
@@ -345,7 +345,7 @@ impl App {
         Self::panel_title(
             ui,
             "Setup",
-            "Analysis, material, supports and loads. Click faces on the part to apply a support or a load to them.",
+            "Where it is held and what loads it. Click faces on the part to hold or load them.",
         );
         if let Some(e) = self.error.clone() {
             ui.label(RichText::new(&e).size(12.0).color(DANGER));
@@ -353,16 +353,6 @@ impl App {
             ui.add_space(4.0);
         }
         self.analysis_section(ui);
-
-        // Material: how it is made, the family, the grade.
-        widgets::header(ui, "Material", None);
-        if self.material_section(ui) {
-            self.on_study_changed();
-        }
-        if self.process_settings(ui) {
-            self.dirty = true;
-            self.on_study_changed();
-        }
 
         // Supports
         let add_s = widgets::header(ui, "Supports", Some("+ Add"));
@@ -399,6 +389,21 @@ impl App {
 
         self.solver_section(ui);
         self.next_step(ui, Tool::Check);
+        ui.add_space(16.0);
+    }
+
+    // ---------- Material step ----------
+
+    pub(super) fn material_panel(&mut self, ui: &mut egui::Ui) {
+        Self::panel_title(ui, "Material", "What the part is made of, and how it is made.");
+        if self.material_section(ui) {
+            self.on_study_changed();
+        }
+        if self.process_settings(ui) {
+            self.dirty = true;
+            self.on_study_changed();
+        }
+        self.next_step(ui, Tool::Setup);
         ui.add_space(16.0);
     }
 
@@ -441,34 +446,12 @@ impl App {
         }
     }
 
+    /// Settings of the chosen analysis (the analysis itself is picked in the top bar).
     fn analysis_section(&mut self, ui: &mut egui::Ui) {
-        let cur = self.study.study.analysis;
-        let mut pick = None;
-        theme::row(ui, "Analysis", |ui| {
-            let label = super::menu::ANALYSES.iter().find(|a| a.0 == cur).map_or("Stress", |a| a.1);
-            egui::ComboBox::from_id_salt("analysis")
-                .truncate()
-                .selected_text(label)
-                .width(ui.available_width() - 4.0)
-                .show_ui(ui, |ui| {
-                    ui.set_min_width(300.0);
-                    for (a, label, hint) in super::menu::ANALYSES {
-                        if ui
-                            .selectable_label(a == cur, RichText::new(label).family(theme::semibold()))
-                            .on_hover_text(hint)
-                            .clicked()
-                        {
-                            pick = Some(a);
-                        }
-                        ui.label(RichText::new(hint).size(11.5).color(TEXT_DIM));
-                        ui.add_space(2.0);
-                    }
-                })
-                .response
-                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, format!("Analysis: {label}")));
-        });
-        if let Some(a) = pick {
-            self.set_analysis(a);
+        if let Some((_, label, _)) =
+            super::menu::ANALYSES.iter().find(|x| x.0 == self.study.study.analysis && x.0 != Analysis::Static)
+        {
+            widgets::header(ui, label, None);
         }
         match self.study.study.analysis {
             Analysis::Modal => {

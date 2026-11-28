@@ -83,6 +83,7 @@ fn walkthrough() {
     shot(&mut h, "w06_base_clicked");
     click_label(&mut h, "Weight");
     shot(&mut h, "w07_weight");
+    click_label(&mut h, "Material");
     click_label(&mut h, "Steel");
     shot(&mut h, "w08_material");
     click_label(&mut h, "Aluminium");
@@ -102,6 +103,7 @@ fn walkthrough() {
     click_at(&mut h, Pos2::new(760.0, 140.0));
     shot(&mut h, "w12_setup_nothing_selected");
     // A print: process, printer preset, then a section through the infill.
+    click_label(&mut h, "Material");
     click_label(&mut h, "3D print");
     click_label(&mut h, "ASA-CF");
     shot(&mut h, "w12a_asa_cf");

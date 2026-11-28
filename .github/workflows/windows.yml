@@ -1,0 +1,85 @@
+# Windows builds: an installer (StrainVue-<version>-Setup.exe) and a single portable
+# StrainVue-<version>-portable.exe. Both ship everything StrainVue needs, Gmsh included:
+# the installer puts gmsh.exe beside strainvue.exe; the portable exe carries it built in
+# and unpacks it to %LOCALAPPDATA%\StrainVue on first use. The C runtime is linked
+# statically (.cargo/config.toml), so nothing has to be installed first.
+name: Windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+env:
+  GMSH_VERSION: "4.15.2"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Fetch Gmsh
+        shell: pwsh
+        run: |
+          $v = $env:GMSH_VERSION
+          Invoke-WebRequest "https://gmsh.info/bin/Windows/gmsh-$v-Windows64.zip" -OutFile gmsh.zip
+          Expand-Archive gmsh.zip -DestinationPath gmsh-dl
+          New-Item -ItemType Directory -Force bundle | Out-Null
+          Copy-Item "gmsh-dl/gmsh-$v-Windows64/gmsh.exe" bundle/gmsh.exe
+          Copy-Item "gmsh-dl/gmsh-$v-Windows64/LICENSE.txt" bundle/gmsh-LICENSE.txt
+          python -c "import gzip,shutil; shutil.copyfileobj(open('bundle/gmsh.exe','rb'), gzip.open('bundle/gmsh.exe.gz','wb',9))"
+          "VERSION=$((Select-String -Path Cargo.toml -Pattern '^version = \"(.*)\"').Matches[0].Groups[1].Value)" >> $env:GITHUB_ENV
+
+      - name: Build
+        run: cargo build --release -p sv-app -p sv-cli
+
+      - name: Unit tests (engine)
+        run: cargo test --release -p sv-mesh -p sv-fem -p sv-geom -p sv-core
+
+      - name: Mesh with the shipped Gmsh
+        shell: pwsh
+        run: |
+          Copy-Item bundle/gmsh.exe target/release/gmsh.exe
+          $env:STRAINVUE_CACHE = "off"
+          target/release/sv.exe mesh examples/bracket.step
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Installer
+        shell: pwsh
+        run: |
+          $stage = "stage"
+          New-Item -ItemType Directory -Force "$stage/examples" | Out-Null
+          Copy-Item target/release/strainvue.exe, target/release/sv.exe, bundle/gmsh.exe, bundle/gmsh-LICENSE.txt, README.md $stage
+          Copy-Item LICENSE "$stage/LICENSE.txt"
+          Copy-Item examples/*.svs.toml, examples/bracket.step "$stage/examples"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$env:VERSION" "/DStage=$PWD\$stage" "/DOut=$PWD\dist" packaging/windows/strainvue.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Portable build (Gmsh built in)
+        shell: pwsh
+        run: |
+          $env:STRAINVUE_EMBED_GMSH = "$PWD\bundle\gmsh.exe.gz"
+          cargo build --release -p sv-app -p sv-cli --target-dir target-portable
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Copy-Item target-portable/release/strainvue.exe "dist/StrainVue-$env:VERSION-portable.exe"
+
+      - name: Portable meshes without any Gmsh around
+        shell: pwsh
+        run: |
+          $env:STRAINVUE_CACHE = "off"
+          $env:PATH = "C:\Windows\system32;C:\Windows"
+          New-Item -ItemType Directory -Force clean | Out-Null
+          Copy-Item target-portable/release/sv.exe clean/sv.exe
+          clean/sv.exe mesh examples/bracket.step
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-ChildItem "$env:LOCALAPPDATA\StrainVue"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StrainVue-windows
+          path: dist/*.exe

@@ -31,7 +31,9 @@ impl Default for MeshOptions {
     }
 }
 
-/// Locate the gmsh executable.
+/// Locate the gmsh executable: STRAINVUE_GMSH, then the one shipped with StrainVue
+/// (beside the program, in a `gmsh` folder beside it, or built into a portable build),
+/// then the system's.
 pub fn find_gmsh() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("STRAINVUE_GMSH") {
         let p = PathBuf::from(p);
@@ -43,10 +45,15 @@ pub fn find_gmsh() -> Option<PathBuf> {
     if let Ok(me) = std::env::current_exe()
         && let Some(dir) = me.parent()
     {
-        let p = dir.join(exe);
-        if p.is_file() {
-            return Some(p);
+        for p in [dir.join(exe), dir.join("gmsh").join(exe), dir.join("../Resources/gmsh").join(exe)] {
+            if p.is_file() {
+                return Some(p);
+            }
         }
+    }
+    #[cfg(embedded_gmsh)]
+    if let Some(p) = embedded::gmsh() {
+        return Some(p);
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     if let Some(p) = std::env::split_paths(&path).map(|d| d.join(exe)).find(|p| p.is_file()) {
@@ -61,6 +68,62 @@ pub fn find_gmsh() -> Option<PathBuf> {
         &["/usr/bin/gmsh", "/usr/local/bin/gmsh", "/snap/bin/gmsh"]
     };
     common.iter().map(PathBuf::from).find(|p| p.is_file())
+}
+
+/// Where StrainVue keeps files it unpacks for itself (per user, survives restarts).
+pub fn cache_dir() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Caches"))
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+    }?;
+    Some(base.join("StrainVue"))
+}
+
+// flate2 unpacks the built-in gmsh of portable builds.
+#[cfg(not(embedded_gmsh))]
+use flate2 as _;
+
+#[cfg(embedded_gmsh)]
+mod embedded {
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    static GZ: &[u8] = include_bytes!(env!("SV_EMBED_GMSH"));
+
+    /// The built-in gmsh, unpacked once into the cache folder.
+    pub fn gmsh() -> Option<PathBuf> {
+        static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+        PATH.get_or_init(|| {
+            let dir = super::cache_dir()?.join(format!("gmsh-{}-{}", env!("CARGO_PKG_VERSION"), GZ.len()));
+            let exe = dir.join(if cfg!(windows) { "gmsh.exe" } else { "gmsh" });
+            if exe.is_file() {
+                return Some(exe);
+            }
+            std::fs::create_dir_all(&dir).ok()?;
+            let tmp = dir.join(format!("unpacking-{}", std::process::id()));
+            let mut out = std::fs::File::create(&tmp).ok()?;
+            std::io::copy(&mut flate2::read::GzDecoder::new(GZ), &mut out).ok()?;
+            out.flush().ok()?;
+            drop(out);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).ok()?;
+            }
+            // Another StrainVue may have finished first; either copy is the same.
+            if std::fs::rename(&tmp, &exe).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            exe.is_file().then_some(exe)
+        })
+        .clone()
+    }
 }
 
 /// Gmsh version string, if available.

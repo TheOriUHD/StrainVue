@@ -1,9 +1,10 @@
 //! Projects: new, open, import a part, save (`.strainvue`), export, and the home screen.
 
 use super::*;
-use crate::theme::{self, BORDER, TEXT, TEXT_DIM, TEXT_FAINT};
-use eframe::egui::{Align2, CornerRadius, FontId, Margin, RichText};
+use crate::theme::{self, TEXT_DIM};
+use eframe::egui::{CornerRadius, Margin, RichText};
 use sv_core::project as proj;
+use super::dialogs::DialogFor;
 
 /// Something the user asked for that would throw away unsaved changes.
 #[derive(Clone)]
@@ -69,7 +70,7 @@ impl App {
         }
     }
 
-    fn run_pending(&mut self, what: Pending, ctx: &egui::Context) {
+    pub(super) fn run_pending(&mut self, what: Pending, ctx: &egui::Context) {
         // Whatever happens next, the open project's changes were saved or let go.
         self.autosave_clear();
         match what {
@@ -81,13 +82,14 @@ impl App {
             Pending::Home => self.close_project(),
             Pending::Open(Some(p)) => self.open_path(&p, ctx),
             Pending::Open(None) => {
-                if let Some(p) = rfd::FileDialog::new()
+                if self.dialog_open() {
+                    return;
+                }
+                let d = rfd::AsyncFileDialog::new()
                     .add_filter("StrainVue project", &[proj::EXTENSION, proj::LEGACY_EXTENSION, "toml"])
                     .add_filter("Part to import", &PART_EXTS)
-                    .pick_file()
-                {
-                    self.open_path(&p, ctx);
-                }
+                    .pick_file();
+                self.spawn_dialog(DialogFor::Open, d, ctx);
             }
         }
     }
@@ -100,8 +102,8 @@ impl App {
         self.picking = false;
         self.selected = None;
         self.lay_flat = false;
-        self.measure.clear();
-        self.measure_face = None;
+        self.measure_picks.clear();
+        self.measure_hover = None;
         self.results = None;
         self.modal = None;
         self.thermal = None;
@@ -227,27 +229,38 @@ impl App {
     }
 
     pub(super) fn import_dialog(&mut self, ctx: &egui::Context) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("Part", &PART_EXTS).pick_file() {
-            if !self.in_project {
-                self.new_project();
-            }
-            self.import_part(&p, ctx);
+        if self.dialog_open() {
+            return;
         }
+        let d = rfd::AsyncFileDialog::new().add_filter("Part", &PART_EXTS).pick_file();
+        self.spawn_dialog(DialogFor::Import, d, ctx);
     }
 
-    pub(super) fn save(&mut self, save_as: bool) {
-        let path = match (&self.project_path, save_as) {
-            (Some(p), false) => Some(p.clone()),
-            _ => rfd::FileDialog::new()
-                .add_filter("StrainVue project", &[proj::EXTENSION])
-                .set_file_name(format!("{}.{}", self.project_name, proj::EXTENSION))
-                .save_file(),
-        };
-        let Some(mut path) = path else { return };
-        if !proj::is_project(&path) {
-            path.set_extension(proj::EXTENSION);
+    pub(super) fn save(&mut self, save_as: bool, ctx: &egui::Context) {
+        self.save_then(save_as, None, ctx);
+    }
+
+    /// Save (asking where, if the project has no file yet or `save_as`), then do `then`.
+    fn save_then(&mut self, save_as: bool, then: Option<Pending>, ctx: &egui::Context) {
+        match (&self.project_path, save_as) {
+            (Some(p), false) => {
+                let p = p.clone();
+                self.save_to(&p);
+                if let Some(what) = then
+                    && !self.dirty
+                {
+                    self.run_pending(what, ctx);
+                }
+            }
+            _ if self.dialog_open() => {}
+            _ => {
+                let d = rfd::AsyncFileDialog::new()
+                    .add_filter("StrainVue project", &[proj::EXTENSION])
+                    .set_file_name(format!("{}.{}", self.project_name, proj::EXTENSION))
+                    .save_file();
+                self.spawn_dialog(DialogFor::Save(then), d, ctx);
+            }
         }
-        self.save_to(&path);
     }
 
     /// Save the project to `path` (also used by tests).
@@ -273,31 +286,41 @@ impl App {
             Tool::Check => "check",
             Tool::Break => "breaking test",
             Tool::Place => "placement",
+            Tool::Material => "material",
             Tool::Measure => "measure",
             Tool::Setup => "setup",
         };
         format!("{} - {what}", self.project_name)
     }
 
-    pub(super) fn export_png(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+    pub(super) fn export_png(&mut self, ctx: &egui::Context) {
+        if self.dialog_open() {
+            return;
+        }
+        let d = rfd::AsyncFileDialog::new()
             .add_filter("PNG image", &["png"])
             .set_file_name(format!("{}.png", self.export_stem()))
-            .save_file()
-        else {
-            return;
-        };
-        match self.renderer.read_rgba().and_then(|(w, h, px)| sv_render::write_png(&path, w, h, &px)) {
+            .save_file();
+        self.spawn_dialog(DialogFor::ExportPng, d, ctx);
+    }
+
+    pub(super) fn write_png(&mut self, path: &Path) {
+        match self.renderer.read_rgba().and_then(|(w, h, px)| sv_render::write_png(path, w, h, &px)) {
             Ok(()) => self.status = format!("Saved {}", path.display()),
             Err(e) => self.error = Some(format!("PNG export failed: {e:#}")),
         }
     }
 
     /// Results for ParaView: a folder named after the project.
-    pub(super) fn export_vtu(&mut self) {
-        let Some(parent) = rfd::FileDialog::new().set_title("Export results into folder").pick_folder() else {
+    pub(super) fn export_vtu(&mut self, ctx: &egui::Context) {
+        if self.dialog_open() {
             return;
-        };
+        }
+        let d = rfd::AsyncFileDialog::new().set_title("Export results into folder").pick_folder();
+        self.spawn_dialog(DialogFor::ExportVtu, d, ctx);
+    }
+
+    pub(super) fn write_vtu(&mut self, parent: &Path) {
         let dir = parent.join(format!("{} results", self.project_name));
         let result = if let Some(run) = &self.modal {
             sv_core::write_modal_outputs(&dir, run).map(|p| (p, serde_json::to_string_pretty(&run.summary)))
@@ -359,11 +382,8 @@ impl App {
         });
         match answer {
             Some(0) => {
-                self.save(false);
-                if !self.dirty {
-                    self.pending = None;
-                    self.run_pending(what, ctx);
-                }
+                self.pending = None;
+                self.save_then(false, Some(what), ctx);
             }
             Some(1) => {
                 self.pending = None;
@@ -378,126 +398,6 @@ impl App {
     // ---------- home screen ----------
 
     /// Full window when no project is open: start something, or pick up where you left off.
-    pub(super) fn home_screen(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        let rect = ui.max_rect();
-        ui.painter().rect_filled(rect, 0.0, theme::BG_APP);
-        let card = Rect::from_center_size(
-            rect.center(),
-            Vec2::new(760.0f32.min(rect.width() - 40.0), 460.0f32.min(rect.height() - 40.0)),
-        );
-        ui.painter().rect_filled(card, CornerRadius::same(6), theme::BG_BAR);
-        ui.painter().rect_stroke(card, CornerRadius::same(6), Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
-        let split = card.left() + 300.0;
-        ui.painter().vline(split, card.y_range().shrink(20.0), Stroke::new(1.0, BORDER));
-
-        // Left: start.
-        let mut left = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(Rect::from_min_max(
-                    card.min + Vec2::splat(28.0),
-                    Pos2::new(split - 24.0, card.bottom() - 24.0),
-                ))
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        left.horizontal(|ui| {
-            let (mark, _) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::hover());
-            ui.painter().rect_filled(mark, CornerRadius::ZERO, theme::ACCENT);
-            ui.painter().rect_filled(mark.shrink(6.0), CornerRadius::ZERO, theme::BG_BAR);
-            ui.add_space(4.0);
-            ui.label(RichText::new("StrainVue").size(22.0).family(theme::semibold()).color(Color32::WHITE));
-        });
-        left.label(RichText::new("Structural simulation for real parts").color(TEXT_DIM));
-        left.add_space(22.0);
-        let big = |ui: &mut egui::Ui, title: &str, hint: &str, primary: bool| {
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::click());
-            let fill = match (primary, resp.hovered()) {
-                (true, true) => theme::ACCENT_HOVER,
-                (true, false) => theme::ACCENT,
-                (false, true) => theme::BG_HOVER,
-                (false, false) => theme::BG_ACTIVE,
-            };
-            let p = ui.painter();
-            p.rect_filled(r, CornerRadius::same(theme::RADIUS), fill);
-            p.text(
-                r.left_top() + Vec2::new(14.0, 9.0),
-                Align2::LEFT_TOP,
-                title,
-                FontId::proportional(14.5),
-                Color32::WHITE,
-            );
-            p.text(
-                r.left_top() + Vec2::new(14.0, 29.0),
-                Align2::LEFT_TOP,
-                hint,
-                FontId::proportional(12.0),
-                if primary { Color32::from_white_alpha(200) } else { TEXT_DIM },
-            );
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
-            ui.add_space(8.0);
-            resp
-        };
-        if big(&mut left, "New project", "Empty project", true).clicked() {
-            self.new_project();
-        }
-        if big(&mut left, "Import part…", "STEP, IGES, STL", false).clicked() {
-            self.import_dialog(&ctx);
-        }
-        if big(&mut left, "Open project…", ".strainvue files", false).clicked() {
-            self.run_pending(Pending::Open(None), &ctx);
-        }
-        left.add_space(6.0);
-        left.label(RichText::new("Drop a file to open it.").size(12.0).color(TEXT_FAINT));
-        let foot = Pos2::new(card.left() + 28.0, card.bottom() - 18.0);
-        let r = ui.painter().text(
-            foot,
-            Align2::LEFT_BOTTOM,
-            super::splash::COPYRIGHT,
-            FontId::proportional(11.5),
-            TEXT_FAINT,
-        );
-        let resp = ui.interact(r, egui::Id::unique("home_about"), Sense::click());
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, "About StrainVue"));
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("About StrainVue").clicked() {
-            self.show_about = true;
-        }
-
-        // Right: recent projects and examples.
-        let right_rect = Rect::from_min_max(Pos2::new(split + 24.0, card.top() + 28.0), card.max - Vec2::splat(24.0));
-        let mut right =
-            ui.new_child(egui::UiBuilder::new().max_rect(right_rect).layout(egui::Layout::top_down(egui::Align::Min)));
-        right.set_clip_rect(right_rect.expand(2.0));
-        let examples = super::ui::find_examples();
-        let is_example = |p: &PathBuf| p.parent().and_then(|d| d.file_name()).is_some_and(|d| d == "examples");
-        let recent: Vec<PathBuf> = self.recent.iter().filter(|p| !is_example(p)).take(6).cloned().collect();
-        let mut open = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut right, |ui| {
-            theme::section(ui, "Recent projects");
-            if recent.is_empty() {
-                ui.label(RichText::new("Projects you save show up here.").size(12.0).color(TEXT_FAINT));
-            }
-            for p in &recent {
-                let dir = p.parent().map(|d| d.display().to_string()).unwrap_or_default();
-                if theme::list_row(ui, false, &proj::name_of(p), &super::ui::short_dir(&dir), theme::ACCENT).clicked() {
-                    open = Some(p.clone());
-                }
-            }
-            ui.add_space(10.0);
-            theme::section(ui, "Examples");
-            for p in examples.iter().filter(|p| is_study(p)) {
-                if theme::list_row(ui, false, &proj::name_of(p), "example", Color32::from_rgb(0x6B, 0x70, 0x78))
-                    .clicked()
-                {
-                    open = Some(p.clone());
-                }
-            }
-        });
-        if let Some(p) = open {
-            self.open_path(&p, &ctx);
-        }
-        let _ = TEXT;
-    }
-
     /// Viewport of a project that has no part yet.
     pub(super) fn import_prompt(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let ctx = ui.ctx().clone();

@@ -1,8 +1,10 @@
+# An aluminium cantilever beam (120 × 20 × 10 mm), clamped at one end and pushed
+# down at the other: the textbook case, to compare with beam theory.
 # StrainVue study file. Units: mm, N, MPa, tonne/mm^3.
 # Run with:  sv solve example.svs.toml
 
 [study]
-name = "bracket"
+name = "cantilever beam"
 analysis = "static"
 
 [geometry]

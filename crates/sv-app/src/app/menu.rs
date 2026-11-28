@@ -53,20 +53,32 @@ impl App {
     pub(super) fn top_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let bar = ui.max_rect();
-        // Centre: the project name (painted, so it never pushes the menus or buttons).
+        // Centre: the analysis, which decides what the whole project computes.
+        {
+            let options: Vec<(Analysis, &str)> = ANALYSES.iter().map(|(a, l, _)| (*a, *l)).collect();
+            // The switch's width, as `theme::segmented` lays it out, to centre it exactly.
+            let w: f32 = options
+                .iter()
+                .map(|(_, t)| {
+                    ui.painter().layout_no_wrap((*t).to_owned(), egui::FontId::proportional(12.5), Color32::WHITE).size().x
+                        + 16.0
+                })
+                .sum();
+            let mut c = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_center_size(bar.center(), Vec2::new(w + 2.0, bar.height())))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            let mut a = self.study.study.analysis;
+            if theme::segmented(&mut c, &mut a, &options) {
+                self.set_analysis(a);
+            }
+        }
         let name = format!("{}{}", self.project_name, if self.dirty { " •" } else { "" });
-        let title = ui.painter().text(
-            bar.center(),
-            egui::Align2::CENTER_CENTER,
-            &name,
-            egui::FontId::proportional(12.5),
-            Color32::WHITE,
-        );
         let tip = match &self.project_path {
             Some(p) => p.display().to_string(),
             None => "Not saved yet".into(),
         };
-        ui.interact(title, egui::Id::unique("project_title"), Sense::hover()).on_hover_text(tip);
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -96,6 +108,11 @@ impl App {
                     self.request(project::Pending::Home, &ctx);
                 }
                 ui.add_space(4.0);
+                if self.has_native_menu() {
+                    // The menus are in the system menu bar; the project name sits by the logo.
+                    ui.label(RichText::new(&name).size(12.5).color(Color32::WHITE)).on_hover_text(&tip);
+                    return;
+                }
                 // Menu titles read as plain text until hovered or open, like a desktop menu bar.
                 ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
                 let w = &mut ui.visuals_mut().widgets;
@@ -113,6 +130,8 @@ impl App {
                         _ => self.help_menu(ui),
                     });
                 }
+                ui.add_space(8.0);
+                ui.label(RichText::new(&name).size(12.5).color(Color32::WHITE)).on_hover_text(&tip);
             });
         });
     }
@@ -148,17 +167,17 @@ impl App {
         }
         ui.separator();
         if item(ui, true, "Save", &cmd("S")) {
-            self.save(false);
+            self.save(false, ctx);
         }
         if item(ui, true, "Save as…", &shift_cmd("S")) {
-            self.save(true);
+            self.save(true, ctx);
         }
         ui.separator();
         ui.add_enabled_ui(self.model.is_some(), |ui| {
             ui.menu_button("Export", |ui| {
                 ui.set_min_width(230.0);
                 if ui.button("Image of the view (PNG)…").clicked() {
-                    self.export_png();
+                    self.export_png(ctx);
                 }
                 if ui
                     .add_enabled(
@@ -167,7 +186,7 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.export_vtu();
+                    self.export_vtu(ctx);
                 }
             });
         });
@@ -339,14 +358,17 @@ impl App {
 
     /// Single-key and ⌘ shortcuts that the menus list (tool keys live in `tools.rs`).
     pub(super) fn menu_keys(&mut self, ctx: &egui::Context) {
-        let cmd_key = |k| ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(k));
-        let shift_cmd_key = |k| ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(k));
+        // With the system menu bar, ⌘ shortcuts are the menus' key equivalents.
+        let native = self.has_native_menu();
+        let cmd_key = |k| !native && ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(k));
+        let shift_cmd_key =
+            |k| !native && ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(k));
         if self.in_project {
             if cmd_key(egui::Key::S) {
-                self.save(false);
+                self.save(false, ctx);
             }
             if shift_cmd_key(egui::Key::S) {
-                self.save(true);
+                self.save(true, ctx);
             }
             // Text fields keep ⌘Z for their own text.
             if !ctx.egui_wants_keyboard_input() {
@@ -489,7 +511,8 @@ impl App {
                         "Steps",
                         vec![
                             ("P".into(), "Place the part"),
-                            ("S".into(), "Set up material, supports, loads"),
+                            ("T".into(), "Material"),
+                            ("S".into(), "Set up supports and loads"),
                             ("M".into(), "Measure"),
                             ("C".into(), "Check"),
                             ("B".into(), "Breaking test"),

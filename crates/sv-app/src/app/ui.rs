@@ -481,9 +481,9 @@ impl App {
         // Hover: show what a click would act on.
         let picks_faces = setup
             && match self.tool {
-                Tool::Setup | Tool::Measure => true,
+                Tool::Setup => true,
                 Tool::Place => self.lay_flat,
-                Tool::Check | Tool::Break => false,
+                Tool::Material | Tool::Measure | Tool::Check | Tool::Break => false,
             };
         let hover = if response.hovered() && !response.dragged() && picks_faces {
             ui.input(|i| i.pointer.hover_pos()).and_then(|pos| self.pick_region(rect, pos).map(|r| r.0))
@@ -492,6 +492,23 @@ impl App {
         };
         if hover != self.hover {
             self.hover = hover;
+        }
+        // Measure: faces, edges, corners and holes under the pointer.
+        if self.tool == Tool::Measure && setup {
+            self.ensure_measure_geo();
+            let mh = if response.hovered() && !response.dragged() {
+                ui.input(|i| i.pointer.hover_pos()).and_then(|pos| self.measure_pick_at(rect, pos))
+            } else {
+                None
+            };
+            if mh != self.measure_hover {
+                self.measure_hover = mh;
+            }
+            if mh.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        } else {
+            self.measure_hover = None;
         }
         if self.hover.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -505,6 +522,12 @@ impl App {
             && let Some(pos) = response.interact_pointer_pos()
         {
             let shift = ui.input(|i| i.modifiers.shift);
+            if self.tool == Tool::Measure && setup {
+                match self.measure_pick_at(rect, pos) {
+                    Some(p) => self.measure_click(p),
+                    None => self.measure_picks.clear(),
+                }
+            } else {
             match self.pick_region(rect, pos) {
                 None => {
                     // Empty space: clear the selection.
@@ -518,11 +541,6 @@ impl App {
                 Some((region, _)) if self.tool == Tool::Place => {
                     if self.lay_flat {
                         self.lay_flat_click(&region);
-                    }
-                }
-                Some((region, _)) if self.tool == Tool::Measure => {
-                    if let Some(p) = self.pick_point(rect, pos) {
-                        self.measure_click(p, region);
                     }
                 }
                 Some((region, _)) if setup => self.setup_click(region, pos, shift),
@@ -543,6 +561,7 @@ impl App {
                     }
                     self.probe = Some(text);
                 }
+            }
             }
         }
 
@@ -659,7 +678,7 @@ impl App {
         if self.lay_flat && self.tool == Tool::Place {
             self.banner(ui, rect, "Click the face that should sit on the floor", "Cancel", |app| app.lay_flat = false);
         }
-        if picks_faces && response.hovered() {
+        if (picks_faces || (self.tool == Tool::Measure && setup)) && response.hovered() {
             self.hover_tag(ui, rect);
         }
         if let Some(e) = self.error.clone() {
@@ -694,22 +713,12 @@ impl App {
         Some((model.surface.region_names[model.surface.triangle_region[tri] as usize].clone(), node))
     }
 
-    /// The exact point on the part under a screen position.
-    pub(super) fn pick_point(&self, rect: Rect, pos: Pos2) -> Option<[f64; 3]> {
-        let model = self.model.as_ref()?;
-        let ndc = [
-            2.0 * ((pos.x - rect.left()) / rect.width()) as f64 - 1.0,
-            1.0 - 2.0 * ((pos.y - rect.top()) / rect.height()) as f64,
-        ];
-        let (o, d) = self.camera.ray(ndc, rect.width() as f64 / rect.height() as f64, self.renderer.radius());
-        let (tri, _, u, v) = model.surface.pick(o, d)?;
-        let p = model.surface.triangles[tri].map(|k| model.mesh.nodes[model.surface.node[k as usize] as usize]);
-        let w = [1.0 - u - v, u, v];
-        Some([0, 1, 2].map(|k| w[0] * p[0][k] + w[1] * p[1][k] + w[2] * p[2][k]))
-    }
 
     /// What a click would do, next to the pointer.
     fn hover_tag(&self, ui: &egui::Ui, rect: Rect) {
+        if self.tool == Tool::Measure {
+            return self.measure_hover_tag(ui, rect);
+        }
         let (Some(region), Some(pos)) = (&self.hover, ui.input(|i| i.pointer.hover_pos())) else { return };
         let hole = self.model.as_ref().and_then(|m| m.holes.iter().find(|h| h.groups.contains(region)));
         let what = match hole {
@@ -717,7 +726,7 @@ impl App {
             None => "Face".to_string(),
         };
         let text = match self.tool {
-            Tool::Place | Tool::Measure => what,
+            Tool::Place | Tool::Material | Tool::Measure => what,
             _ => {
                 let groups = hole.map_or_else(|| vec![region.clone()], |h| h.groups.clone());
                 let uses = |sel: Option<&Selector>| matches!(sel, Some(Selector::Groups(v)) if v.contains(region));
@@ -1138,6 +1147,33 @@ pub(super) fn short_dir(dir: &str) -> String {
     if n > 34 { format!("…{}", d.chars().skip(n - 33).collect::<String>()) } else { d }
 }
 
+/// The example studies, built in so every build has them.
+const EXAMPLES: [(&str, &[u8]); 10] = [
+    ("beam.svs.toml", include_bytes!("../../../../examples/beam.svs.toml")),
+    ("bracket-joint-loadtest.svs.toml", include_bytes!("../../../../examples/bracket-joint-loadtest.svs.toml")),
+    ("bracket-loadtest.svs.toml", include_bytes!("../../../../examples/bracket-loadtest.svs.toml")),
+    ("bracket-modal.svs.toml", include_bytes!("../../../../examples/bracket-modal.svs.toml")),
+    ("bracket-preload.svs.toml", include_bytes!("../../../../examples/bracket-preload.svs.toml")),
+    ("bracket-thermal.svs.toml", include_bytes!("../../../../examples/bracket-thermal.svs.toml")),
+    ("bracket.step", include_bytes!("../../../../examples/bracket.step")),
+    ("bracket.svs.toml", include_bytes!("../../../../examples/bracket.svs.toml")),
+    ("printed-bracket.svs.toml", include_bytes!("../../../../examples/printed-bracket.svs.toml")),
+    ("strut-buckling.svs.toml", include_bytes!("../../../../examples/strut-buckling.svs.toml")),
+];
+
+/// Write the built-in examples to the cache folder (once per version).
+fn unpack_examples() -> Option<PathBuf> {
+    let dir = sv_geom::cache_dir()?.join(format!("examples-{}", env!("CARGO_PKG_VERSION"))).join("examples");
+    for (name, data) in EXAMPLES {
+        let p = dir.join(name);
+        if std::fs::metadata(&p).map(|m| m.len()).ok() != Some(data.len() as u64) {
+            std::fs::create_dir_all(&dir).ok()?;
+            std::fs::write(&p, data).ok()?;
+        }
+    }
+    Some(dir)
+}
+
 pub(super) fn find_examples() -> Vec<PathBuf> {
     let mut dirs = vec![PathBuf::from("examples")];
     if let Ok(exe) = std::env::current_exe()
@@ -1149,6 +1185,10 @@ pub(super) fn find_examples() -> Vec<PathBuf> {
     }
     // Running from the source tree (cargo run / cargo test).
     dirs.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples")));
+    // Last: the copies built into the program (a portable build has no folder beside it).
+    if let Some(d) = unpack_examples() {
+        dirs.push(d);
+    }
     for d in dirs {
         if let Ok(rd) = std::fs::read_dir(&d) {
             let mut v: Vec<PathBuf> = rd
@@ -1202,13 +1242,51 @@ fn turbo(x: f32) -> Color32 {
     Color32::from_rgb(q(r), q(g), q(b))
 }
 
+impl App {
+    /// The main window's size: the default, shrunk to fit the screen.
+    fn main_size(&self, ctx: &egui::Context) -> Vec2 {
+        let want = Vec2::from(MAIN_SIZE);
+        match ctx.input(|i| i.viewport().monitor_size) {
+            Some(m) if m.x > 0.0 && m.y > 0.0 => want.min(m * Vec2::new(0.92, 0.86)),
+            _ => want,
+        }
+    }
+
+    /// The splash has faded out (the window is fully transparent now): resize the window
+    /// into the main window, centred, while nobody can see it.
+    fn grow_into_main_window(&mut self, ctx: &egui::Context) {
+        let size = self.main_size(ctx);
+        let monitor = ctx.input(|i| i.viewport().monitor_size);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::from(MAIN_MIN_SIZE).min(size)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        if let Some(m) = monitor {
+            // Allow for the title bar the window gets once it is the main window.
+            let outer = size + Vec2::new(0.0, 28.0);
+            let pos = ((m - outer) * 0.5).max(Vec2::ZERO);
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos.to_pos2()));
+        }
+        self.window = WindowPhase::Growing(std::time::Instant::now());
+        ctx.request_repaint();
+    }
+}
+
 impl eframe::App for App {
+    /// While the window is the splash, everything outside the card is see-through.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if self.window == WindowPhase::Normal {
+            visuals.panel_fill.to_normalized_gamma_f32()
+        } else {
+            [0.0; 4]
+        }
+    }
+
     /// A normal exit: nothing to recover next time.
     fn on_exit(&mut self) {
         self.autosave_clear();
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_job();
         self.ramp_poll();
@@ -1217,6 +1295,28 @@ impl eframe::App for App {
             && !sp.show(&ctx, &self.render_state)
         {
             self.splash = None;
+            if self.window == WindowPhase::Splash {
+                self.grow_into_main_window(&ctx);
+            }
+        }
+        match self.window {
+            // The window is the splash (or still invisible while it grows): no app yet.
+            WindowPhase::Splash => return,
+            WindowPhase::Growing(since) => {
+                let target = self.main_size(&ctx);
+                let now = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+                let there = now.is_some_and(|s| (s - target).length() < 2.0);
+                if there || since.elapsed().as_secs_f32() > 0.6 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                    #[cfg(target_os = "macos")]
+                    make_window_opaque(frame);
+                    self.window = WindowPhase::Normal;
+                } else {
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+            WindowPhase::Normal => {}
         }
         self.update_title(&ctx);
         let has_results = self.results.is_some() || self.modal.is_some() || self.thermal.is_some();
@@ -1229,12 +1329,19 @@ impl eframe::App for App {
             self.set_display(Display::Setup);
         }
         self.show_results = self.display == Display::Results;
+        self.poll_dialog(&ctx);
+        #[cfg(target_os = "macos")]
+        self.native_menu_tick(&ctx);
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect()
         });
         // Files opened from Finder, the Dock or "Open With" arrive like drops.
-        let dropped: Vec<PathBuf> = crate::open_files::take().into_iter().chain(dropped).collect();
-        if let Some(p) = dropped.first() {
+        // They wait while a dialog is open; drops made then are dropped.
+        let from_finder = if self.dialog_open() { Vec::new() } else { crate::open_files::take() };
+        let dropped: Vec<PathBuf> = from_finder.into_iter().chain(dropped).collect();
+        // While a file dialog is open, files dropped on the window are ignored: the
+        // dialog decides what opens next.
+        if let Some(p) = dropped.first().filter(|_| !self.dialog_open()) {
             let is_part =
                 !sv_core::project::is_project(p) && !p.to_string_lossy().to_ascii_lowercase().ends_with(".toml");
             if self.in_project && !self.has_part() && is_part {
@@ -1332,4 +1439,19 @@ fn fixed_width(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
     add(&mut child);
     ui.allocate_rect(rect, egui::Sense::hover());
+}
+
+/// The window was created see-through for the borderless splash. As the main window it is
+/// opaque again, or macOS leaves its title bar see-through too.
+#[cfg(target_os = "macos")]
+fn make_window_opaque(frame: &eframe::Frame) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = frame.window_handle() else { return };
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else { return };
+    // SAFETY: the handle's view is the app window's live NSView, used on the main thread.
+    let view: &objc2_app_kit::NSView = unsafe { h.ns_view.cast().as_ref() };
+    if let Some(window) = view.window() {
+        window.setOpaque(true);
+        window.setBackgroundColor(Some(&objc2_app_kit::NSColor::windowBackgroundColor()));
+    }
 }

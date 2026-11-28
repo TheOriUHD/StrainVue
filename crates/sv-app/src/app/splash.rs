@@ -12,6 +12,9 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 use sv_core::loadtest::{Step, StepEvent};
 
+/// Size of the splash card, and of the window while it is the splash.
+pub const SIZE: [f32; 2] = [780.0, 488.0];
+
 /// Shortest time the splash stays up, so a fast start does not flash it.
 const MIN_SHOW: f32 = 0.6;
 const FADE: f32 = 0.25;
@@ -49,6 +52,9 @@ pub(super) struct Splash {
     closing: Option<Instant>,
     /// Stay up until clicked (screenshots in tests).
     pub hold: bool,
+    /// The window is the splash (borderless, card-sized), rather than the splash being
+    /// drawn over a full-size window.
+    pub windowed: bool,
 }
 
 impl Splash {
@@ -70,6 +76,7 @@ impl Splash {
             demo: None,
             closing: None,
             hold: false,
+            windowed: false,
         }
     }
 
@@ -121,15 +128,21 @@ impl Splash {
             // Swallow input meant for the app underneath.
             let _ = ui.allocate_rect(screen, Sense::click_and_drag());
             let p = ui.painter().clone();
-            p.rect_filled(screen, 0.0, Color32::from_rgb(0x10, 0x11, 0x13));
-            let size = Vec2::new(780.0f32.min(screen.width() - 48.0), 488.0f32.min(screen.height() - 48.0));
-            let card = Rect::from_center_size(screen.center(), size);
             let r = CornerRadius::same(10);
-            // Soft shadow, card and hairline border.
-            for k in 1..=6 {
-                let e = k as f32 * 3.0;
-                p.rect_filled(card.expand(e), CornerRadius::same(10 + k * 3), Color32::from_black_alpha(14));
-            }
+            let card = if self.windowed {
+                // The window is the card; the system draws its shadow.
+                screen
+            } else {
+                p.rect_filled(screen, 0.0, Color32::from_rgb(0x10, 0x11, 0x13));
+                let size = Vec2::new(SIZE[0].min(screen.width() - 48.0), SIZE[1].min(screen.height() - 48.0));
+                let card = Rect::from_center_size(screen.center(), size);
+                // Soft shadow under the card.
+                for k in 1..=6 {
+                    let e = k as f32 * 3.0;
+                    p.rect_filled(card.expand(e), CornerRadius::same(10 + k * 3), Color32::from_black_alpha(14));
+                }
+                card
+            };
             p.rect_filled(card, r, theme::BG_BAR);
 
             // Top: the live demo.

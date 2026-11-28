@@ -2,13 +2,18 @@
 
 mod autosave;
 mod breaking;
+mod dialogs;
 mod engine;
 mod history;
+mod home;
 mod material;
+mod measure;
 mod menu;
+#[cfg(target_os = "macos")]
+mod native_menu;
 mod project;
 mod setup;
-mod splash;
+pub mod splash;
 mod tools;
 mod ui;
 mod widgets;
@@ -91,12 +96,17 @@ pub struct App {
     /// Place tool: the next click lays that face flat on the floor.
     lay_flat: bool,
     /// Measure tool: picked points and the last face clicked.
-    measure: Vec<[f64; 3]>,
-    measure_face: Option<String>,
+    /// Measure tool: what is picked (up to two), what is under the pointer, and the
+    /// part's recognised faces/edges/corners (keyed to the mesh they came from).
+    measure_picks: Vec<measure::Pick>,
+    measure_hover: Option<measure::Pick>,
+    measure_geo: Option<(usize, measure::Geometry)>,
     /// Put the next loaded part on the floor, centred (fresh imports).
     autoplace: bool,
     /// A question waiting for an answer (unsaved changes).
     pending: Option<project::Pending>,
+    /// An open file dialog, answered on a later frame.
+    dialog: Option<dialogs::DialogJob>,
     title: String,
 
     model: Option<Model>,
@@ -148,6 +158,11 @@ pub struct App {
     hardware: sv_render::HardwareMode,
     /// Help → Keyboard shortcuts is open.
     show_shortcuts: bool,
+    /// Home screen state: which view, the example and recent-file previews.
+    home: home::Home,
+    /// The macOS menu bar, when the app runs as the desktop app.
+    #[cfg(target_os = "macos")]
+    native_menu: Option<native_menu::NativeMenu>,
     /// Help → About is open.
     show_about: bool,
     /// Orthographic projection (View menu).
@@ -171,6 +186,8 @@ pub struct App {
     remap_from: Option<Arc<Mesh>>,
     /// Start-up splash, while it shows.
     splash: Option<splash::Splash>,
+    /// The window's start-up shape: the splash, then growing into the main window.
+    window: WindowPhase,
     /// Fingerprint of everything the scene annotations depend on.
     scene_key: u64,
     /// Where the viewport was last drawn.
@@ -322,10 +339,12 @@ impl App {
             stale: false,
             tool: Tool::Setup,
             lay_flat: false,
-            measure: Vec::new(),
-            measure_face: None,
+            measure_picks: Vec::new(),
+            measure_hover: None,
+            measure_geo: None,
             autoplace: false,
             pending: None,
+            dialog: None,
             title: String::new(),
             model: None,
             results: None,
@@ -362,6 +381,9 @@ impl App {
             show_grid: true,
             hardware: sv_render::HardwareMode::Solid,
             show_shortcuts: false,
+            home: home::Home::default(),
+            #[cfg(target_os = "macos")]
+            native_menu: None,
             show_about: false,
             ortho: false,
             history: Default::default(),
@@ -375,6 +397,7 @@ impl App {
             warm_seen: None,
             recent: load_recent(),
             splash: None,
+            window: WindowPhase::Normal,
             remap_from: None,
             scene_key: 0,
             view_rect: None,
@@ -397,6 +420,25 @@ impl App {
         // The desktop app (not tests) autosaves and offers to restore work a crash left behind.
         self.enable_autosave(None);
         self
+    }
+
+    /// The desktop app: the window starts as the splash itself (borderless, card-sized,
+    /// see `main.rs`) and becomes the main window once start-up is done.
+    pub fn with_splash_window(mut self, cc: &eframe::CreationContext<'_>) -> App {
+        self = self.with_splash(cc);
+        if let Some(s) = &mut self.splash {
+            s.windowed = true;
+            self.window = WindowPhase::Splash;
+        }
+        self
+    }
+
+    /// Commands live in the system menu bar (macOS), not in a menu row in the window.
+    pub(super) fn has_native_menu(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.native_menu.is_some();
+        #[cfg(not(target_os = "macos"))]
+        false
     }
 
     /// Keep the splash up until it is clicked (for screenshots).
@@ -636,7 +678,7 @@ impl App {
         self.buckling = None;
         self.buckling_view = None;
         self.field_values = None;
-        self.measure.clear();
+        self.measure_picks.clear();
         self.install_model(raw, false);
         // Keep the view direction, frame the part where it now is.
         if let Some(m) = &self.model {
@@ -944,6 +986,9 @@ impl App {
             self.picking
         )
         .hash(&mut h);
+        if self.tool == Tool::Measure {
+            format!("{:?}{:?}", self.measure_picks, self.measure_hover).hash(&mut h);
+        }
         self.model.as_ref().map(|m| m.mesh.nodes.len()).hash(&mut h);
         h.finish() | 1
     }
@@ -999,6 +1044,28 @@ impl App {
             }
             if !self.face_sel.is_empty() {
                 tint(&Selector::Groups(self.face_sel.clone()), 5.0, &mut h);
+            }
+            // Measure: picked faces lit, the face under the pointer lifted.
+            if self.tool == Tool::Measure
+                && let Some((_, g)) = &self.measure_geo
+            {
+                let lit = |f: usize| {
+                    if self.measure_picks.contains(&measure::Pick::Face(f)) {
+                        5.0
+                    } else if self.measure_hover == Some(measure::Pick::Face(f)) {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                };
+                for (t, tri) in model.surface.triangles.iter().enumerate() {
+                    let v = lit(g.face_of[model.surface.triangle_region[t] as usize]);
+                    if v > 0.0 {
+                        for &k in tri {
+                            h[k as usize] = v;
+                        }
+                    }
+                }
             }
             glyphs.extend(self.load_arrows(model));
             // Labels: every support and load in words.
@@ -1254,6 +1321,30 @@ impl App {
         }
         best.map(|b| b.1)
     }
+    /// Measure tool, for tests: (faces, straight edges, full circular edges, corners).
+    pub fn measure_counts(&mut self) -> (usize, usize, usize, usize) {
+        self.ensure_measure_geo();
+        let Some((_, g)) = &self.measure_geo else { return (0, 0, 0, 0) };
+        let lines = g.edges.iter().filter(|e| matches!(e.kind, measure::EdgeKind::Line { .. })).count();
+        let circles = g
+            .edges
+            .iter()
+            .filter(|e| matches!(e.kind, measure::EdgeKind::Circle { sweep, .. } if sweep > 350.0))
+            .count();
+        (g.faces.len(), lines, circles, g.corners.len())
+    }
+    /// Measure tool: the picks' names, then "label: value" for each result row.
+    pub fn measure_summary(&self) -> Vec<String> {
+        let Some((_, g)) = &self.measure_geo else { return Vec::new() };
+        let mut out: Vec<String> = self.measure_picks.iter().map(|p| g.name(*p)).collect();
+        let rows = match self.measure_picks[..] {
+            [a] => g.single(a),
+            [a, b] => g.pair(a, b).0,
+            _ => Vec::new(),
+        };
+        out.extend(rows.into_iter().map(|r| format!("{}: {}", r.label, r.value)));
+        out
+    }
     /// The flat region facing `dir` whose centre lies lowest (or highest) along `dir`.
     pub fn region_facing(&self, dir: [f64; 3], highest: bool) -> Option<String> {
         let m = self.model.as_ref()?;
@@ -1430,3 +1521,18 @@ impl App {
         }
     }
 }
+
+/// How far the window is from the splash to the main window.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum WindowPhase {
+    /// The window is the splash.
+    Splash,
+    /// The splash has faded out; the (transparent, so invisible) window is being
+    /// resized into the main window. Since when.
+    Growing(std::time::Instant),
+    Normal,
+}
+
+/// Size of the main window, fitted to the screen.
+pub const MAIN_SIZE: [f32; 2] = [1480.0, 920.0];
+pub const MAIN_MIN_SIZE: [f32; 2] = [900.0, 600.0];

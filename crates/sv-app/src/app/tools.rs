@@ -11,7 +11,9 @@ use sv_core::study::Placement;
 pub enum Tool {
     /// Turn and move the part into the position it is used in.
     Place,
-    /// Supports, loads, material.
+    /// What it is made of, and how.
+    Material,
+    /// Analysis, supports, loads.
     Setup,
     /// Distances and sizes.
     Measure,
@@ -22,11 +24,12 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 5] = [Tool::Place, Tool::Setup, Tool::Measure, Tool::Check, Tool::Break];
+    pub const ALL: [Tool; 6] = [Tool::Place, Tool::Material, Tool::Setup, Tool::Measure, Tool::Check, Tool::Break];
 
     pub fn label(self) -> &'static str {
         match self {
             Tool::Place => "Place",
+            Tool::Material => "Material",
             Tool::Setup => "Setup",
             Tool::Measure => "Measure",
             Tool::Check => "Check",
@@ -37,7 +40,8 @@ impl Tool {
     fn hint(self) -> &'static str {
         match self {
             Tool::Place => "Place: turn the part the way it is used (P)",
-            Tool::Setup => "Setup: material, where it is held, what loads it (S)",
+            Tool::Material => "Material: what it is made of and how (T)",
+            Tool::Setup => "Setup: where it is held and what loads it (S)",
             Tool::Measure => "Measure: distances and hole sizes (M)",
             Tool::Check => "Check: does it hold these loads? (C)",
             Tool::Break => "Breaking test: raise the loads until it breaks, live (B)",
@@ -47,6 +51,7 @@ impl Tool {
     fn key(self) -> egui::Key {
         match self {
             Tool::Place => egui::Key::P,
+            Tool::Material => egui::Key::T,
             Tool::Setup => egui::Key::S,
             Tool::Measure => egui::Key::M,
             Tool::Check => egui::Key::C,
@@ -73,6 +78,14 @@ fn icon(p: &egui::Painter, r: Rect, tool: Tool, color: Color32) {
             ] {
                 p.line_segment([a, b], s);
                 p.line_segment([a, d], s);
+            }
+        }
+        Tool::Material => {
+            // A stack of sheets: the material.
+            for (k, dy) in [(0, 5.0), (1, 0.0), (2, -5.0)] {
+                let q = [v(-9.0, dy), v(0.0, dy - 4.5), v(9.0, dy), v(0.0, dy + 4.5)];
+                let st = if k == 2 { s } else { Stroke::new(1.2, color) };
+                p.add(egui::Shape::closed_line(q.to_vec(), st));
             }
         }
         Tool::Setup => {
@@ -115,6 +128,9 @@ fn icon(p: &egui::Painter, r: Rect, tool: Tool, color: Color32) {
         }
     }
 }
+
+/// Colour of picks and dimension lines in the Measure tool.
+const MEASURE: Color32 = Color32::from_rgb(0xFF, 0xD2, 0x4A);
 
 fn bbox(mesh: &Mesh) -> ([f64; 3], [f64; 3]) {
     mesh.nodes.iter().fold(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(mut lo, mut hi), p| {
@@ -169,7 +185,7 @@ impl App {
         }
         let has_results = self.results.is_some() || self.modal.is_some() || self.thermal.is_some();
         match tool {
-            Tool::Place | Tool::Setup | Tool::Measure => {
+            Tool::Place | Tool::Material | Tool::Setup | Tool::Measure => {
                 if self.display != Display::Setup {
                     self.set_display(Display::Setup);
                 }
@@ -263,6 +279,7 @@ impl App {
         ui.add_space(10.0);
         match self.tool {
             Tool::Place => self.place_panel(ui),
+            Tool::Material => self.material_panel(ui),
             Tool::Setup => self.setup_panel(ui),
             Tool::Measure => self.measure_panel(ui),
             Tool::Check => self.check_panel(ui),
@@ -375,7 +392,7 @@ impl App {
             self.study.placement = pl;
             self.apply_placement();
         }
-        self.next_step(ui, Tool::Setup);
+        self.next_step(ui, Tool::Material);
         ui.add_space(16.0);
     }
 
@@ -383,6 +400,7 @@ impl App {
     pub(super) fn next_step(&mut self, ui: &mut egui::Ui, next: Tool) {
         let ctx = ui.ctx().clone();
         let (label, ready) = match next {
+            Tool::Material => ("Next: Material", self.model.is_some()),
             Tool::Setup => ("Next: Setup", self.model.is_some()),
             Tool::Check => {
                 let modal = self.study.study.analysis == Analysis::Modal;
@@ -394,7 +412,11 @@ impl App {
         let r = ui.available_rect_before_wrap();
         ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, BORDER));
         ui.add_space(10.0);
-        let key = if next == Tool::Setup { "S" } else { "C" };
+        let key = match next {
+            Tool::Material => "T",
+            Tool::Setup => "S",
+            _ => "C",
+        };
         if theme::primary_button(ui, &format!("{label}  →"), ready).on_hover_text(key).clicked() {
             self.set_tool(next, &ctx);
         }
@@ -423,116 +445,261 @@ impl App {
 
     // ---------- Measure ----------
 
+    /// Recognise the part's faces, edges and corners (once per mesh).
+    pub(super) fn ensure_measure_geo(&mut self) {
+        let Some(m) = &self.model else {
+            self.measure_geo = None;
+            return;
+        };
+        let key = Arc::as_ptr(&m.mesh) as usize;
+        if self.measure_geo.as_ref().is_some_and(|g| g.0 == key) {
+            return;
+        }
+        let names = &m.surface.region_names;
+        let merge: Vec<Vec<u32>> = m
+            .holes
+            .iter()
+            .map(|h| h.groups.iter().filter_map(|g| names.iter().position(|n| n == g).map(|i| i as u32)).collect())
+            .collect();
+        self.measure_geo = Some((key, measure::Geometry::new(&m.surface, &merge)));
+        self.measure_picks.clear();
+        self.measure_hover = None;
+    }
+
+    /// What is under the pointer: a corner, else an edge, else the face (a hole's wall
+    /// is its whole hole). Corners and edges snap from a few pixels away.
+    pub(super) fn measure_pick_at(&self, rect: Rect, pos: Pos2) -> Option<measure::Pick> {
+        let model = self.model.as_ref()?;
+        let (_, geo) = self.measure_geo.as_ref()?;
+        let ndc = [
+            2.0 * ((pos.x - rect.left()) / rect.width()) as f64 - 1.0,
+            1.0 - 2.0 * ((pos.y - rect.top()) / rect.height()) as f64,
+        ];
+        let (o, d) = self.camera.ray(ndc, rect.width() as f64 / rect.height() as f64, self.renderer.radius());
+        let hit = model.surface.pick(o, d);
+        let t_hit = hit.map(|h| h.1);
+        let tol = 0.01 * model.surface.radius();
+        // Hidden behind the face under the pointer?
+        let visible = |q: [f64; 3]| {
+            let t = (q[0] - o[0]) * d[0] + (q[1] - o[1]) * d[1] + (q[2] - o[2]) * d[2];
+            t_hit.is_none_or(|th| t <= th + tol)
+        };
+        let mut best: Option<(f32, measure::Pick)> = None;
+        for (i, c) in geo.corners.iter().enumerate() {
+            if let Some(s) = self.to_screen(rect, *c) {
+                let dd = s.distance(pos);
+                if dd < 10.0 && visible(*c) && best.is_none_or(|b| dd < b.0) {
+                    best = Some((dd, measure::Pick::Corner(i)));
+                }
+            }
+        }
+        if let Some((_, p)) = best {
+            return Some(p);
+        }
+        for (i, e) in geo.edges.iter().enumerate() {
+            let sp: Vec<Option<Pos2>> = e.points.iter().map(|p| self.to_screen(rect, *p)).collect();
+            for k in 0..sp.len().saturating_sub(1) {
+                let (Some(a), Some(b)) = (sp[k], sp[k + 1]) else { continue };
+                let ab = b - a;
+                let t = if ab.length_sq() > 0.0 { ((pos - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
+                let dd = (a + ab * t).distance(pos);
+                if dd < 7.0 && best.is_none_or(|b| dd < b.0) {
+                    let (p, q) = (e.points[k], e.points[k + 1]);
+                    let tt = t as f64;
+                    let x = [0, 1, 2].map(|j| p[j] + tt * (q[j] - p[j]));
+                    if visible(x) {
+                        best = Some((dd, measure::Pick::Edge(i)));
+                    }
+                }
+            }
+        }
+        if let Some((_, p)) = best {
+            return Some(p);
+        }
+        let (tri, ..) = hit?;
+        Some(measure::Pick::Face(geo.face_of[model.surface.triangle_region[tri] as usize]))
+    }
+
+    /// Click: pick it (up to two); click a pick again to drop it; a third pick starts over.
+    pub(super) fn measure_click(&mut self, p: measure::Pick) {
+        if let Some(i) = self.measure_picks.iter().position(|q| *q == p) {
+            self.measure_picks.remove(i);
+        } else if self.measure_picks.len() >= 2 {
+            self.measure_picks = vec![p];
+        } else {
+            self.measure_picks.push(p);
+        }
+    }
+
+    /// Where a pick's tag and dimension line attach.
+    fn measure_anchor(geo: &measure::Geometry, p: measure::Pick) -> [f64; 3] {
+        match p {
+            measure::Pick::Corner(i) => geo.corners[i],
+            measure::Pick::Edge(i) => {
+                let e = &geo.edges[i];
+                match e.kind {
+                    measure::EdgeKind::Circle { center, sweep, .. } if sweep > 350.0 => center,
+                    _ => e.points[e.points.len() / 2],
+                }
+            }
+            measure::Pick::Face(i) => {
+                let f = &geo.faces[i];
+                match f.kind {
+                    measure::FaceKind::Cylinder { center, sweep, .. } if sweep > 300.0 => center,
+                    _ => f.centroid,
+                }
+            }
+        }
+    }
+
     fn measure_panel(&mut self, ui: &mut egui::Ui) {
         Self::panel_title(
             ui,
             "Measure",
-            "Click two points for the distance between them. The last face clicked shows its area, or its diameter for a hole.",
+            "Click faces, edges, corners or holes. One pick shows its size; two show the distance or angle between them.",
         );
+        self.ensure_measure_geo();
         let Some(m) = &self.model else { return };
         let (lo, hi) = bbox(&m.mesh);
+        let vol = volume(&m.mesh);
+        let picks = self.measure_picks.clone();
+        if let Some((_, geo)) = &self.measure_geo {
+            theme::section(ui, "Picked");
+            if picks.is_empty() {
+                ui.label(RichText::new("Nothing yet: click the part.").size(12.5).color(TEXT_FAINT));
+            }
+            for (k, p) in picks.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                    ui.painter().rect_filled(r, CornerRadius::same(3), MEASURE);
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, ["A", "B"][k], FontId::proportional(11.5), Color32::BLACK);
+                    ui.label(RichText::new(geo.name(*p)).color(Color32::WHITE));
+                });
+            }
+            let rows = match picks[..] {
+                [a] => geo.single(a),
+                [a, b] => geo.pair(a, b).0,
+                _ => Vec::new(),
+            };
+            if !rows.is_empty() {
+                theme::section(ui, if picks.len() == 2 { "Between them" } else { "Size" });
+                for r in &rows {
+                    if r.main {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(r.label).color(TEXT_DIM));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let v = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&r.value).size(20.0).family(theme::semibold()).color(Color32::WHITE),
+                                    )
+                                    .sense(Sense::click()),
+                                );
+                                if v.on_hover_text("Click to copy").clicked() {
+                                    ui.ctx().copy_text(r.value.trim_end_matches(" mm").to_string());
+                                }
+                            });
+                        });
+                    } else {
+                        theme::row(ui, r.label, |ui| ui.label(theme::value_text(r.value.clone())));
+                    }
+                }
+            }
+            if !picks.is_empty() {
+                ui.add_space(6.0);
+                if ui.button("Clear").clicked() {
+                    self.measure_picks.clear();
+                }
+            }
+        }
         theme::section(ui, "Part");
         for (k, a) in ["Width (X)", "Depth (Y)", "Height (Z)"].iter().enumerate() {
             theme::row(ui, a, |ui| ui.label(theme::value_text(format!("{} mm", fmt_mm(hi[k] - lo[k])))));
         }
+        theme::row(ui, "Volume", |ui| ui.label(theme::value_text(format!("{:.2} cm³", vol / 1000.0))));
         if let Some(mass) = sv_core::resolve_material(&self.study.material).ok().and_then(|mat| mat.density) {
-            let vol = volume(&m.mesh);
             theme::row(ui, "Mass", |ui| ui.label(theme::value_text(format!("{:.1} g", mass * vol * 1e6))));
         }
-        theme::section(ui, "Points");
-        if self.measure.is_empty() {
-            ui.label(RichText::new("None").color(TEXT_FAINT));
-        }
-        for (i, p) in self.measure.iter().enumerate() {
-            theme::row(ui, if i == 0 { "A" } else { "B" }, |ui| {
-                ui.label(theme::value_text(format!("{}, {}, {}", fmt_mm(p[0]), fmt_mm(p[1]), fmt_mm(p[2]))))
-            });
-        }
-        if let [a, b] = self.measure[..] {
-            let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-            let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-            theme::row(ui, "Distance", |ui| {
-                ui.label(RichText::new(format!("{} mm", fmt_mm(l))).family(theme::semibold()).color(Color32::WHITE))
-            });
-            theme::row(ui, "ΔX ΔY ΔZ", |ui| {
-                ui.label(theme::value_text(format!(
-                    "{}, {}, {}",
-                    fmt_mm(d[0].abs()),
-                    fmt_mm(d[1].abs()),
-                    fmt_mm(d[2].abs())
-                )))
-            });
-        }
-        if let Some(face) = self.measure_face.clone() {
-            theme::section(ui, "Face");
-            let groups = self
-                .model
-                .as_ref()
-                .and_then(|m| m.holes.iter().find(|h| h.groups.contains(&face)).map(|h| h.groups.clone()))
-                .unwrap_or_else(|| vec![face.clone()]);
-            let sel = Selector::Groups(groups.clone());
-            if self.is_hole(&groups)
-                && let Some(h) = self.hole_of(&sel)
-            {
-                theme::row(ui, "Hole", |ui| {
-                    ui.label(theme::value_text(format!("Ø{} mm, {} deep", fmt_mm(2.0 * h.radius), fmt_mm(h.length))))
-                });
-            }
-            if let Some(m) = &self.model
-                && let Ok(faces) = select_faces(&m.mesh, &m.surface.faces, &sel)
-            {
-                let area: f64 = faces
-                    .iter()
-                    .map(|f| {
-                        let p = [0, 1, 2].map(|i| m.mesh.nodes[f.nodes[i] as usize]);
-                        let u = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
-                        let v = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
-                        let c = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-                        0.5 * (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt()
-                    })
-                    .sum();
-                theme::row(ui, "Area", |ui| ui.label(theme::value_text(format!("{} mm²", fmt_mm(area)))));
-            }
-        }
-        if !self.measure.is_empty() && ui.button("Clear").clicked() {
-            self.measure.clear();
-            self.measure_face = None;
-        }
     }
 
-    pub(super) fn measure_click(&mut self, p: [f64; 3], region: String) {
-        if self.measure.len() >= 2 {
-            self.measure.clear();
-        }
-        self.measure.push(p);
-        self.measure_face = Some(region);
-    }
-
-    /// Points and the distance line in the view.
-    pub(super) fn measure_overlay(&self, ui: &egui::Ui, rect: Rect) {
+    /// The name of what is under the pointer, beside it.
+    pub(super) fn measure_hover_tag(&self, ui: &egui::Ui, rect: Rect) {
+        let (Some(p), Some((_, geo)), Some(pos)) = (self.measure_hover, &self.measure_geo, ui.input(|i| i.pointer.hover_pos()))
+        else {
+            return;
+        };
         let painter = ui.painter().with_clip_rect(rect);
-        let pts: Vec<Pos2> = self.measure.iter().filter_map(|p| self.to_screen(rect, *p)).collect();
-        if pts.len() == 2 {
-            painter.line_segment([pts[0], pts[1]], Stroke::new(3.0, Color32::from_black_alpha(150)));
-            painter.line_segment([pts[0], pts[1]], Stroke::new(1.5, Color32::from_rgb(0xFF, 0xD2, 0x4A)));
-            let [a, b] = [self.measure[0], self.measure[1]];
-            let l = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
-            let mid = pts[0] + (pts[1] - pts[0]) * 0.5;
-            let galley = painter.layout_no_wrap(format!("{} mm", fmt_mm(l)), FontId::monospace(12.0), Color32::WHITE);
-            let tag = Rect::from_center_size(mid + Vec2::new(0.0, -16.0), galley.size() + Vec2::new(12.0, 6.0));
-            painter.rect_filled(tag, CornerRadius::same(3), Color32::from_rgba_unmultiplied(0x16, 0x17, 0x1A, 235));
-            painter.galley(tag.min + Vec2::new(6.0, 3.0), galley, Color32::WHITE);
+        let g = painter.layout_no_wrap(geo.name(p), FontId::proportional(12.0), Color32::WHITE);
+        let tag = Rect::from_min_size(pos + Vec2::new(16.0, 14.0), g.size() + Vec2::new(12.0, 6.0));
+        painter.rect_filled(tag, CornerRadius::same(3), Color32::from_rgba_unmultiplied(0x16, 0x17, 0x1A, 235));
+        painter.galley(tag.min + Vec2::new(6.0, 3.0), g, Color32::WHITE);
+    }
+
+    /// Picked and hovered edges and corners, A/B tags, and the dimension line.
+    pub(super) fn measure_overlay(&self, ui: &egui::Ui, rect: Rect) {
+        let Some((_, geo)) = &self.measure_geo else { return };
+        let painter = ui.painter().with_clip_rect(rect);
+        let draw = |p: measure::Pick, color: Color32, width: f32| match p {
+            measure::Pick::Edge(i) => {
+                let pts: Vec<Pos2> = geo.edges[i].points.iter().filter_map(|q| self.to_screen(rect, *q)).collect();
+                painter.add(egui::Shape::line(pts.clone(), Stroke::new(width + 2.0, Color32::from_black_alpha(140))));
+                painter.add(egui::Shape::line(pts, Stroke::new(width, color)));
+            }
+            measure::Pick::Corner(i) => {
+                if let Some(s) = self.to_screen(rect, geo.corners[i]) {
+                    painter.circle_filled(s, width + 2.5, color);
+                    painter.circle_stroke(s, width + 2.5, Stroke::new(1.5, Color32::BLACK));
+                }
+            }
+            measure::Pick::Face(_) => {}
+        };
+        if let Some(h) = self.measure_hover
+            && !self.measure_picks.contains(&h)
+        {
+            draw(h, Color32::WHITE, 2.0);
         }
-        for (i, p) in pts.iter().enumerate() {
-            painter.circle_filled(*p, 5.0, Color32::from_rgb(0xFF, 0xD2, 0x4A));
-            painter.circle_stroke(*p, 5.0, Stroke::new(1.5, Color32::BLACK));
-            painter.text(
-                *p + Vec2::new(8.0, -8.0),
-                Align2::LEFT_BOTTOM,
-                ["A", "B"][i],
-                FontId::proportional(12.0),
-                Color32::WHITE,
-            );
+        for p in &self.measure_picks {
+            draw(*p, MEASURE, 3.0);
+        }
+        // The dimension line, with the headline number on it.
+        let main = match self.measure_picks[..] {
+            [a, b] => {
+                let (rows, line) = geo.pair(a, b);
+                line.map(|l| (l, rows.into_iter().find(|r| r.main).map(|r| r.value).unwrap_or_default()))
+            }
+            _ => None,
+        };
+        if let Some(((p, q), text)) = main
+            && let (Some(a), Some(b)) = (self.to_screen(rect, p), self.to_screen(rect, q))
+        {
+            painter.line_segment([a, b], Stroke::new(3.0, Color32::from_black_alpha(150)));
+            painter.line_segment([a, b], Stroke::new(1.5, MEASURE));
+            let n = (b - a).normalized().rot90() * 6.0;
+            for e in [a, b] {
+                painter.line_segment([e - n, e + n], Stroke::new(1.5, MEASURE));
+            }
+            let g = painter.layout_no_wrap(text, FontId::proportional(13.5), Color32::BLACK);
+            let tag = Rect::from_center_size(a + (b - a) * 0.5, g.size() + Vec2::new(14.0, 8.0));
+            painter.rect_filled(tag, CornerRadius::same(4), MEASURE);
+            painter.galley(tag.min + Vec2::new(7.0, 4.0), g, Color32::BLACK);
+        }
+        // A and B beside each pick.
+        for (k, p) in self.measure_picks.iter().enumerate() {
+            if let Some(s) = self.to_screen(rect, Self::measure_anchor(geo, *p)) {
+                let r = Rect::from_center_size(s + Vec2::new(14.0, -14.0), Vec2::splat(18.0));
+                painter.rect_filled(r, CornerRadius::same(3), MEASURE);
+                painter.text(r.center(), Align2::CENTER_CENTER, ["A", "B"][k], FontId::proportional(11.5), Color32::BLACK);
+            }
+        }
+        // One pick: its size on it (a hole's diameter, an edge's length).
+        if let [p] = self.measure_picks[..]
+            && let Some(row) = geo.single(p).into_iter().find(|r| r.main)
+            && !matches!(p, measure::Pick::Corner(_))
+            && let Some(s) = self.to_screen(rect, Self::measure_anchor(geo, p))
+        {
+            let g = painter.layout_no_wrap(row.value, FontId::proportional(13.0), Color32::BLACK);
+            let tag = Rect::from_min_size(s + Vec2::new(26.0, -23.0), g.size() + Vec2::new(12.0, 6.0));
+            painter.rect_filled(tag, CornerRadius::same(4), MEASURE);
+            painter.galley(tag.min + Vec2::new(6.0, 3.0), g, Color32::BLACK);
         }
     }
 

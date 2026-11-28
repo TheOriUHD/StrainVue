@@ -145,7 +145,7 @@ fn bracket_screw_weight_solve_and_break() {
     shot(&mut h, "05_results_aluminium");
 
     // Switch to steel: a different answer (stronger material, same stress).
-    click_label(&mut h, "Setup");
+    click_label(&mut h, "Material");
     // Machined (the bracket's process) → the Steel family → the 4140 grade.
     click_label(&mut h, "Steel");
     click_label(&mut h, "Steel AISI 4140, quenched & tempered");
@@ -223,11 +223,12 @@ fn load_on_held_face_is_flagged() {
 #[test]
 fn advanced_print_force_and_vibration() {
     let mut h = app_with(&examples().join("bracket.step"));
-    click_label(&mut h, "Setup");
+    click_label(&mut h, "Material");
     // Printed in PLA.
     click_label(&mut h, "3D print");
     assert_eq!(h.state().study().material.name.as_deref(), Some("generic-pla"), "3D print starts on generic PLA");
     shot(&mut h, "10_advanced_fdm");
+    click_label(&mut h, "Setup");
     // Hold the wall face, push down on the top of the base.
     let wall = h.state().region_extreme(0, false).unwrap();
     let end = h.state().region_facing([0.0, 0.0, 1.0], false).expect("base top face");
@@ -245,10 +246,9 @@ fn advanced_print_force_and_vibration() {
     assert!(h.state().result_warnings().iter().all(|w| !w.contains("held face")));
     shot(&mut h, "12_advanced_results");
     // Vibration modes.
-    click_label(&mut h, "Analysis");
-    h.get_all_by_label_contains("Vibration").next().expect("Vibration in the Analysis menu").click();
-    h.step();
-    h.step();
+    // The analysis switch in the top bar.
+    click_label(&mut h, "Vibration");
+    assert_eq!(h.state().study().study.analysis, sv_core::study::Analysis::Modal);
     click_label(&mut h, "Check");
     settle(&mut h);
     assert_eq!(h.state().display(), Display::Results);
@@ -278,13 +278,27 @@ fn side_panel_width_is_stable_under_hover() {
     }
     let mut h = app_at(None, 2.0);
     assert!(!h.state().in_project());
-    let rows: Vec<_> = h.get_all_by_label_contains(", example").map(|n| n.rect()).collect();
-    assert!(rows.len() >= 6, "examples listed: {}", rows.len());
+    // Home: the start bar, one row of example cards, recent projects.
+    let cards: Vec<_> = h.get_all_by_label_contains(", example").map(|n| n.rect()).collect();
+    assert!(cards.len() >= 3, "example cards on the home view: {}", cards.len());
     let new = h.get_by_label("New project").rect();
-    for r in &rows {
-        assert!(r.top() >= new.top() - 40.0 && r.bottom() < 900.0, "example row outside the card: {r:?}");
+    for r in &cards {
+        assert!(r.top() > new.bottom() && r.bottom() < 900.0, "example card outside the window: {r:?}");
     }
+    // Previews render in the background, one per frame.
+    let t = std::time::Instant::now();
+    while !h.state().home_previews_done() && t.elapsed().as_secs_f32() < 60.0 {
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(h.state().home_previews_done(), "example previews rendered");
     shot(&mut h, "19_home");
+    // Examples: every example as a card.
+    click_label(&mut h, "Examples");
+    let all = h.get_all_by_label_contains(", example").count();
+    assert!(all >= 8, "all examples listed: {all}");
+    shot(&mut h, "19b_home_examples");
+    click_label(&mut h, "Home");
     let mut h = app_at(Some(&examples().join("bracket-loadtest.svs.toml")), 2.0);
     sweep(&mut h, "setup");
     let face =
@@ -458,7 +472,7 @@ fn two_holes_get_a_screw_each() {
 #[test]
 fn setup_panel_never_overflows() {
     let mut h = app_with(&examples().join("bracket.step"));
-    click_label(&mut h, "Setup");
+    click_label(&mut h, "Material");
     click_label(&mut h, "3D print");
     h.get_all_by_label_contains("Printer:").next().unwrap().click();
     h.step();
@@ -476,7 +490,9 @@ fn setup_panel_never_overflows() {
     for _ in 0..4 {
         h.step();
     }
-    // Narrow the panel to its minimum: drag its right edge to the left.
+    // Narrow the panel to its minimum: drag its right edge to the left. The step panel is
+    // one panel for every step; Setup's "+ Add" marks its inner right edge.
+    click_label(&mut h, "Setup");
     let add0 = h.get_all_by_label("+ Add").next().expect("+ Add").rect().right();
     let edge_x = add0 + 22.0;
     h.event(Event::PointerMoved(Pos2::new(edge_x, 600.0)));
@@ -503,10 +519,11 @@ fn setup_panel_never_overflows() {
     }
     let narrowed = h.get_all_by_label("+ Add").next().unwrap().rect().right();
     assert!(narrowed < add0 - 20.0, "the panel got narrower: {add0} → {narrowed}");
-    shot(&mut h, "29_print_settings_panel");
-    // The panel's right edge: the Supports "+ Add" sits there and must stay inside the
-    // left side panel (which ends before the viewport at x ≈ 380 by default).
     let add = h.get_all_by_label("+ Add").next().expect("+ Add").rect();
+    click_label(&mut h, "Material");
+    shot(&mut h, "29_print_settings_panel");
+    // The panel's right edge (where Setup's "+ Add" sits): the print settings must stay
+    // inside it, and it inside the left side panel (which ends before x ≈ 380).
     let edge = add.right();
     let mut over = Vec::new();
     for n in h
@@ -590,4 +607,38 @@ fn autosave_restores_after_a_crash() {
     assert!(h2.state().is_dirty(), "restored work is unsaved");
     assert_eq!(h2.state().study().constraints.len(), 1);
     assert!(h2.state().recoverable().is_empty(), "the copy is used up, not offered again");
+}
+
+/// Measure picks whole features: a hole gives its diameter, a hole and a face the
+/// distance from the hole's centre to the face.
+#[test]
+fn measure_picks_holes_and_faces() {
+    let mut h = app_with(&examples().join("bracket.step"));
+    click_label(&mut h, "Measure");
+    // The L-bracket: two holes (each one face, its two half walls merged), each with a
+    // full circle at both ends; the block outline in straight edges.
+    let (faces, lines, circles, corners) = h.state_mut().measure_counts();
+    eprintln!("bracket: {faces} faces, {lines} straight edges, {circles} circles, {corners} corners");
+    assert_eq!(circles, 4);
+    assert!(lines >= 12 && corners >= 8);
+    let holes = h.state().holes();
+    let (wall, _, d) = holes.iter().find(|x| x.1[0].abs() > 0.9).expect("wall hole along x").clone();
+    click_region(&mut h, &wall[0]);
+    let s = h.state().measure_summary();
+    assert_eq!(s.first().map(String::as_str), Some(format!("Hole Ø{d:.2}").as_str()), "{s:?}");
+    assert!(s.iter().any(|r| r == &format!("Diameter: {d:.2} mm")), "{s:?}");
+    shot(&mut h, "30_measure_hole");
+    // The top of the base: the distance from the wall hole's centre down to it.
+    let base_top = h.state().region_facing([0.0, 0.0, 1.0], false).expect("base top");
+    click_region(&mut h, &base_top);
+    let s = h.state().measure_summary();
+    assert_eq!(s.len(), 2 + 3, "{s:?}");
+    assert_eq!(s[1], "Flat face");
+    assert!(s[2].starts_with("Centre to face: "), "{s:?}");
+    shot(&mut h, "31_measure_hole_to_face");
+    // Clicking a pick again drops it.
+    click_region(&mut h, &base_top);
+    let s = h.state().measure_summary();
+    assert_eq!(s.first().map(String::as_str), Some(format!("Hole Ø{d:.2}").as_str()), "{s:?}");
+    assert!(s.iter().all(|r| !r.starts_with("Centre to face")), "{s:?}");
 }

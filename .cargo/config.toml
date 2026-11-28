@@ -1,0 +1,4 @@
+# Windows: link the C runtime statically, so StrainVue runs on a PC without the
+# Visual C++ redistributable installed.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
