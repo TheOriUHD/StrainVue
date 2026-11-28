@@ -1287,6 +1287,8 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        #[cfg(not(target_os = "macos"))]
+        let _ = frame;
         let ctx = ui.ctx().clone();
         self.poll_job();
         self.ramp_poll();

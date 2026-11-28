@@ -18,6 +18,7 @@ pub fn set_wake(ctx: &eframe::egui::Context) {
     *WAKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn push(p: PathBuf) {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push(p);
     if let Some(ctx) = WAKE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
