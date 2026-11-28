@@ -407,7 +407,6 @@ impl App {
                 }
             }
         }
-        self.solver_section(ui);
         self.next_step(ui, Tool::Check);
         ui.add_space(16.0);
     }
@@ -606,29 +605,6 @@ impl App {
         if remove {
             self.remove_item(item);
         }
-    }
-
-    /// Settings of the chosen analysis (the analysis itself is picked in the top bar).
-    fn solver_section(&mut self, ui: &mut egui::Ui) {
-        widgets::disclosure(ui, "solver", "Solver", |ui| {
-            theme::row(ui, "Device", |ui| {
-                egui::ComboBox::from_id_salt("device")
-                    .selected_text(self.study.solver.device.clone())
-                    .show_ui(ui, |ui| {
-                        for d in ["auto", "cpu", "gpu", "gpu-resident"] {
-                            ui.selectable_value(&mut self.study.solver.device, d.to_string(), d);
-                        }
-                    })
-                    .response
-                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Solver device"));
-            });
-            theme::row(ui, "Tolerance", |ui| {
-                let tol = sv_core::study::SolverSettings::default().tolerance;
-                widgets::number(ui, &mut self.study.solver.tolerance, tol, |d| {
-                    d.range(1e-14..=1e-3).speed(1e-10).custom_formatter(|v, _| format!("{v:.0e}"))
-                });
-            });
-        });
     }
 
     // ---------- right: the inspector ----------

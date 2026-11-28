@@ -54,10 +54,18 @@ impl RampState {
         self.stop();
         *self = RampState::default();
     }
+    /// Stop the test: it ends here at once (what was solved stays); the engine notices
+    /// within an iteration and drops the rest.
     pub fn stop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         if let Some(m) = &self.monitor {
             m.cancel();
+        }
+        if self.job.take().is_some() {
+            if self.result.is_none() {
+                self.error = Some("Stopped.".into());
+            }
+            self.buckling_done = true;
         }
     }
     pub fn last(&self) -> f64 {

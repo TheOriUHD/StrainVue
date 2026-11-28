@@ -911,8 +911,12 @@ pub fn run_static_inner(study: &Study, mesh: Mesh, delta_t: Option<Vec<f64>>) ->
     Ok(RunOutput { summary, prepared, solution: sol, process, safety, interlayer })
 }
 
-/// Models below this many unknowns solve faster on the CPU (GPU setup dominates).
-pub const GPU_AUTO_MIN_DOFS: usize = 300_000;
+/// Below this many unknowns a dedicated graphics card is not worth its setup: the CPU
+/// solves in a moment anyway. Above it the card, which runs the whole solve, wins clearly.
+pub const GPU_AUTO_MIN_DOFS: usize = 20_000;
+/// Apple GPUs run only the preconditioner (the iterations stay on the CPU, which is fast
+/// on those machines): they gain on large models only.
+pub const APPLE_GPU_AUTO_MIN_DOFS: usize = 300_000;
 
 /// Where the linear solve runs.
 #[derive(Clone, Debug, PartialEq)]
@@ -957,7 +961,8 @@ pub fn resolve_device(spec: &str, dofs: usize, method: sv_fem::Method) -> Result
             // The first dedicated GPU (or Apple's), for models big enough to gain from it.
             let pick = (method == sv_fem::Method::Amg && dofs >= GPU_AUTO_MIN_DOFS)
                 .then(|| sv_gpu::devices().into_iter().find(sv_gpu::worth_auto))
-                .flatten();
+                .flatten()
+                .filter(|d| d.backend != "Metal" || dofs >= APPLE_GPU_AUTO_MIN_DOFS);
             Ok(pick.map_or(Device::Cpu, |d| Device::Gpu(d.index, mode)))
         }
         "gpu" => {

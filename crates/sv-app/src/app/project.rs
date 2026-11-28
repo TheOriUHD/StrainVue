@@ -160,6 +160,9 @@ impl App {
         self.remember(path);
         self.reset_session();
         let mut s = project.study;
+        // Where the solver runs is an app setting (Settings → Acceleration), not a
+        // project's: older projects that chose a device follow the setting now.
+        s.solver.device = "auto".into();
         // An older load-test study: its test load becomes a weight.
         if let Some(lt) = s.load_test.take()
             && s.loads.is_empty()

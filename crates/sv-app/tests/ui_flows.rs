@@ -765,3 +765,22 @@ fn a_solve_can_be_stopped() {
         h.step();
     }
 }
+
+/// Stop ends a running breaking test at once, whatever the engine is in the middle of.
+#[test]
+fn a_breaking_test_stops_at_once() {
+    let mut h = app_with(&examples().join("bracket.svs.toml"));
+    run(&mut h, "Breaking test");
+    for _ in 0..20 {
+        if h.state().idle() {
+            return;
+        }
+        if h.get_all_by_label("Stop").next().is_some() {
+            h.get_all_by_label("Stop").next().unwrap().click();
+            h.step();
+            assert!(h.state().idle(), "stopped at once");
+            return;
+        }
+        h.step();
+    }
+}

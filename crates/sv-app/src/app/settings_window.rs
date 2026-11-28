@@ -255,7 +255,7 @@ impl App {
 
         theme::section(ui, "The solver runs on");
         let mut choices: Vec<(String, String, String)> = vec![
-            ("auto".into(), "Automatic".into(), "The graphics card for large models, else the CPU".into()),
+            ("auto".into(), "Automatic".into(), "A dedicated graphics card when there is one, else the CPU".into()),
             ("cpu".into(), "CPU".into(), format!("{} cores", hw.cores)),
         ];
         for g in &hw.gpus {
