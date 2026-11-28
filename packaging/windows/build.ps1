@@ -1,5 +1,5 @@
 # Build StrainVue for Windows on this machine, everything shipped with it:
-#   dist\StrainVue-<version>-Setup.exe     installer (needs Inno Setup 6; skipped without it)
+#   dist\StrainVue-<version>-Setup.exe     installer (needs Inno Setup 6 or 7; skipped without it)
 #   dist\StrainVue-<version>-portable.exe  one file, Gmsh built in
 # Run from the repository root:  pwsh packaging\windows\build.ps1
 $ErrorActionPreference = "Stop"
@@ -37,13 +37,15 @@ $env:STRAINVUE_CACHE = "off"
 & "$stage\sv.exe" mesh examples\bracket.step
 if ($LASTEXITCODE -ne 0) { throw "meshing with the shipped Gmsh failed" }
 
-$iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-if (-not (Test-Path $iscc)) { $iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" }
-if (Test-Path $iscc) {
+$iscc = @("7", "6") | ForEach-Object {
+    "${env:ProgramFiles}\Inno Setup $_\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup $_\ISCC.exe",
+    "$env:LOCALAPPDATA\Programs\Inno Setup $_\ISCC.exe"
+} | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($iscc) {
     & $iscc /Q "/DVersion=$version" "/DStage=$root\$stage" "/DOut=$root\dist" "/DIcon=$root\packaging\icons\strainvue.ico" packaging\windows\strainvue.iss
     if ($LASTEXITCODE -ne 0) { throw "installer failed" }
 } else {
-    Write-Warning "Inno Setup 6 not found: no installer built"
+    Write-Warning "Inno Setup not found: no installer built"
 }
 
 # Portable build: Gmsh and the examples built into one exe.

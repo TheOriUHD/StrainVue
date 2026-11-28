@@ -1,4 +1,4 @@
-; StrainVue installer (Inno Setup 6). Built by .github/workflows/windows.yml:
+; StrainVue installer (Inno Setup 6 or 7). Built by .github/workflows/windows.yml:
 ;   iscc /DVersion=0.0.1 /DStage=<folder with the files> /DOut=<output folder> strainvue.iss
 ; The stage folder holds strainvue.exe, sv.exe, gmsh.exe, the licences and examples\.
 
