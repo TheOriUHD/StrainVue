@@ -1261,6 +1261,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "float-cmp"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b09cf3155332e944990140d967ff5eceb70df778b34f77d8075db46e4704e6d8"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "foldhash"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2233,6 +2242,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "meshopt"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a403c16e3ca5752600e1d4c5ba3ba2a6496f407ded66e767f05279514363f461"
+dependencies = [
+ "bitflags 2.13.2",
+ "cc",
+ "float-cmp",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3498,7 +3519,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "sv-app"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "eframe",
@@ -3525,7 +3546,7 @@ dependencies = [
 
 [[package]]
 name = "sv-cli"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -3545,7 +3566,7 @@ dependencies = [
 
 [[package]]
 name = "sv-core"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "rayon",
@@ -3561,7 +3582,7 @@ dependencies = [
 
 [[package]]
 name = "sv-fem"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "rayon",
  "serde",
@@ -3570,16 +3591,18 @@ dependencies = [
 
 [[package]]
 name = "sv-geom"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "flate2",
+ "meshopt",
+ "rayon",
  "sv-mesh",
 ]
 
 [[package]]
 name = "sv-gpu"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3592,18 +3615,18 @@ dependencies = [
 
 [[package]]
 name = "sv-io"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "sv-mesh",
 ]
 
 [[package]]
 name = "sv-mesh"
-version = "0.0.2"
+version = "0.0.3"
 
 [[package]]
 name = "sv-plugin"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "libloading 0.9.1",
@@ -3615,7 +3638,7 @@ dependencies = [
 
 [[package]]
 name = "sv-render"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3628,7 +3651,7 @@ dependencies = [
 
 [[package]]
 name = "sv-verify"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "rayon",
  "serde",

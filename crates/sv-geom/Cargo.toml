@@ -9,7 +9,9 @@ rust-version.workspace = true
 [dependencies]
 sv-mesh.workspace = true
 anyhow.workspace = true
+rayon.workspace = true
 flate2 = "1"
+meshopt = "0.7.0"
 
 [lints]
 workspace = true

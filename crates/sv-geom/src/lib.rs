@@ -8,6 +8,9 @@
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+pub mod rebuild;
+pub mod stl;
 use sv_mesh::Mesh;
 
 #[derive(Clone, Debug)]
@@ -209,7 +212,10 @@ pub fn mesh_file(input: &Path, opt: &MeshOptions) -> Result<Mesh> {
     let input = input.canonicalize()?;
     let work = std::env::temp_dir().join(format!("strainvue-geom-{}-{}", std::process::id(), unique()));
     std::fs::create_dir_all(&work)?;
-    let r = if opt.merge_gap > 0.0 && is_cad(&input) {
+    let is_stl = input.extension().is_some_and(|e| e.eq_ignore_ascii_case("stl"));
+    let r = if is_stl {
+        mesh_stl(&gmsh, &input, opt, &work)
+    } else if opt.merge_gap > 0.0 && is_cad(&input) {
         mesh_merged(&gmsh, &input, opt, &work)
     } else {
         run_mesh(&gmsh, &input, opt, &work)
@@ -296,15 +302,21 @@ fn fatal_errors(log: &str) -> Vec<&str> {
 /// element size scaled by `scale`.
 fn run_mesh_with(gmsh: &Path, input: &Path, opt: &MeshOptions, work: &Path, alg: u32, scale: f64) -> Result<Mesh> {
     let out = work.join("mesh.msh");
-    let _ = std::fs::remove_file(&out);
-    let geo = work.join("mesh.geo");
     let threads =
         if opt.threads == 0 { std::thread::available_parallelism().map_or(1, |n| n.get()) } else { opt.threads };
     let mut s = script(input, &out, opt, threads)?.replace("Mesh.Algorithm3D = 10;", &format!("Mesh.Algorithm3D = {alg};"));
     if scale != 1.0 {
         s = s.replace("Mesh 3;\n", &format!("Mesh.MeshSizeMax = Mesh.MeshSizeMax * {scale};\nMesh 3;\n"));
     }
-    std::fs::write(&geo, s)?;
+    run_script(gmsh, &s, work)
+}
+
+/// Run a Gmsh script that saves `work/mesh.msh`, and read and check the mesh.
+fn run_script(gmsh: &Path, script: &str, work: &Path) -> Result<Mesh> {
+    let out = work.join("mesh.msh");
+    let _ = std::fs::remove_file(&out);
+    let geo = work.join("mesh.geo");
+    std::fs::write(&geo, script)?;
     let output =
         Command::new(gmsh).arg(&geo).arg("-").output().with_context(|| format!("running {}", gmsh.display()))?;
     let log = String::from_utf8_lossy(&output.stdout).to_string() + &String::from_utf8_lossy(&output.stderr);
@@ -328,6 +340,125 @@ fn run_mesh_with(gmsh: &Path, input: &Path, opt: &MeshOptions, work: &Path, alg:
         bail!("meshing left {seams} duplicate nodes (the mesh is not one connected solid)");
     }
     Ok(mesh)
+}
+
+/// Surface triangles an STL is thinned to before meshing; plenty for analysis detail.
+const STL_TRIANGLES: usize = 60_000;
+/// How far thinning may move the surface, as a share of the part size (0.05 %: 0.1 mm on
+/// a 200 mm part).
+const STL_TOLERANCE: f32 = 5e-4;
+
+/// An STL part: thin the surface if it is far finer than needed, then fill the volume
+/// straight from it (no re-meshing of the surface, which is slow and fails on the long
+/// thin triangles STL exports are made of). Re-meshing the surface is the fallback.
+fn mesh_stl(gmsh: &Path, input: &Path, opt: &MeshOptions, work: &Path) -> Result<Mesh> {
+    let t = std::time::Instant::now();
+    let debug = std::env::var_os("STRAINVUE_DEBUG").is_some();
+    let full = stl::read(input)?;
+    let thin = stl::simplify(&full, STL_TRIANGLES, STL_TOLERANCE);
+    let surface = work.join("surface.stl");
+    stl::write(&surface, &thin)?;
+    if let Some(keep) = std::env::var_os("STRAINVUE_KEEP_SURFACE") {
+        let _ = std::fs::copy(&surface, keep);
+    }
+    if debug {
+        eprintln!(
+            "[sv-geom] STL {} -> {} triangles in {:.2} s",
+            full.triangles(),
+            thin.triangles(),
+            t.elapsed().as_secs_f64()
+        );
+    }
+    let threads =
+        if opt.threads == 0 { std::thread::available_parallelism().map_or(1, |n| n.get()) } else { opt.threads };
+    let out = work.join("mesh.msh");
+    let size = if opt.size > 0.0 {
+        format!("{}", opt.size)
+    } else {
+        "Sqrt((General.MaxX-General.MinX)^2 + (General.MaxY-General.MinY)^2 + (General.MaxZ-General.MinZ)^2) / 20".into()
+    };
+    // The surface triangles become the mesh's boundary as they are; second-order nodes
+    // stay on the straight edges (an STL has no curved surface to put them on).
+    let direct = format!(
+        "General.Terminal = 1;\nGeneral.Verbosity = 2;\nMerge \"{surf}\";\nSurface Loop(1) = Surface{{:}};\nVolume(1) = {{1}};\n\
+         General.NumThreads = {threads};\nMesh.MaxNumThreads3D = {threads};\nMesh.Algorithm3D = 10;\n\
+         Mesh.MeshSizeMax = {size};\nMesh.MeshSizeMin = 0;\nMesh.ElementOrder = 2;\nMesh.SecondOrderLinear = 1;\n\
+         Mesh.HighOrderOptimize = 0;\nMesh.Optimize = 1;\nMesh.MshFileVersion = 4.1;\nMesh.Binary = 0;\nMesh.SaveAll = 1;\n\
+         Mesh 3;\nSave \"{out}\";\n",
+        surf = escape(&surface),
+        out = escape(&out),
+    );
+    match run_script(gmsh, &direct, work) {
+        Ok(mut m) => {
+            // Faces to pick: split the surface at its sharp edges.
+            m.groups.clear();
+            m.ensure_face_groups(opt.stl_feature_angle);
+            if debug {
+                eprintln!("[sv-geom] STL meshed straight from its surface in {:.2} s", t.elapsed().as_secs_f64());
+            }
+            return Ok(m);
+        }
+        Err(e) => {
+            if debug {
+                eprintln!("[sv-geom] STL surface not usable as it is ({}); rebuilding it", e.to_string().lines().next().unwrap_or(""));
+            }
+        }
+    }
+    // Overlapping or intersecting facets: rebuild a clean surface on a grid finer than the
+    // elements (and than thin walls), then mesh that.
+    let (lo, hi) = bounds(&full);
+    let extent = [0, 1, 2].map(|k| (hi[k] - lo[k]).max(1e-6));
+    let diag = (extent.iter().map(|e| e * e).sum::<f32>()).sqrt();
+    let mut h = if opt.size > 0.0 { (opt.size as f32 / 2.5).min(diag / 120.0) } else { diag / 220.0 };
+    // At most about 40 million grid cells.
+    while extent.iter().map(|e| e / h + 4.0).product::<f32>() > 4.0e7 {
+        h *= 1.25;
+    }
+    let t1 = std::time::Instant::now();
+    let clean = rebuild::rebuild(&full, h);
+    if debug {
+        eprintln!(
+            "[sv-geom] STL rebuilt on a {h:.2} mm grid: {} triangles in {:.2} s",
+            clean.triangles(),
+            t1.elapsed().as_secs_f64()
+        );
+    }
+    // Meshed as it is: thinning a rebuilt surface folds its thin spots.
+    stl::write(&surface, &clean)?;
+    if let Some(keep) = std::env::var_os("STRAINVUE_KEEP_SURFACE") {
+        let _ = std::fs::copy(&surface, keep);
+    }
+    match run_script(gmsh, &direct, work) {
+        Ok(mut m) => {
+            m.groups.clear();
+            m.ensure_face_groups(opt.stl_feature_angle);
+            if debug {
+                eprintln!(
+                    "[sv-geom] STL meshed from the rebuilt surface ({} triangles), {:.2} s in all",
+                    clean.triangles(),
+                    t.elapsed().as_secs_f64()
+                );
+            }
+            return Ok(m);
+        }
+        Err(e) if debug => {
+            eprintln!("[sv-geom] rebuilt surface failed ({})", e.to_string().lines().next().unwrap_or(""))
+        }
+        Err(_) => {}
+    }
+    run_mesh(gmsh, &surface, opt, work)
+}
+
+fn bounds(s: &stl::Surface) -> ([f32; 3], [f32; 3]) {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for v in &s.vertices {
+        for k in 0..3 {
+            lo[k] = lo[k].min(v[k]);
+            hi[k] = hi[k].max(v[k]);
+        }
+    }
+    (lo, hi)
 }
 
 fn unique() -> u128 {
