@@ -70,6 +70,11 @@ impl Rec {
     }
 }
 
+/// A frame count from the environment (for longer, non-looping takes), else the default.
+fn frames(var: &str, default: usize) -> usize {
+    std::env::var(var).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
 fn ease(t: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
@@ -109,7 +114,11 @@ fn breaking_test() {
     let (_, last) = h.state().breaking_shown();
     assert!(last > 0.0, "the breaking test ran");
     let (yaw0, pitch) = VIEW;
-    let (up, top, down) = (100usize, 26usize, 34usize);
+    let (up, top, down) = (
+        frames("STRAINVUE_MEDIA_UP", 100),
+        frames("STRAINVUE_MEDIA_TOP", 26),
+        frames("STRAINVUE_MEDIA_DOWN", 34),
+    );
     let total = up + top + down;
     let mut rec = Rec { dir, n: 0 };
     for i in 0..total {
@@ -142,6 +151,8 @@ fn deformation() {
     // Coloured by how far it moves; strength used stays low at the working load.
     h.get_by_label("Deflection").click();
     h.step();
+    // No pointer in the picture.
+    h.event(Event::PointerGone);
     h.state_mut().media_deform(1.6, true);
     // The animation runs one cycle per 1.6 s: 48 frames at 30 fps.
     let total = 3 * 48;
@@ -254,4 +265,27 @@ fn stills() {
         h.step();
     }
     h.render().unwrap().save(dir.join("material.png")).unwrap();
+}
+
+/// Stills of the check: the verdict with strength used, and with the deflection.
+#[test]
+#[ignore]
+fn check_stills() {
+    let Some(dir) = out("check") else { return };
+    let mut h = harness(|cc| App::new(cc, None));
+    open(&mut h, &part());
+    let ctx = h.ctx.clone();
+    h.state_mut().media_check(&ctx);
+    settle(&mut h);
+    h.state_mut().media_view(VIEW.0, VIEW.1);
+    for (label, file) in [("Strength used", "check_strength.png"), ("Deflection", "check_deflection.png")] {
+        h.get_by_label(label).click();
+        h.step();
+        // No pointer in the picture.
+        h.event(Event::PointerGone);
+        for _ in 0..4 {
+            h.step();
+        }
+        h.render().unwrap().save(dir.join(file)).unwrap();
+    }
 }
